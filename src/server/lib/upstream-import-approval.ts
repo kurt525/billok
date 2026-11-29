@@ -5,6 +5,8 @@ import { isAnalysisReleaseId } from './upstream-analysis-contract';
 
 export type VerifiedImportBinding = Readonly<{
   requestId: string;
+  operationId: string;
+  keyRevision: number;
   releaseId: string;
   releaseRevision: number;
   billokSha: string;
@@ -22,6 +24,9 @@ export type VerifiedImportBinding = Readonly<{
 export function upstreamImportApprovalTarget(input: VerifiedImportBinding) {
   if (
     !/^[a-f0-9]{32}$/u.test(input.requestId) ||
+    !/^[a-f0-9]{32}$/u.test(input.operationId) ||
+    !Number.isSafeInteger(input.keyRevision) ||
+    input.keyRevision < 0 ||
     !isAnalysisReleaseId(input.releaseId) ||
     !Number.isSafeInteger(input.releaseRevision) ||
     input.releaseRevision < 0 ||
@@ -39,8 +44,10 @@ export function upstreamImportApprovalTarget(input: VerifiedImportBinding) {
   return createHash('sha256')
     .update(
       JSON.stringify([
-        'billok-upstream-import-openpgp-v1',
+        'billok-upstream-import-openpgp-v2',
         input.requestId,
+        input.operationId,
+        input.keyRevision,
         input.releaseId,
         input.releaseRevision,
         input.billokSha,

@@ -80,6 +80,7 @@ export function startUpstreamMaintenance(db: PrismaClient, env: Env = process.en
     running = true;
     try {
       await initializeUpstreamStorage(db);
+      await db.upstreamCryptoOperation.deleteMany({ where: { expiresAt: { lte: new Date() } } });
       if (uid !== undefined) {
         try {
           if (!/^\d{1,10}$/u.test(uid)) throw new Error('SNAPSHOT_UID');

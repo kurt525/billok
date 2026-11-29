@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { trpc } from '@/lib/trpc';
 import { Link } from '@/i18n/navigation';
 import { Button } from '@/components/ui/button';
+import { CryptoKeysPanel, ProtectedExchange } from './upstream-crypto-client';
 import type { inferRouterOutputs } from '@trpc/server';
 import type { AppRouter } from '@/server/trpc/router';
 
@@ -229,7 +230,17 @@ function DecisionCard({ card, refresh }: { card: Card; refresh: () => void }) {
     </article>
   );
 }
-function ReleasePanel({ id }: { id: string }) {
+function ReleasePanel({
+  id,
+  cryptoEnabled,
+  cryptoReady,
+  inbox,
+}: {
+  id: string;
+  cryptoEnabled: boolean;
+  cryptoReady: boolean;
+  inbox: inferRouterOutputs<AppRouter>['admin']['upstream']['inbox']['items'];
+}) {
   const query = trpc.admin.upstream.release.useQuery({ releaseId: id }, { retry: false });
   const [filter, setFilter] = useState<'all' | 'awaiting' | Decision>('all');
   const request = trpc.admin.upstream.request.useMutation({
@@ -264,10 +275,13 @@ function ReleasePanel({ id }: { id: string }) {
           Запрос не создан. Нужна актуальная проверка GitHub и установленная ревизия BillOK.
         </p>
       )}
-      <Button variant="outline" className="w-full min-h-11 whitespace-normal" disabled>
-        Выгрузить решения (.gpg)
-      </Button>
-      <p className="text-sm">Защищённая выгрузка недоступна до подключения OpenPGP.</p>
+      <ProtectedExchange
+        releaseId={id}
+        enabled={cryptoEnabled}
+        ready={cryptoReady}
+        inbox={inbox}
+        refresh={() => void query.refetch()}
+      />
       <label className="block text-sm" htmlFor={'filter-' + id}>
         Состояние
       </label>
@@ -310,6 +324,13 @@ export function UpstreamUpdatesClient() {
   const releases = trpc.admin.upstream.releases.useQuery(undefined, { retry: false, refetchInterval: 60_000 });
   const inbox = trpc.admin.upstream.inbox.useQuery(undefined, { retry: false, refetchInterval: 60_000 });
   const [expanded, setExpanded] = useState<string | null>(null);
+  const keys = trpc.admin.upstream.keys.useQuery(undefined, { retry: false });
+  const enabled = keys.data?.enabled === true;
+  const ready =
+    !!keys.data?.server &&
+    keys.data.keys.some(
+      (row) => row.status === 'active' && row.key.fingerprint === keys.data?.activeFingerprint && !row.expired,
+    );
   return (
     <div className="min-w-0 space-y-4 break-words" data-testid="owner-updates-page">
       <Link href="/admin" className="inline-flex min-h-11 items-center text-primary underline">
@@ -317,6 +338,7 @@ export function UpstreamUpdatesClient() {
       </Link>
       <h1 className="text-2xl font-bold">Обновления</h1>
       <p className="text-sm">Проверка ShareTab по субботам в 08:00 МСК. Обновления не внедряются автоматически.</p>
+      <CryptoKeysPanel data={keys.data} refresh={() => void keys.refetch()} />
       {releases.isError ? (
         <p role="alert">Не удалось загрузить выпуски.</p>
       ) : releases.isPending ? (
@@ -350,7 +372,15 @@ export function UpstreamUpdatesClient() {
               <p className="text-sm">
                 Изменений: {row._count.discoveries}. Карточек: {row._count.cards}.
               </p>
-              {expanded === row.id && <ReleasePanel id={row.id} />}
+              {expanded === row.id && (
+                <ReleasePanel
+                  key={row.id + ':' + (keys.data?.revision ?? 0)}
+                  id={row.id}
+                  cryptoEnabled={enabled}
+                  cryptoReady={ready}
+                  inbox={inbox.data?.items ?? []}
+                />
+              )}
             </section>
           ))}
         </>
@@ -358,7 +388,9 @@ export function UpstreamUpdatesClient() {
       <section className="min-w-0 space-y-2 rounded-xl border p-3">
         <h2 className="font-semibold">Входящие файлы</h2>
         <p className="text-sm">
-          Импорт заблокирован до проверки совместимости OpenPGP. Загрузка через сайт не предусмотрена.
+          {enabled
+            ? 'Выберите доставленный контейнер в нужном выпуске. Загрузка анализа через сайт не предусмотрена.'
+            : 'Импорт заблокирован до проверки совместимости OpenPGP. Загрузка через сайт не предусмотрена.'}
         </p>
         {inbox.isError || inbox.data?.status === 'error' ? (
           <p role="alert">Ошибка чтения входящего каталога.</p>
@@ -368,7 +400,9 @@ export function UpstreamUpdatesClient() {
           inbox.data?.items.map((item) => (
             <div className="rounded border p-2 break-all" key={item.id}>
               <p>{item.label}</p>
-              <p className="text-sm">Получен контейнер, проверка недоступна</p>
+              <p className="text-sm">
+                {enabled ? 'Получен контейнер, ожидает проверки' : 'Получен контейнер, проверка недоступна'}
+              </p>
             </div>
           ))
         )}

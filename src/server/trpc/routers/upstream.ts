@@ -15,6 +15,38 @@ import {
   updateUpstreamDecision,
 } from '@/server/lib/upstream-storage';
 
+import {
+  listCryptoKeys,
+  prepareKeyRegistration,
+  proveKeyRegistration,
+  prepareKeyDisable,
+  prepareKeyRevocation,
+  confirmKeyChange,
+  prepareAnalysisImport,
+  confirmAnalysisImport,
+  prepareDecisionExport,
+  confirmDecisionExport,
+  cancelCryptoOperation,
+} from '@/server/lib/upstream-crypto-operations';
+import { cryptoEnabled } from '@/server/lib/upstream-crypto-client';
+import { ownerSessionFingerprint } from '@/server/lib/owner-passkey-action-approval';
+import { checkRateLimit } from '@/server/lib/rate-limit';
+
+function cryptoActor(ctx: { user: { id: string }; headers: Headers }, rate = true) {
+  if (rate && !checkRateLimit('upstream-crypto:' + ctx.user.id, 8, 2000).allowed)
+    throw new AppError('TOO_MANY_REQUESTS');
+  return { ownerId: ctx.user.id, sessionHash: ownerSessionFingerprint(ctx.headers) };
+}
+const operationId = z.string().regex(/^[a-f0-9]{32}$/u);
+const proof = z.string().regex(/^[A-Za-z0-9_-]{43}$/u);
+const fingerprint = z.string().regex(/^[a-f0-9]{40}$/u);
+const keyFile = z
+  .string()
+  .min(4)
+  .max(87384)
+  .regex(/^[A-Za-z0-9+/]+={0,2}$/u);
+const confirmation = z.strictObject({ operationId, approvalToken: proof });
+
 const adminProcedure = protectedProcedure.use(async ({ ctx, next }) => {
   if (ctx.impersonating) throw new AppError('FORBIDDEN', 'adminRequired');
   await requireOwner(ctx.db, ctx.user.id);
@@ -29,7 +61,7 @@ export const upstreamRouter = createTRPCRouter({
   releases: adminProcedure.query(async ({ ctx }) => ({
     ...(await listUpstreamReleases(ctx.db, ctx.user.id)),
     snapshotStatus: getUpstreamSnapshotStatus(),
-    cryptoAvailable: false as const,
+    cryptoAvailable: cryptoEnabled(),
   })),
   release: adminProcedure.input(release).query(async ({ ctx, input }) =>
     ctx.db.$transaction(async (tx) => {
@@ -81,6 +113,43 @@ export const upstreamRouter = createTRPCRouter({
       }),
     )
     .mutation(({ ctx, input }) => updateUpstreamDecision(ctx.db, ctx.user.id, input)),
+  keys: adminProcedure.query(({ ctx }) => listCryptoKeys(ctx.db, ctx.user.id)),
+  prepareKey: adminProcedure
+    .input(z.strictObject({ armor: keyFile }))
+    .mutation(({ ctx, input }) => prepareKeyRegistration(ctx.db, cryptoActor(ctx), input.armor)),
+  proveKey: adminProcedure
+    .input(z.strictObject({ operationId, signature: keyFile }))
+    .mutation(({ ctx, input }) => proveKeyRegistration(ctx.db, cryptoActor(ctx), input.operationId, input.signature)),
+  prepareDisableKey: adminProcedure.mutation(({ ctx }) => prepareKeyDisable(ctx.db, cryptoActor(ctx))),
+  prepareRevocation: adminProcedure
+    .input(z.strictObject({ fingerprint, armor: keyFile }))
+    .mutation(({ ctx, input }) => prepareKeyRevocation(ctx.db, cryptoActor(ctx), input.fingerprint, input.armor)),
+  confirmKey: adminProcedure
+    .input(confirmation)
+    .mutation(({ ctx, input }) => confirmKeyChange(ctx.db, cryptoActor(ctx), input.operationId, input.approvalToken)),
+  prepareImport: adminProcedure
+    .input(
+      z.strictObject({ releaseId: z.string().refine(isAnalysisReleaseId), containerId: cardId, expectedHash: cardId }),
+    )
+    .mutation(({ ctx, input }) =>
+      prepareAnalysisImport(ctx.db, cryptoActor(ctx), input.releaseId, input.containerId, input.expectedHash),
+    ),
+  confirmImport: adminProcedure
+    .input(confirmation)
+    .mutation(({ ctx, input }) =>
+      confirmAnalysisImport(ctx.db, cryptoActor(ctx), input.operationId, input.approvalToken),
+    ),
+  prepareExport: adminProcedure
+    .input(release)
+    .mutation(({ ctx, input }) => prepareDecisionExport(ctx.db, cryptoActor(ctx), input.releaseId)),
+  confirmExport: adminProcedure
+    .input(confirmation)
+    .mutation(({ ctx, input }) =>
+      confirmDecisionExport(ctx.db, cryptoActor(ctx), input.operationId, input.approvalToken),
+    ),
+  cancelCrypto: adminProcedure
+    .input(z.strictObject({ operationId }))
+    .mutation(({ ctx, input }) => cancelCryptoOperation(ctx.db, cryptoActor(ctx), input.operationId)),
   // Plaintext decision exports are deliberately not exposed.
   inbox: adminProcedure.query(async () => {
     if (process.env.BILLOK_UPSTREAM_INBOX_ENABLED !== '1') return { status: 'not_configured' as const, items: [] };
@@ -90,6 +159,6 @@ export const upstreamRouter = createTRPCRouter({
       return { status: 'error' as const, items: [] };
     }
   }),
-  // Deliberately NO raw JSON upload, crypto approval redemption, or final
-  // import mutation. These are enabled only with the approved crypto worker.
+  // No raw JSON upload or plaintext decision export. Only prepared operations
+  // with an exact one-use proof and a separately enabled worker are accepted.
 });

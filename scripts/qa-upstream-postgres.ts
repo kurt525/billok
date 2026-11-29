@@ -157,6 +157,8 @@ async function main() {
       const hash = digest(json);
       const binding = {
         requestId: req.requestId,
+        operationId: randomBytes(16).toString('hex'),
+        keyRevision: 1,
         releaseId: day,
         releaseRevision: current.revision,
         billokSha,

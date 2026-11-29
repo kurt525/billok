@@ -1,0 +1,579 @@
+'use client';
+import { useState } from 'react';
+import { trpc } from '@/lib/trpc';
+import { Button } from '@/components/ui/button';
+import { approveOwnerPrivilegedAction } from '@/lib/owner-admin-approval';
+import type { inferRouterOutputs } from '@trpc/server';
+import type { AppRouter } from '@/server/trpc/router';
+type Outputs = inferRouterOutputs<AppRouter>['admin']['upstream'];
+type Key = NonNullable<Outputs['keys']['server']>;
+type Prepared = { operationId: string; targetId: string };
+const actionButton = 'w-full min-h-11 whitespace-normal';
+const field = 'w-full min-w-0 rounded-md border bg-background p-2 text-sm';
+const keyStates: Record<string, string> = {
+  active: 'Действует',
+  disabled: 'Доверие заблокировано',
+  superseded: 'Заменён',
+  revoked: 'Отозван',
+};
+async function fileBase64(file: File) {
+  if (!file.size || file.size > 64 * 1024) throw new Error('Файл должен быть не больше 64 КиБ.');
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let text = '';
+  for (const byte of bytes) text += String.fromCharCode(byte);
+  return btoa(text);
+}
+function download(name: string, data: Blob) {
+  const url = URL.createObjectURL(data);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function downloadBinary(name: string, data: string) {
+  const raw = atob(data),
+    bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  download(name, new Blob([bytes], { type: 'application/pgp-encrypted' }));
+}
+function KeyDetails({ value }: { value: Key }) {
+  return (
+    <dl className="space-y-1 break-all text-sm">
+      <dt className="font-medium">Основной отпечаток</dt>
+      <dd className="font-mono">{value.fingerprint}</dd>
+      <dt>Подпись</dt>
+      <dd className="font-mono">{value.signingFingerprint}</dd>
+      <dt>Шифрование</dt>
+      <dd className="font-mono">{value.encryptionFingerprint}</dd>
+      <dt>Действует до</dt>
+      <dd>
+        {value.expiresAt
+          ? new Date(value.expiresAt).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' }) + ' МСК'
+          : 'Без ограничения срока'}
+      </dd>
+    </dl>
+  );
+}
+export function CryptoKeysPanel({ data, refresh }: { data: Outputs['keys'] | undefined; refresh: () => void }) {
+  const prepare = trpc.admin.upstream.prepareKey.useMutation();
+  const prove = trpc.admin.upstream.proveKey.useMutation();
+  const disable = trpc.admin.upstream.prepareDisableKey.useMutation();
+  const revoke = trpc.admin.upstream.prepareRevocation.useMutation();
+  const confirm = trpc.admin.upstream.confirmKey.useMutation();
+  const cancel = trpc.admin.upstream.cancelCrypto.useMutation();
+  const [registration, setRegistration] = useState<Outputs['prepareKey'] | null>(null);
+  const [pending, setPending] = useState<(Prepared & { key: Key; kind: string }) | null>(null);
+  const [file, setFile] = useState<File | null>(null);
+  const [sig, setSig] = useState<File | null>(null);
+  const [revFile, setRevFile] = useState<File | null>(null);
+  const [selected, setSelected] = useState('');
+  const [checked, setChecked] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const run = async (fn: () => Promise<void>) => {
+    setBusy(true);
+    setError('');
+    try {
+      await fn();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Операция не выполнена.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!data?.enabled)
+    return (
+      <section className="min-w-0 rounded-xl border p-3" data-testid="upstream-crypto-keys">
+        <h2 className="font-semibold">Криптографические ключи</h2>
+        <p className="text-sm">Криптографические службы пока не подключены.</p>
+      </section>
+    );
+  const active = data.keys.find((row) => row.status === 'active' && row.key.fingerprint === data.activeFingerprint);
+  const reset = () => {
+    setRegistration(null);
+    setPending(null);
+    setFile(null);
+    setSig(null);
+    setRevFile(null);
+    setChecked(false);
+    refresh();
+  };
+  return (
+    <section className="min-w-0 space-y-3 rounded-xl border p-3" data-testid="upstream-crypto-keys">
+      <h2 className="font-semibold">Криптографические ключи</h2>
+      <div className="space-y-2 rounded-lg border p-2">
+        <h3 className="font-medium">Ключ BillOK</h3>
+        {data.server ? (
+          <>
+            <KeyDetails value={data.server} />
+            <Button
+              className={actionButton}
+              variant="outline"
+              onClick={() =>
+                download('billok-public.asc', new Blob([data.server!.publicArmor], { type: 'application/pgp-keys' }))
+              }
+            >
+              Скачать открытый ключ BillOK
+            </Button>
+            <p className="text-sm">Сверьте полный отпечаток по независимому доверенному каналу перед использованием.</p>
+          </>
+        ) : (
+          <p role="status" className="text-sm">
+            Серверные ключи или криптографические службы недоступны.
+          </p>
+        )}
+      </div>
+      <h3 className="font-medium">Ключи владельца</h3>
+      {data.keys.length === 0 && <p className="text-sm">Открытый ключ владельца не зарегистрирован.</p>}
+      {data.keys.map((row) => (
+        <details key={row.key.fingerprint} className="min-w-0 rounded-lg border p-2">
+          <summary className="cursor-pointer break-all text-sm">
+            {keyStates[row.status] ?? 'Неизвестное состояние'} · {row.key.fingerprint.slice(-16)}
+            {row.expired ? ' · Срок истёк' : ''}
+          </summary>
+          <KeyDetails value={row.key} />
+          <Button
+            variant="outline"
+            className={actionButton}
+            onClick={() =>
+              download(
+                'owner-' + row.key.fingerprint + '.asc',
+                new Blob([row.key.publicArmor], { type: 'application/pgp-keys' }),
+              )
+            }
+          >
+            Скачать открытый ключ
+          </Button>
+        </details>
+      ))}
+      {!registration && !pending && (
+        <>
+          <label className="block text-sm" htmlFor="upstream-key-file">
+            Открытый ключ владельца (.asc)
+          </label>
+          <input
+            id="upstream-key-file"
+            type="file"
+            accept=".asc,.pgp,.gpg"
+            className={field}
+            onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+            disabled={busy}
+          />
+          <Button
+            variant="outline"
+            className={actionButton}
+            disabled={!file || busy}
+            onClick={() =>
+              void run(async () => {
+                if (file) {
+                  setRegistration(await prepare.mutateAsync({ armor: await fileBase64(file) }));
+                  setChecked(false);
+                }
+              })
+            }
+          >
+            {active ? 'Подготовить замену ключа' : 'Подготовить регистрацию ключа'}
+          </Button>
+          {active && (
+            <Button
+              variant="outline"
+              className={actionButton}
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  const result = await disable.mutateAsync();
+                  setPending({ ...result, kind: 'Заблокировать доверие' });
+                })
+              }
+            >
+              Заблокировать доверие к действующему ключу
+            </Button>
+          )}
+          {data.keys.some((row) => row.status !== 'revoked') && (
+            <>
+              <label className="block text-sm" htmlFor="upstream-revoke-key">
+                Ключ для криптографического отзыва
+              </label>
+              <select
+                id="upstream-revoke-key"
+                className={field}
+                value={selected}
+                onChange={(e) => setSelected(e.target.value)}
+              >
+                <option value="">Выберите ключ</option>
+                {data.keys
+                  .filter((row) => row.status !== 'revoked')
+                  .map((row) => (
+                    <option key={row.key.fingerprint} value={row.key.fingerprint}>
+                      {row.key.fingerprint}
+                    </option>
+                  ))}
+              </select>
+              <label className="block text-sm" htmlFor="upstream-revoke-file">
+                Сертификат отзыва или обновлённый открытый ключ (.rev/.asc)
+              </label>
+              <input
+                id="upstream-revoke-file"
+                type="file"
+                accept=".rev,.asc"
+                className={field}
+                onChange={(e) => setRevFile(e.target.files?.[0] ?? null)}
+              />
+              <Button
+                variant="outline"
+                className={actionButton}
+                disabled={!selected || !revFile || busy}
+                onClick={() =>
+                  void run(async () => {
+                    if (revFile) {
+                      const result = await revoke.mutateAsync({
+                        fingerprint: selected,
+                        armor: await fileBase64(revFile),
+                      });
+                      setPending({ ...result, kind: 'Подтвердить необратимый отзыв ключа' });
+                    }
+                  })
+                }
+              >
+                Проверить сертификат отзыва
+              </Button>
+            </>
+          )}
+        </>
+      )}
+      {registration && !pending && (
+        <div className="space-y-2 rounded-lg border p-2">
+          <h3 className="font-medium">Проверка владения ключом</h3>
+          <KeyDetails value={registration.key} />
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" checked={checked} onChange={(e) => setChecked(e.target.checked)} />
+            Полный отпечаток совпадает с моим ключом в Kleopatra
+          </label>
+          <Button
+            variant="outline"
+            className={actionButton}
+            disabled={!checked || busy}
+            onClick={() => downloadBinary('billok-key-challenge.gpg', registration.challenge)}
+          >
+            Скачать зашифрованное задание
+          </Button>
+          <p className="text-sm">
+            Расшифруйте задание своим ключом, сохраните исходный файл без изменений и создайте отдельную бинарную
+            подпись OpenPGP этого файла. Загрузите только подпись.
+          </p>
+          <label className="block text-sm" htmlFor="upstream-proof-file">
+            Отдельная подпись задания (.sig)
+          </label>
+          <input
+            id="upstream-proof-file"
+            className={field}
+            type="file"
+            accept=".sig,.asc"
+            onChange={(e) => setSig(e.target.files?.[0] ?? null)}
+            disabled={busy}
+          />
+          <Button
+            className={actionButton}
+            disabled={!checked || !sig || busy}
+            onClick={() =>
+              void run(async () => {
+                if (sig) {
+                  const result = await prove.mutateAsync({
+                    operationId: registration.operationId,
+                    signature: await fileBase64(sig),
+                  });
+                  setPending({ ...result, kind: 'Зарегистрировать проверенный ключ' });
+                }
+              })
+            }
+          >
+            Проверить подпись задания
+          </Button>
+        </div>
+      )}
+      {pending && (
+        <div className="space-y-2 rounded-lg border p-2">
+          <p className="font-semibold">{pending.kind}</p>
+          <KeyDetails value={pending.key} />
+          <p className="text-sm">
+            Изменение доверия аннулирует незавершённые криптографические операции, но не удаляет историю решений.
+          </p>
+          <Button
+            className={actionButton}
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                const approvalToken = await approveOwnerPrivilegedAction('UPSTREAM_KEY_CHANGE', pending.targetId);
+                await confirm.mutateAsync({ operationId: pending.operationId, approvalToken });
+                reset();
+              })
+            }
+          >
+            Подтвердить через Passkey
+          </Button>
+        </div>
+      )}
+      {(registration || pending) && (
+        <Button
+          variant="outline"
+          className={actionButton}
+          disabled={busy}
+          onClick={() =>
+            void run(async () => {
+              await cancel.mutateAsync({ operationId: (pending ?? registration)!.operationId });
+              reset();
+            })
+          }
+        >
+          Отменить операцию
+        </Button>
+      )}
+      {error && (
+        <p role="alert" className="text-sm text-destructive break-words">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}
+export function ProtectedExchange({
+  releaseId,
+  enabled,
+  ready,
+  inbox,
+  refresh,
+}: {
+  releaseId: string;
+  enabled: boolean;
+  ready: boolean;
+  inbox: Outputs['inbox']['items'];
+  refresh: () => void;
+}) {
+  const prepareImport = trpc.admin.upstream.prepareImport.useMutation(),
+    confirmImport = trpc.admin.upstream.confirmImport.useMutation();
+  const prepareExport = trpc.admin.upstream.prepareExport.useMutation(),
+    confirmExport = trpc.admin.upstream.confirmExport.useMutation();
+  const cancel = trpc.admin.upstream.cancelCrypto.useMutation();
+  const [selected, setSelected] = useState('');
+  const [expected, setExpected] = useState('');
+  const [preview, setPreview] = useState<Outputs['prepareImport'] | null>(null);
+  const [exportPreview, setExportPreview] = useState<Outputs['prepareExport'] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+  const run = async (fn: () => Promise<void>) => {
+    setBusy(true);
+    setError('');
+    setSuccess('');
+    try {
+      await fn();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Операция не выполнена.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!enabled)
+    return (
+      <>
+        <Button variant="outline" className={actionButton} disabled>
+          Выгрузить решения (.gpg)
+        </Button>
+        <p className="text-sm">Защищённая выгрузка недоступна до подключения OpenPGP.</p>
+      </>
+    );
+  return (
+    <div className="min-w-0 space-y-2 rounded-lg border p-2">
+      <h3 className="font-medium">Защищённый обмен OpenPGP</h3>
+      {!ready && (
+        <p role="status" className="text-sm">
+          Для обмена необходимы действующие ключи обеих сторон и подключённые криптографические службы.
+        </p>
+      )}
+      {!preview && !exportPreview && (
+        <>
+          <label className="block text-sm" htmlFor={'upstream-file-' + releaseId}>
+            Входящий контейнер .gpg
+          </label>
+          <select
+            id={'upstream-file-' + releaseId}
+            className={field}
+            value={selected}
+            onChange={(e) => setSelected(e.target.value)}
+            disabled={busy || !ready}
+          >
+            <option value="">Выберите файл</option>
+            {inbox.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.label}
+              </option>
+            ))}
+          </select>
+          <label className="block text-sm" htmlFor={'upstream-hash-' + releaseId}>
+            SHA-256 исходного анализа из доверенного диалога
+          </label>
+          <input
+            id={'upstream-hash-' + releaseId}
+            className={field}
+            value={expected}
+            maxLength={64}
+            onChange={(e) => setExpected(e.target.value.toLowerCase())}
+            disabled={busy || !ready}
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <Button
+            className={actionButton}
+            variant="outline"
+            disabled={!ready || busy || !selected || !/^[a-f0-9]{64}$/u.test(expected)}
+            onClick={() =>
+              void run(async () => {
+                setPreview(
+                  await prepareImport.mutateAsync({ releaseId, containerId: selected, expectedHash: expected }),
+                );
+              })
+            }
+          >
+            Проверить контейнер
+          </Button>
+          <Button
+            className={actionButton}
+            variant="outline"
+            disabled={!ready || busy}
+            onClick={() =>
+              void run(async () => {
+                setExportPreview(await prepareExport.mutateAsync({ releaseId }));
+              })
+            }
+          >
+            Выгрузить решения (.gpg)
+          </Button>
+        </>
+      )}
+      {preview && (
+        <div className="space-y-2 break-all">
+          <h4 className="font-semibold">Проверенный анализ: {preview.items.length} карточек</h4>
+          <p className="text-sm">Подписант: {preview.binding.signerPrimaryFingerprint}</p>
+          <p className="text-sm">Ожидаемый SHA-256: {preview.binding.fileHash}</p>
+          <p className="text-sm">Вычисленный SHA-256: {preview.verifiedHash}</p>
+          <p className="text-sm">SHA-256 контейнера: {preview.binding.containerHash}</p>
+          {preview.items.map(({ analysis, previous }) => (
+            <details key={analysis.upstreamShas.join('-')} className="min-w-0 rounded border p-2 break-words">
+              <summary className="cursor-pointer font-medium">{analysis.titleRu}</summary>
+              <p className="text-sm">
+                {previous ? 'Обновление существующей карточки; решение будет сохранено.' : 'Новая карточка'}
+              </p>
+              {analysis.upstreamShas.map((sha) => (
+                <p key={sha} className="break-all text-xs">
+                  {sha}
+                </p>
+              ))}
+              <p className="whitespace-pre-wrap">{analysis.descriptionRu}</p>
+              {previous && (
+                <p className="text-sm whitespace-pre-wrap">
+                  Предыдущая версия: {previous.analysis.titleRu} — {previous.analysis.descriptionRu}
+                </p>
+              )}
+              {(
+                [
+                  ['Состояние BillOK', 'billokStateRu'],
+                  ['Доказательства', 'evidenceRu'],
+                  ['Польза', 'benefitRu'],
+                  ['Риски', 'risksRu'],
+                  ['Компоненты', 'componentsRu'],
+                  ['Миграции', 'migrationRu'],
+                  ['Рекомендация', 'recommendation'],
+                  ['Обоснование', 'recommendationReasonRu'],
+                ] as const
+              ).map(([label, field]) => (
+                <div className="text-sm whitespace-pre-wrap" key={field}>
+                  <strong>{label}: </strong>
+                  {analysis[field]}
+                  {previous && previous.analysis[field] !== analysis[field] && (
+                    <p className="text-muted-foreground">Было: {previous.analysis[field]}</p>
+                  )}
+                </div>
+              ))}
+              {previous && (
+                <p className="text-sm">
+                  Ревизия анализа: {previous.analysisRevision}; ревизия решения: {previous.decisionRevision}. Решение
+                  сохранится без изменений.
+                </p>
+              )}
+            </details>
+          ))}
+          <Button
+            className={actionButton}
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                const approvalToken = await approveOwnerPrivilegedAction('UPSTREAM_IMPORT', preview.targetId);
+                await confirmImport.mutateAsync({ operationId: preview.operationId, approvalToken });
+                setPreview(null);
+                setSelected('');
+                setExpected('');
+                setSuccess('Проверенный анализ импортирован.');
+                refresh();
+              })
+            }
+          >
+            Импортировать с подтверждением Passkey
+          </Button>
+        </div>
+      )}
+      {exportPreview && (
+        <div className="space-y-2 break-all">
+          <h4 className="font-semibold">Подготовлен снимок решений</h4>
+          <p className="text-sm">Ревизия выпуска: {exportPreview.releaseRevision}</p>
+          <p className="text-sm">SHA-256: {exportPreview.fileHash}</p>
+          <p className="text-sm">Подключ получателя: {exportPreview.recipient}</p>
+          <Button
+            className={actionButton}
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                const approvalToken = await approveOwnerPrivilegedAction('UPSTREAM_EXPORT', exportPreview.targetId);
+                const result = await confirmExport.mutateAsync({
+                  operationId: exportPreview.operationId,
+                  approvalToken,
+                });
+                downloadBinary(result.filename, result.data);
+                setExportPreview(null);
+                setSuccess('Защищённый файл сформирован.');
+              })
+            }
+          >
+            Подписать и выгрузить с Passkey
+          </Button>
+        </div>
+      )}
+      {(preview || exportPreview) && (
+        <Button
+          className={actionButton}
+          variant="outline"
+          disabled={busy}
+          onClick={() =>
+            void run(async () => {
+              await cancel.mutateAsync({ operationId: (preview ?? exportPreview)!.operationId });
+              setPreview(null);
+              setExportPreview(null);
+            })
+          }
+        >
+          Отменить операцию
+        </Button>
+      )}
+      {error && (
+        <p role="alert" className="text-sm text-destructive break-words">
+          {error}
+        </p>
+      )}
+      {success && (
+        <p role="status" className="text-sm">
+          {success}
+        </p>
+      )}
+    </div>
+  );
+}

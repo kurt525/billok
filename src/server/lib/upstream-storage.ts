@@ -411,27 +411,29 @@ export async function updateUpstreamDecision(
   });
 }
 
+export async function exportUpstreamSnapshot(tx: Store, releaseId: string, now: Date) {
+  const release = await readRelease(tx, releaseId);
+  const data = JSON.parse(exportDecisions(release, release.cards, now));
+  return (
+    JSON.stringify(
+      {
+        ...data,
+        awaitingAnalysis: release.pending.map((row) => ({
+          ...row,
+          decision: 'pending',
+          analysisRevision: 0,
+          decisionRevision: 0,
+        })),
+      },
+      null,
+      2,
+    ) + '\n'
+  );
+}
 export async function exportUpstreamRelease(db: PrismaClient, ownerId: string, releaseId: string) {
   return db.$transaction(async (tx) => {
     await lockUpdatesOwner(tx, ownerId);
-    const release = await readRelease(tx, releaseId);
-    // Unanalyzed rows have no owner vote. Do not silently drop them.
-    const data = JSON.parse(exportDecisions(release, release.cards, new Date()));
-    return (
-      JSON.stringify(
-        {
-          ...data,
-          awaitingAnalysis: release.pending.map((row) => ({
-            ...row,
-            decision: 'pending',
-            analysisRevision: 0,
-            decisionRevision: 0,
-          })),
-        },
-        null,
-        2,
-      ) + '\n'
-    );
+    return exportUpstreamSnapshot(tx, releaseId, new Date());
   });
 }
 
@@ -547,58 +549,62 @@ async function persistValidatedAnalysis(
 // implemented. The future caller must obtain and recheck verification from
 // that trusted service, never from request JSON. Even then a separate exact
 // Passkey proof is mandatory and consumed in the same transaction.
-export async function commitVerifiedUpstreamAnalysis(
-  db: PrismaClient,
-  input: {
-    ownerId: string;
-    sessionHash: string;
-    approvalToken: string;
-    binding: VerifiedImportBinding;
-    verifiedJson: Uint8Array;
-    verifiedChecksum: string;
-    currentBillokSha: string;
-  },
-) {
+export type VerifiedAnalysisCommit = {
+  ownerId: string;
+  sessionHash: string;
+  approvalToken: string;
+  binding: VerifiedImportBinding;
+  verifiedJson: Uint8Array;
+  verifiedChecksum: string;
+  currentBillokSha: string;
+};
+export async function commitVerifiedUpstreamAnalysisInTransaction(tx: Store, input: VerifiedAnalysisCommit) {
+  // Caller holds the owner and release lock, and rechecks the registry
+  // and the cryptographic result within this SAME transaction.
+  const binding = input.binding;
+  const request = await tx.upstreamAnalysisRequest.findUnique({ where: { id: binding.requestId } });
+  if (
+    !request ||
+    request.ownerId !== input.ownerId ||
+    request.consumedAt ||
+    request.releaseId !== binding.releaseId ||
+    request.releaseRevision !== binding.releaseRevision ||
+    request.billokSha !== binding.billokSha ||
+    input.currentBillokSha !== binding.billokSha ||
+    createHash('sha256').update(input.verifiedJson).digest('hex') !== binding.fileHash ||
+    input.verifiedChecksum !== binding.fileHash
+  )
+    throw new AppError('CONFLICT');
+  await redeemUpstreamImportApproval(tx, {
+    ownerId: input.ownerId,
+    sessionHash: input.sessionHash,
+    token: input.approvalToken,
+    binding,
+  });
+  const result = await persistValidatedAnalysis(
+    tx,
+    input.ownerId,
+    binding.requestId,
+    input.verifiedJson,
+    input.verifiedChecksum,
+    input.currentBillokSha,
+  );
+  await tx.securityEvent.create({
+    data: {
+      actorId: input.ownerId,
+      action: 'admin.upstream.import',
+      outcome: 'ALLOWED',
+      targetFingerprint: binding.fileHash,
+    },
+  });
+  return result;
+}
+
+export async function commitVerifiedUpstreamAnalysis(db: PrismaClient, input: VerifiedAnalysisCommit) {
   return db.$transaction(
     async (tx) => {
       await lockUpdatesOwner(tx, input.ownerId);
-      const binding = input.binding;
-      const request = await tx.upstreamAnalysisRequest.findUnique({ where: { id: binding.requestId } });
-      if (
-        !request ||
-        request.ownerId !== input.ownerId ||
-        request.consumedAt ||
-        request.releaseId !== binding.releaseId ||
-        request.releaseRevision !== binding.releaseRevision ||
-        request.billokSha !== binding.billokSha ||
-        input.currentBillokSha !== binding.billokSha ||
-        createHash('sha256').update(input.verifiedJson).digest('hex') !== binding.fileHash ||
-        input.verifiedChecksum !== binding.fileHash
-      )
-        throw new AppError('CONFLICT');
-      await redeemUpstreamImportApproval(tx, {
-        ownerId: input.ownerId,
-        sessionHash: input.sessionHash,
-        token: input.approvalToken,
-        binding,
-      });
-      const result = await persistValidatedAnalysis(
-        tx,
-        input.ownerId,
-        binding.requestId,
-        input.verifiedJson,
-        input.verifiedChecksum,
-        input.currentBillokSha,
-      );
-      await tx.securityEvent.create({
-        data: {
-          actorId: input.ownerId,
-          action: 'admin.upstream.import',
-          outcome: 'ALLOWED',
-          targetFingerprint: binding.fileHash,
-        },
-      });
-      return result;
+      return commitVerifiedUpstreamAnalysisInTransaction(tx, input);
     },
     { timeout: 30000 },
   );

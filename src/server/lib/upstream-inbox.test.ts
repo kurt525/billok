@@ -44,6 +44,8 @@ describe('недоверенный входящий каталог OpenPGP', () 
   it('Passkey привязан к одному контейнеру, формату, полным отпечаткам и ревизиям', () => {
     const binding = {
       requestId: 'a'.repeat(32),
+      operationId: 'b'.repeat(32),
+      keyRevision: 1,
       releaseId: 'initial',
       releaseRevision: 1,
       billokSha: 'b'.repeat(40),

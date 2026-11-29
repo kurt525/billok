@@ -2938,6 +2938,14 @@ test('TASK-BILLOK-013: раздел обновлений доступен тол
   await expect(page.getByTestId('owner-updates-nav')).toBeVisible();
   await page.getByTestId('owner-updates-nav').click();
   await expect(page.getByTestId('owner-updates-page')).toBeVisible();
+  await expect(page.getByTestId('upstream-crypto-keys')).toContainText('Криптографические службы пока не подключены.');
+  expect(await trpcResult(await trpcQuery(page.request, 'admin.upstream.keys', undefined))).toMatchObject({
+    enabled: false,
+    server: null,
+    keys: [],
+  });
+  expect((await trpcMutation(page.request, 'admin.upstream.prepareExport', { releaseId: 'initial' })).ok()).toBe(false);
+  expect((await trpcMutation(page.request, 'admin.upstream.prepareKey', { armor: 'YWJj' })).ok()).toBe(false);
   const historical = page.getByRole('button', { name: 'Первичный исторический выпуск' });
   await expect(historical).toBeVisible({ timeout: 90000 });
   await historical.click();
@@ -2958,4 +2966,5 @@ test('TASK-BILLOK-013: раздел обновлений доступен тол
   await signInAsSeedAdmin(page);
   await page.goto('/admin/updates', { waitUntil: 'domcontentloaded' });
   await expect(page.getByTestId('owner-updates-page')).toHaveCount(0);
+  expect((await trpcQuery(page.request, 'admin.upstream.keys', undefined)).ok()).toBe(false);
 });
