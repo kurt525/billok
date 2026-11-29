@@ -45,7 +45,8 @@ function ExternalCommit({ sha }: { sha: string }) {
     </a>
   );
 }
-function DecisionCard({ card, refresh }: { card: Card; refresh: () => void }) {
+function DecisionCard({ card, refresh }: { card: Card; refresh: () => Promise<unknown> }) {
+  const utils = trpc.useUtils();
   const [editing, setEditing] = useState(false);
   const [decision, setDecision] = useState<Decision>(card.decision.decision);
   const [comment, setComment] = useState(card.decision.comment === '-' ? '' : card.decision.comment);
@@ -57,16 +58,23 @@ function DecisionCard({ card, refresh }: { card: Card; refresh: () => void }) {
     { enabled: showHistory, retry: false },
   );
   const save = trpc.admin.upstream.decision.useMutation({
-    onSuccess: () => {
+    onSuccess: async () => {
+      // The card is remounted for a new decision revision. Do not fetch a
+      // closed history panel from the old component or allow another edit
+      // while the authoritative card is still being refreshed.
+      await utils.admin.upstream.history.invalidate({ cardId: card.id }, { refetchType: 'none' });
+      await refresh();
       setEditing(false);
-      refresh();
-      void history.refetch();
     },
   });
   const linked = card.implementationState !== 'not_started';
   const analysis = card.analysis;
   return (
-    <article className="min-w-0 space-y-3 rounded-xl border p-3 break-words" data-testid="upstream-analysis-card">
+    <article
+      className="min-w-0 space-y-3 rounded-xl border p-3 break-words"
+      data-testid="upstream-analysis-card"
+      data-decision-revision={card.decision.revision}
+    >
       <h3 className="font-semibold">{analysis.titleRu}</h3>
       <p className="text-sm">{recommendations[analysis.recommendation]}</p>
       <p className="whitespace-pre-wrap">{analysis.descriptionRu}</p>
@@ -94,7 +102,11 @@ function DecisionCard({ card, refresh }: { card: Card; refresh: () => void }) {
         ))}
       </details>
       <p className="font-medium">{decisions[card.decision.decision]}</p>
-      {card.decision.comment !== '-' && <p className="whitespace-pre-wrap text-sm">{card.decision.comment}</p>}
+      {card.decision.comment !== '-' && (
+        <p data-testid="upstream-saved-comment" className="whitespace-pre-wrap text-sm">
+          {card.decision.comment}
+        </p>
+      )}
       {linked && (
         <p className="text-sm">
           Связанная задача: {card.linkedTask}. Изменение решения не отменяет работу и не откатывает код.
@@ -191,20 +203,27 @@ function DecisionCard({ card, refresh }: { card: Card; refresh: () => void }) {
       <Button
         variant="ghost"
         className="w-full min-h-11"
+        aria-expanded={showHistory}
+        disabled={save.isPending}
         onClick={() => {
-          setShowHistory(!showHistory);
+          setShowHistory((visible) => !visible);
           setBefore(undefined);
         }}
       >
         История решений
       </Button>
       {showHistory && (
-        <div className="space-y-2 text-sm">
+        <div className="space-y-2 text-sm" data-testid="upstream-decision-history">
           {history.isPending && <p>Загрузка…</p>}
           {history.isError && <p role="alert">Не удалось загрузить историю.</p>}
           {history.data?.items.length === 0 && <p>Изменений пока нет.</p>}
           {history.data?.items.map((event) => (
-            <div className="rounded border p-2 break-words" key={event.revision}>
+            <div
+              className="rounded border p-2 break-words"
+              key={event.revision}
+              data-testid="upstream-history-event"
+              data-revision={event.revision}
+            >
               <p>{time(event.changedAt)}</p>
               <p>
                 {decisions[event.previous]} → {decisions[event.value]}
@@ -311,7 +330,7 @@ function ReleasePanel({
         <DecisionCard
           key={card.id + ':' + card.decision.revision + ':' + card.analysisRevision}
           card={card}
-          refresh={() => void query.refetch()}
+          refresh={() => query.refetch()}
         />
       ))}
       {!data.pending.length && !data.cards.length && (

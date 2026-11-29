@@ -3125,7 +3125,12 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
     await auditMobileViewport(page, width, 'Редактирование решения');
     await auditMobileTarget(save, width, 'Подтвердить решение');
     await save.click();
-    await expect(card.getByText(comment, { exact: true })).toBeVisible();
+    // A controlled textarea also exposes its defaultValue as text.
+    // Wait for the newly committed card revision, not the edit buffer.
+    const committedRevision = baseRevision + i + 1;
+    await expect(card).toHaveAttribute('data-decision-revision', String(committedRevision));
+    await expect(card.getByLabel('Комментарий', { exact: true })).toHaveCount(0);
+    await expect(card.getByTestId('upstream-saved-comment')).toHaveText(comment);
     await expect
       .poll(async () => {
         const current = await trpcResult(await trpcQuery(page.request, 'admin.upstream.release', { releaseId }));
@@ -3133,10 +3138,20 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
         return latestDecision;
       })
       .toMatchObject({ decision: vote, comment, revision: baseRevision + i + 1 });
-    await card.getByRole('button', { name: 'История решений' }).click();
-    await expect(card.getByText('Комментарий:', { exact: false }).first()).toBeVisible();
+    const historyResponse = await trpcResult(await trpcQuery(page.request, 'admin.upstream.history', { cardId }));
+    expect(historyResponse.items[0]).toMatchObject({ revision: committedRevision, value: vote, comment });
+    const historyButton = card.getByRole('button', { name: 'История решений' });
+    await expect(historyButton).toHaveAttribute('aria-expanded', 'false');
+    await historyButton.click();
+    await expect(historyButton).toHaveAttribute('aria-expanded', 'true');
+    const historyPanel = card.getByTestId('upstream-decision-history');
+    const event = historyPanel
+      .getByTestId('upstream-history-event')
+      .and(historyPanel.locator('[data-revision="' + committedRevision + '"]'));
+    await expect(event.getByText('Комментарий:', { exact: false })).toContainText(comment);
     await auditMobileViewport(page, width, 'История голосования');
-    await card.getByRole('button', { name: 'История решений' }).click();
+    await historyButton.click();
+    await expect(historyPanel).toHaveCount(0);
     // The enabled crypto presentation covers long filenames and hashes.
     await section.getByLabel('Входящий контейнер .gpg').selectOption(containerId);
     await section.getByLabel('SHA-256 исходного анализа из доверенного диалога').fill(expectedHash);

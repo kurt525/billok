@@ -550,6 +550,21 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       comment: 'Согласовано',
       acknowledgeLinkedTask: false,
     });
+    const historyAfterFirstVote = await caller.admin.upstream.history({ cardId });
+    expect(historyAfterFirstVote).toMatchObject({
+      items: [
+        {
+          revision: 1,
+          previous: 'pending',
+          value: 'accepted',
+          previousComment: '-',
+          comment: 'Согласовано',
+          analysisRevision: 1,
+        },
+      ],
+      next: null,
+    });
+    expect(historyAfterFirstVote.items[0]?.changedAt).toBeInstanceOf(Date);
     const stale = await prepareDecisionExport(store, actor, day);
     const staleToken = await approve('UPSTREAM_EXPORT', stale.targetId);
     await updateUpstreamDecision(store, owner.id, {
@@ -647,6 +662,18 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       expect((await store.upstreamDecision.findUniqueOrThrow({ where: { cardId } })).revision).toBe(revision);
     }
     expect(await store.upstreamDecisionEvent.count()).toBe(5);
+    const historyAfterReimport = await caller.admin.upstream.history({ cardId });
+    expect(historyAfterReimport.items.map((event) => event.revision)).toEqual([5, 4, 3, 2, 1]);
+    expect(historyAfterReimport.items[0]).toMatchObject({
+      value: 'pending',
+      comment: 'QA решение pending',
+      analysisRevision: 2,
+    });
+    const older = await caller.admin.upstream.history({ cardId, before: 3 });
+    expect(older.items.map((event) => event.revision)).toEqual([2, 1]);
+    await expect(ordinaryCaller.admin.upstream.history({ cardId })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    console.log('FLOW_HISTORY_API=PASS');
+
     expect(JSON.parse(decoded.payload.toString()).items[0]).toMatchObject({
       decision: 'deferred',
       decisionRevision: 2,
