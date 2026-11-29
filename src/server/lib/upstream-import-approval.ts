@@ -1,0 +1,66 @@
+import { createHash } from 'node:crypto';
+import type { Prisma } from '@/generated/prisma/client';
+import { consumeOwnerPasskeyActionProof } from './owner-passkey-action-approval';
+import { isAnalysisReleaseId } from './upstream-analysis-contract';
+
+export type VerifiedImportBinding = Readonly<{
+  requestId: string;
+  releaseId: string;
+  releaseRevision: number;
+  billokSha: string;
+  fileHash: string;
+  signerFingerprint: string;
+  analysisContainerHash: string;
+  checksumContainerHash: string;
+}>;
+
+// Fixed and domain-separated, no arbitrary action payload. The crypto
+// integration must construct this only from independently verified metadata.
+export function upstreamImportApprovalTarget(input: VerifiedImportBinding) {
+  if (
+    !/^[a-f0-9]{32}$/u.test(input.requestId) ||
+    !isAnalysisReleaseId(input.releaseId) ||
+    !Number.isSafeInteger(input.releaseRevision) ||
+    input.releaseRevision < 0 ||
+    !/^[a-f0-9]{40}$/u.test(input.billokSha) ||
+    ![input.fileHash, input.signerFingerprint, input.analysisContainerHash, input.checksumContainerHash].every((v) =>
+      /^[a-f0-9]{64}$/u.test(v),
+    )
+  )
+    throw new Error('IMPORT_BINDING');
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        'billok-upstream-import-v1',
+        input.requestId,
+        input.releaseId,
+        input.releaseRevision,
+        input.billokSha,
+        input.fileHash,
+        input.signerFingerprint,
+        input.analysisContainerHash,
+        input.checksumContainerHash,
+      ]),
+    )
+    .digest('hex');
+}
+
+// Internal only. Must be called under the locked owner+release transaction,
+// after rechecking the immutable package and certificate policy.
+export async function redeemUpstreamImportApproval(
+  tx: Prisma.TransactionClient,
+  input: {
+    ownerId: string;
+    sessionHash: string;
+    token: string;
+    binding: VerifiedImportBinding;
+  },
+) {
+  await consumeOwnerPasskeyActionProof(tx, {
+    userId: input.ownerId,
+    sessionHash: input.sessionHash,
+    approvalToken: input.token,
+    action: 'UPSTREAM_IMPORT',
+    targetId: upstreamImportApprovalTarget(input.binding),
+  });
+}

@@ -26,6 +26,7 @@ vi.mock('@/server/lib/owner-passkey-action-approval', () => ({
       'OWNER_SETTING_UPDATE',
       'IMPERSONATE',
       'ADMIN_EXPORT',
+      'UPSTREAM_IMPORT',
     ].includes(value as string),
   OWNER_APPROVAL_BINDING_COOKIE: 'billok-owner-approval',
 }));
@@ -120,6 +121,14 @@ describe('Issue #1 6.10.2.2: approval/start requires logged-in owner', () => {
     expect((await POST(createRequest({ action: 'ADD' }))).status).toBe(403);
     rateMock.mockReturnValueOnce({ allowed: false });
     expect((await POST(createRequest({ action: 'ADD' }))).status).toBe(429);
+    expect(beginMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('TASK-BILLOK-013: неподключённый криптоимпорт закрыт', () => {
+  it('не выдаёт доказательство для импорта до проверенного предпросмотра', async () => {
+    const response = await POST(createRequest({ action: 'UPSTREAM_IMPORT', targetId: 'a'.repeat(64) }));
+    expect(response.status).toBe(403);
     expect(beginMock).not.toHaveBeenCalled();
   });
 });

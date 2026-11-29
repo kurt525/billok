@@ -1,0 +1,275 @@
+{
+  "reviewDate": "2026-11-29",
+  "entries": [
+    {
+      "sha": "51f5358f4c3adb37257edac6546f6441067c3a16",
+      "subject": "Русские формы множественного числа.",
+      "upstreamPr": 442
+    },
+    {
+      "sha": "431af54a12e521dd709dcb3f9601985142f445df",
+      "subject": "Общие настройки SMTP.",
+      "upstreamPr": 448
+    },
+    {
+      "sha": "6e2f7ca37931c190d566ff796f26288b138f95e7",
+      "subject": "Сервер сброса паролей.",
+      "upstreamPr": 449
+    },
+    {
+      "sha": "bbb875dd6a164e9dd6d26ad1df69c80b4b596ba7",
+      "subject": "Zod внутри Meridian.",
+      "upstreamPr": 463
+    },
+    {
+      "sha": "2965a7b7380832c9ac56036d0a32ee0181dd259a",
+      "subject": "Страницы восстановления пароля.",
+      "upstreamPr": 450
+    },
+    {
+      "sha": "e242e8eff6b8bf0a7ee78935707bc507053ca309",
+      "subject": "Исправление зависимости body-parser для аудита.",
+      "upstreamPr": 465
+    },
+    {
+      "sha": "f2bef2137554626117b00d601c1ffb2847d8fd5f",
+      "subject": "Защита смены пароля.",
+      "upstreamPr": 451
+    },
+    {
+      "sha": "e2d175a7598b207ff19c9a2a4eda28c13235335c",
+      "subject": "Отзыв прежних сессий при изменении учётных данных.",
+      "upstreamPr": 452
+    },
+    {
+      "sha": "b12fbf97206272b53df4074715506b01058d9e47",
+      "subject": "Уведомления о смене пароля.",
+      "upstreamPr": 453
+    },
+    {
+      "sha": "b13b544dd947272856276552bf573dfeb79a42c5",
+      "subject": "Внешний PostgreSQL.",
+      "upstreamPr": 468
+    },
+    {
+      "sha": "83ccaeab6d725162fc24eb5c665b76b75cbbdecf",
+      "subject": "Обновление embedded-postgres.",
+      "upstreamPr": 256
+    },
+    {
+      "sha": "e9ead021588a60dec8a067e33f2cdec44aa047bf",
+      "subject": "Пакет обновлений npm.",
+      "upstreamPr": 443
+    },
+    {
+      "sha": "82daff77125a64fa5ca1e5710350aadcbf651b73",
+      "subject": "Обновление fast-uri.",
+      "upstreamPr": 467
+    },
+    {
+      "sha": "3942d9f5aa38f3025cbdad85c197227d2967c342",
+      "subject": "Обновление Vite.",
+      "upstreamPr": 316
+    },
+    {
+      "sha": "36d7ea35d30a924408c8fc1ca7e3dbb126fdae5f",
+      "subject": "Обновление hono.",
+      "upstreamPr": 313
+    },
+    {
+      "sha": "fa1dee3fcb3ef07896ea16a5509e5d01fb227410",
+      "subject": "Совпадение показанных и сохранённых долей чека.",
+      "upstreamPr": 474
+    },
+    {
+      "sha": "2e43fdb5c36e6aad4a0595f5261ac2368d6b050a",
+      "subject": "Проверка state при Cloudflare OIDC.",
+      "upstreamPr": 475
+    },
+    {
+      "sha": "d248e9e5e4c5e263d9dad7a7bf0f479051287eaa",
+      "subject": "Поиск и дозагрузка истории расходов группы.",
+      "upstreamPr": 476
+    },
+    {
+      "sha": "6cd0de33c46b146e9e3d3c736702ae814cd40d8e",
+      "subject": "Устранение дублей и обработка ошибок дозагрузки расходов.",
+      "upstreamPr": 480
+    },
+    {
+      "sha": "3c5637e0827081fa482944ac04bfa5a70823ee8c",
+      "subject": "Модель OpenAI Codex.",
+      "upstreamPr": 481
+    },
+    {
+      "sha": "a19e47c541d0b2596014df779198a0ffca704d43",
+      "subject": "Чтение cookie Auth.js за HTTPS-прокси.",
+      "upstreamPr": 483
+    },
+    {
+      "sha": "2dcbe86d66a93ad843223f824df8a876094170f3",
+      "subject": "Редактирование размера упрощённой группы участника.",
+      "upstreamPr": 485
+    },
+    {
+      "sha": "8e61a482d8f3d48171e9f07a430ab5f15a8c7f1e",
+      "subject": "Определение администратора по ADMIN_EMAIL.",
+      "upstreamPr": 484
+    },
+    {
+      "sha": "5dfc18e7f536cda030deccaf149367b6b558d6d7",
+      "subject": "Безусловное доверие Host.",
+      "upstreamPr": 489
+    },
+    {
+      "sha": "17dc0bd658c63bccaeabee09dcb63b2d5b8f229d",
+      "subject": "Режим обслуживания и восстановление backup.",
+      "upstreamPr": 490
+    },
+    {
+      "sha": "d3682e7be7d53d8c1b7d69c852b7f8878dbf932f",
+      "subject": "Справедливое распределение остаточных копеек.",
+      "upstreamPr": 496
+    },
+    {
+      "sha": "c15ba5bdbdc99c93b96c10d4b1767f398b018916",
+      "subject": "Распознавание и смена валюты чека.",
+      "upstreamPr": 498
+    },
+    {
+      "sha": "5decda4a345ea7893775376c8b2dcb5956cfd1cc",
+      "subject": "Запрет удаления группы с непогашенным балансом.",
+      "upstreamPr": 500
+    },
+    {
+      "sha": "1368646bcb6a5facf145ac0ed27543cac8fa0bac",
+      "subject": "Лимиты загрузок и AI-распознавания.",
+      "upstreamPr": 501
+    },
+    {
+      "sha": "2731eece595f58c4773aa4deaee3095d6beb4abd",
+      "subject": "Обновление docker/login-action.",
+      "upstreamPr": 469
+    },
+    {
+      "sha": "c1db47a11067afd7dc25ba1326ad60ab11a30754",
+      "subject": "Обновление @hono/node-server.",
+      "upstreamPr": 504
+    },
+    {
+      "sha": "1055ea61ef3886ffa6d7235a735a28853fdaa359",
+      "subject": "Групповое обновление зависимостей npm.",
+      "upstreamPr": 499
+    },
+    {
+      "sha": "e14876dea91907d4c4d941ea554ee0e2791e8139",
+      "subject": "TypeScript 6.",
+      "upstreamPr": 258
+    },
+    {
+      "sha": "2fad430061687fa42938f5c2a2b308301b9cc388",
+      "subject": "dotenv 18.",
+      "upstreamPr": 473
+    },
+    {
+      "sha": "21495845e9f62e0ee76ed3d880d1c6ae12d47159",
+      "subject": "Обновление OpenAI SDK.",
+      "upstreamPr": 471
+    },
+    {
+      "sha": "3c6ba547f2709ea44c68c5a4c83911fd1858edf6",
+      "subject": "Сохранение расчётов с бывшими участниками.",
+      "upstreamPr": 505
+    },
+    {
+      "sha": "630fbdc1cf72e1772a8fdab5f04172162b47414f",
+      "subject": "Скидки из отсканированного чека.",
+      "upstreamPr": 508
+    },
+    {
+      "sha": "5dc54706cd5ea569a9e5c71e8a8d7f6783612d15",
+      "subject": "Авторизация Claude/Meridian.",
+      "upstreamPr": 510
+    },
+    {
+      "sha": "2132ddf62fb0832d9b5c80ae7bd9ada65411a357",
+      "subject": "Восстановление удалённых расходов и платежей.",
+      "upstreamPr": 512
+    },
+    {
+      "sha": "503ca3b36b1ae8bcecea4f7238c680a622406b00",
+      "subject": "Ротация пароля встроенной PostgreSQL.",
+      "upstreamPr": 511
+    },
+    {
+      "sha": "f1280bbf6dc90424d412d72b99e3d4af429893af",
+      "subject": "Итог чека по текущим позициям.",
+      "upstreamPr": 516
+    },
+    {
+      "sha": "6de0c790e78debe3c9927d77af5723e09eb540a2",
+      "subject": "Максимальная длина паролей bcrypt.",
+      "upstreamPr": 520
+    },
+    {
+      "sha": "59f6b160e089f7acf38e460699d0e5da1f174912",
+      "subject": "Назначение администраторов группы её владельцем.",
+      "upstreamPr": 519
+    },
+    {
+      "sha": "4049562c344d1cbcf5ced6afbe29b56f02e89700",
+      "subject": "Обычный участник регистрирует только собственные платежи.",
+      "upstreamPr": 515
+    },
+    {
+      "sha": "1fa9c58672a6d361fcdbf64373bc75340a6174b9",
+      "subject": "Возврат на вход после окончания сессии.",
+      "upstreamPr": 518
+    },
+    {
+      "sha": "c11375a8aa80909dca7d97ed5c1851d64ed54202",
+      "subject": "Сохранение названия и чаевых при отложенном редактировании.",
+      "upstreamPr": 517
+    },
+    {
+      "sha": "99f4006b1ec36dbdb0441b633eb0e6ff267cc923",
+      "subject": "Дата расхода по дате чека.",
+      "upstreamPr": 534
+    },
+    {
+      "sha": "33f1c6c9780d57ae678b9becec3b3510c1e0a4cb",
+      "subject": "Лимит только неудачных входов.",
+      "upstreamPr": 533
+    },
+    {
+      "sha": "78306965af5b99d29387b173a69c91630f34c821",
+      "subject": "Валюты без дробной части JPY/KRW.",
+      "upstreamPr": 535
+    },
+    {
+      "sha": "df26e34f5662c3d92ebd6ee9cbe8f6d9d5429781",
+      "subject": "Повторное обновление hono.",
+      "upstreamPr": 539
+    },
+    {
+      "sha": "0d5c6a05913536aa8234e652176b1deae4857e86",
+      "subject": "Новый пакет npm minor/patch.",
+      "upstreamPr": 540
+    },
+    {
+      "sha": "3c3cc4b483bd91e004c48408f871d8e1d7bb0555",
+      "subject": "Обновление CI actions.",
+      "upstreamPr": 521
+    },
+    {
+      "sha": "22686711639b1a59b555b1951723120017d6a888",
+      "subject": "Vitest и minimatch.",
+      "upstreamPr": 542
+    },
+    {
+      "sha": "b802d7150c8fe204f54f4dc9776bfae1a76f98d5",
+      "subject": "Удаление ушедших участников из незавершённых чеков.",
+      "upstreamPr": 543
+    }
+  ]
+}

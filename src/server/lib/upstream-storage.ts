@@ -1,0 +1,605 @@
+import { createHash } from 'node:crypto';
+import { redeemUpstreamImportApproval, type VerifiedImportBinding } from './upstream-import-approval';
+import type { Prisma, PrismaClient } from '@/generated/prisma/client';
+import initialLedger from './upstream-initial-ledger.json';
+import { AppError } from './app-error';
+import { requireOwner } from './owner-access';
+import {
+  createAnalysisRequest,
+  RECOMMENDATIONS,
+  validateAnalysisFile,
+  type AnalysisCard,
+} from './upstream-analysis-contract';
+import {
+  changeDecision,
+  decisionCardId,
+  DecisionError,
+  exportDecisions,
+  type Decision,
+  type DecisionRecord,
+  type ExportCard,
+} from './upstream-review-decisions';
+import { addDays, moscowWeek, type DiscoverySnapshot } from './upstream-snapshot';
+import { prepareUpstreamNotice } from './upstream-review-notice';
+
+type Store = Prisma.TransactionClient;
+export async function lockUpdates(tx: Store) {
+  // One project-local transaction lock, also used by discovery and notice enqueue.
+  await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(132026013)`;
+}
+export async function lockUpdatesOwner(tx: Store, ownerId: string) {
+  await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${ownerId} FOR UPDATE`;
+  await tx.$queryRaw`SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE`;
+  await requireOwner(tx, ownerId);
+  await lockUpdates(tx);
+}
+
+export async function ensureInitialRelease(tx: Store) {
+  const exists = await tx.upstreamRelease.findUnique({ where: { id: 'initial' } });
+  if (exists) return;
+  await tx.upstreamRelease.create({ data: { id: 'initial', startDate: '-', endDate: '-' } });
+  await tx.upstreamDiscovery.createMany({
+    data: initialLedger.entries.map((entry) => ({
+      sha: entry.sha,
+      releaseId: 'initial',
+      upstreamSubject: entry.subject.slice(0, 1000),
+      upstreamPr: entry.upstreamPr,
+      discoveredAt: new Date(initialLedger.reviewDate + 'T00:00:00Z'),
+    })),
+  });
+}
+
+export async function applyDiscoverySnapshot(db: PrismaClient, snapshot: DiscoverySnapshot) {
+  return db.$transaction(
+    async (tx) => {
+      await lockUpdates(tx);
+      await ensureInitialRelease(tx);
+      const previous = await tx.upstreamCollectorState.findUnique({ where: { id: 1 } });
+      const checkedAt = new Date(snapshot.checkedAt);
+      if (
+        previous &&
+        (previous.checkedAt > checkedAt ||
+          (previous.checkedAt.getTime() === checkedAt.getTime() && previous.snapshotHash !== snapshot.snapshotHash))
+      )
+        throw new Error('SNAPSHOT_ROLLBACK');
+      if (previous?.snapshotHash === snapshot.snapshotHash) return false;
+      for (const week of snapshot.weeks) {
+        const current = await tx.upstreamRelease.findUnique({ where: { id: week.releaseId } });
+        const time = week.checkedAt ? new Date(week.checkedAt) : null;
+        if (current?.checkedAt && (!time || current.checkedAt > time)) throw new Error('WEEK_ROLLBACK');
+        await tx.upstreamRelease.upsert({
+          where: { id: week.releaseId },
+          create: { id: week.releaseId, startDate: week.releaseId, endDate: week.endDate, checkedAt: time },
+          update: { checkedAt: time },
+        });
+        // Existing SHA identity and membership cannot be changed by a snapshot.
+        const existing = await tx.upstreamDiscovery.findMany({
+          where: { releaseId: week.releaseId },
+          select: {
+            sha: true,
+            upstreamSubject: true,
+            upstreamPr: true,
+            committedAt: true,
+            discoveredAt: true,
+            late: true,
+          },
+        });
+        const seen = new Set(week.items.map((row) => row.sha));
+        if (existing.some((row) => !seen.has(row.sha))) throw new Error('WEEK_TRUNCATED');
+        const oldBySha = new Map(existing.map((row) => [row.sha, row]));
+        for (const row of week.items) {
+          const old = oldBySha.get(row.sha);
+          if (
+            old &&
+            (old.upstreamSubject !== row.upstreamSubject ||
+              old.upstreamPr !== row.upstreamPr ||
+              old.committedAt?.getTime() !== new Date(row.committedAt).getTime() ||
+              old.discoveredAt.getTime() !== new Date(row.discoveredAt).getTime() ||
+              old.late !== row.late)
+          )
+            throw new Error('WEEK_METADATA_CHANGED');
+        }
+        const added = week.items.filter((row) => !oldBySha.has(row.sha));
+        if (added.length) {
+          await tx.upstreamDiscovery.createMany({
+            data: added.map((row) => ({
+              sha: row.sha,
+              releaseId: week.releaseId,
+              upstreamSubject: row.upstreamSubject,
+              upstreamPr: row.upstreamPr,
+              committedAt: new Date(row.committedAt),
+              discoveredAt: new Date(row.discoveredAt),
+              late: row.late,
+            })),
+          });
+          await tx.upstreamRelease.update({ where: { id: week.releaseId }, data: { revision: { increment: 1 } } });
+        }
+      }
+      // A snapshot is cumulative, so disappearance of an earlier release is an error.
+      const allWeeks = await tx.upstreamRelease.findMany({ where: { id: { not: 'initial' } }, select: { id: true } });
+      const supplied = new Set(snapshot.weeks.map((week) => week.releaseId));
+      if (allWeeks.some((week) => !supplied.has(week.id))) throw new Error('WEEK_MISSING');
+      const state = {
+        checkedAt,
+        snapshotHash: snapshot.snapshotHash,
+        billokSha: snapshot.billokSha,
+        upstreamSha: snapshot.upstreamSha,
+      };
+      await tx.upstreamCollectorState.upsert({ where: { id: 1 }, create: { id: 1, ...state }, update: state });
+      return true;
+    },
+    { timeout: 30000 },
+  );
+}
+
+export async function enqueueUpstreamNotice(db: PrismaClient, now = new Date()) {
+  return db.$transaction(
+    async (tx) => {
+      const owner = await tx.ownerBootstrap.findUnique({ where: { id: 1 }, select: { userId: true } });
+      if (!owner) return null;
+      await lockUpdatesOwner(tx, owner.userId);
+      const state = await tx.upstreamCollectorState.findUnique({ where: { id: 1 } });
+      if (!state) return null;
+      // Only weeks known to have ended by the last successful collector check.
+      const closedThrough = addDays(moscowWeek(state.checkedAt), -1);
+      const rows = await tx.upstreamRelease.findMany({
+        where: { id: { not: 'initial' }, endDate: { lte: closedThrough } },
+        include: { discoveries: { where: { noticeId: null }, orderBy: { sha: 'asc' }, take: 1000 } },
+        orderBy: { startDate: 'asc' },
+        take: 520,
+      });
+      let remaining = 1000;
+      const notice = prepareUpstreamNotice(
+        rows.map((week) => ({
+          releaseId: week.id,
+          endDate: week.endDate,
+          checkedAt: week.checkedAt?.toISOString() ?? null,
+          items: week.discoveries.slice(0, Math.max(0, remaining)).map((item) => {
+            remaining--;
+            return item;
+          }),
+        })),
+        new Set(),
+        closedThrough,
+      );
+      if (!notice) return null;
+      await tx.upstreamNotice.create({
+        data: {
+          id: notice.batchId,
+          ownerId: owner.userId,
+          subject: notice.message.subject,
+          text: notice.message.text,
+          nextAttemptAt: now,
+        },
+      });
+      const assigned = await tx.upstreamDiscovery.updateMany({
+        where: { sha: { in: notice.shas }, noticeId: null },
+        data: { noticeId: notice.batchId },
+      });
+      if (assigned.count !== notice.shas.length) throw new Error('NOTICE_CONFLICT');
+      return notice.batchId;
+    },
+    { timeout: 30000 },
+  );
+}
+
+export async function issueUpstreamRequest(
+  db: PrismaClient,
+  ownerId: string,
+  releaseId: string,
+  billokSha: string,
+  now = new Date(),
+) {
+  return db.$transaction(async (tx) => {
+    await lockUpdatesOwner(tx, ownerId);
+    await ensureInitialRelease(tx);
+    const state = await tx.upstreamCollectorState.findUnique({ where: { id: 1 } });
+    if (!state || state.billokSha !== billokSha) throw new AppError('CONFLICT');
+    const release = await tx.upstreamRelease.findUnique({
+      where: { id: releaseId },
+      include: { discoveries: { orderBy: { sha: 'asc' } } },
+    });
+    if (!release || (releaseId !== 'initial' && !release.checkedAt)) throw new AppError('BAD_REQUEST');
+    const shas = release.discoveries.map((row) => row.sha);
+    if (!shas.length || shas.length > 1000) throw new AppError('BAD_REQUEST');
+    const existing = await tx.upstreamAnalysisRequest.findFirst({
+      where: {
+        ownerId,
+        releaseId,
+        releaseRevision: release.revision,
+        billokSha,
+        consumedAt: null,
+        expiresAt: { gt: now },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    const request =
+      existing ??
+      (await (async () => {
+        const active = await tx.upstreamAnalysisRequest.count({
+          where: { ownerId, consumedAt: null, expiresAt: { gt: now } },
+        });
+        if (active >= 20) throw new AppError('TOO_MANY_REQUESTS');
+        const generated = createAnalysisRequest(releaseId, billokSha, shas, now.getTime());
+        return tx.upstreamAnalysisRequest.create({
+          data: {
+            id: generated.requestId,
+            ownerId,
+            releaseId,
+            releaseRevision: release.revision,
+            billokSha,
+            upstreamShas: shas,
+            expiresAt: new Date(generated.expiresAt),
+          },
+        });
+      })());
+    return {
+      schemaVersion: 1,
+      documentType: 'billok-upstream-request',
+      requestId: request.id,
+      releaseId,
+      billokSha,
+      upstreamShas: request.upstreamShas,
+      expiresAt: request.expiresAt.toISOString(),
+    };
+  });
+}
+
+export async function initializeUpstreamStorage(db: PrismaClient) {
+  await db.$transaction(async (tx) => {
+    await lockUpdates(tx);
+    await ensureInitialRelease(tx);
+  });
+}
+export async function listUpstreamReleases(db: PrismaClient, ownerId: string) {
+  return db.$transaction(async (tx) => {
+    await lockUpdatesOwner(tx, ownerId);
+    const releases = await tx.upstreamRelease.findMany({
+      orderBy: { startDate: 'desc' },
+      take: 521,
+      select: {
+        id: true,
+        startDate: true,
+        endDate: true,
+        checkedAt: true,
+        _count: { select: { discoveries: true, cards: true } },
+      },
+    });
+    const check = await tx.upstreamCollectorState.findUnique({ where: { id: 1 }, select: { checkedAt: true } });
+    return { releases, checkedAt: check?.checkedAt ?? null };
+  });
+}
+
+export async function readRelease(tx: Store, releaseId: string) {
+  const release = await tx.upstreamRelease.findUnique({
+    where: { id: releaseId },
+    include: {
+      discoveries: { where: { cardId: null }, orderBy: { sha: 'asc' } },
+      cards: {
+        orderBy: { id: 'asc' },
+        include: {
+          discoveries: { orderBy: { sha: 'asc' } },
+          analyses: { orderBy: { revision: 'desc' }, take: 1 },
+          decision: { include: { history: { orderBy: { revision: 'desc' }, take: 1 } } },
+        },
+      },
+    },
+  });
+  if (!release) throw new AppError('NOT_FOUND');
+  const cards = release.cards.map((card) => {
+    const analysis = card.analyses[0];
+    const decision = card.decision;
+    if (
+      !analysis ||
+      !decision ||
+      analysis.revision !== card.analysisRevision ||
+      !RECOMMENDATIONS.includes(analysis.recommendation as AnalysisCard['recommendation'])
+    )
+      throw new Error('INVALID_STORED_ANALYSIS');
+    const current: DecisionRecord = {
+      revision: decision.revision,
+      decision: decision.value,
+      comment: decision.comment,
+      history: decision.history.map((event) => ({
+        revision: event.revision,
+        previous: event.previous,
+        decision: event.value,
+        previousComment: event.previousComment,
+        comment: event.comment,
+        ownerId: event.ownerId,
+        analysisRevision: event.analysisRevision,
+        changedAt: event.changedAt.toISOString(),
+      })),
+    };
+    const exportCard: ExportCard = {
+      analysis: {
+        upstreamShas: card.discoveries.map((row) => row.sha),
+        titleRu: analysis.titleRu,
+        descriptionRu: analysis.descriptionRu,
+        billokStateRu: analysis.billokStateRu,
+        evidenceRu: analysis.evidenceRu,
+        benefitRu: analysis.benefitRu,
+        risksRu: analysis.risksRu,
+        componentsRu: analysis.componentsRu,
+        migrationRu: analysis.migrationRu,
+        recommendation: analysis.recommendation as AnalysisCard['recommendation'],
+        recommendationReasonRu: analysis.recommendationReasonRu,
+      },
+      analysisRevision: analysis.revision,
+      billokSha: analysis.billokSha,
+      decision: current,
+      upstreamPullRequests: [
+        ...new Set(card.discoveries.flatMap((row) => (row.upstreamPr === null ? [] : [row.upstreamPr]))),
+      ],
+      implementationState: card.implementationState,
+      linkedTask: card.linkedTask ?? '-',
+      linkedPullRequest: card.linkedPullRequest,
+    };
+    return { id: card.id, ...exportCard };
+  });
+  return {
+    releaseId: release.id,
+    startDate: release.startDate,
+    endDate: release.endDate,
+    checkedAt: release.checkedAt,
+    pending: release.discoveries.map(({ sha, upstreamSubject, upstreamPr, late }) => ({
+      sha,
+      upstreamSubject,
+      upstreamPr,
+      late,
+    })),
+    cards,
+  };
+}
+
+export async function updateUpstreamDecision(
+  db: PrismaClient,
+  ownerId: string,
+  input: {
+    cardId: string;
+    expectedRevision: number;
+    expectedAnalysisRevision: number;
+    decision: Decision;
+    comment: string;
+    acknowledgeLinkedTask: boolean;
+  },
+) {
+  return db.$transaction(async (tx) => {
+    await lockUpdatesOwner(tx, ownerId);
+    const card = await tx.upstreamCard.findUnique({ where: { id: input.cardId }, include: { decision: true } });
+    if (!card?.decision || card.analysisRevision !== input.expectedAnalysisRevision) throw new AppError('CONFLICT');
+    const current: DecisionRecord = {
+      revision: card.decision.revision,
+      decision: card.decision.value,
+      comment: card.decision.comment,
+      history: [],
+    };
+    let next;
+    try {
+      next = changeDecision(current, input, {
+        ownerId,
+        analysisRevision: card.analysisRevision,
+        implementationState: card.implementationState,
+        now: new Date(),
+      });
+    } catch (error) {
+      if (error instanceof DecisionError) throw new AppError(error.code === 'INVALID' ? 'BAD_REQUEST' : 'CONFLICT');
+      throw error;
+    }
+    if (next === current) return { revision: current.revision };
+    const event = next.history[0]!;
+    const changed = await tx.upstreamDecision.updateMany({
+      where: { cardId: card.id, revision: current.revision },
+      data: { revision: next.revision, value: next.decision, comment: next.comment },
+    });
+    if (changed.count !== 1) throw new AppError('CONFLICT');
+    await tx.upstreamDecisionEvent.create({
+      data: {
+        cardId: card.id,
+        revision: event.revision,
+        previous: event.previous,
+        value: event.decision,
+        previousComment: event.previousComment,
+        comment: event.comment,
+        ownerId,
+        analysisRevision: event.analysisRevision,
+        changedAt: new Date(event.changedAt),
+      },
+    });
+    await tx.upstreamRelease.update({ where: { id: card.releaseId }, data: { revision: { increment: 1 } } });
+    return { revision: next.revision };
+  });
+}
+
+export async function exportUpstreamRelease(db: PrismaClient, ownerId: string, releaseId: string) {
+  return db.$transaction(async (tx) => {
+    await lockUpdatesOwner(tx, ownerId);
+    const release = await readRelease(tx, releaseId);
+    // Unanalyzed rows have no owner vote. Do not silently drop them.
+    const data = JSON.parse(exportDecisions(release, release.cards, new Date()));
+    return (
+      JSON.stringify(
+        {
+          ...data,
+          awaitingAnalysis: release.pending.map((row) => ({
+            ...row,
+            decision: 'pending',
+            analysisRevision: 0,
+            decisionRevision: 0,
+          })),
+        },
+        null,
+        2,
+      ) + '\n'
+    );
+  });
+}
+
+// Internal persistence primitive for the future crypto integration. No HTTP
+// caller can invoke it. The caller must lock owner+release, verify the exact
+// registered certificates and both immutable containers and redeem the
+// UPSTREAM_IMPORT proof in this SAME transaction before calling this.
+async function persistValidatedAnalysis(
+  tx: Store,
+  ownerId: string,
+  requestId: string,
+  verifiedJson: Uint8Array,
+  verifiedChecksum: string,
+  currentBillokSha: string,
+  now = new Date(),
+) {
+  const request = await tx.upstreamAnalysisRequest.findUnique({ where: { id: requestId }, include: { release: true } });
+  if (
+    !request ||
+    request.ownerId !== ownerId ||
+    request.consumedAt ||
+    request.release.revision !== request.releaseRevision
+  )
+    throw new AppError('CONFLICT');
+  const state = await tx.upstreamCollectorState.findUnique({ where: { id: 1 } });
+  if (!state || state.billokSha !== currentBillokSha) throw new AppError('CONFLICT');
+  const analysis = validateAnalysisFile(
+    verifiedJson,
+    verifiedChecksum,
+    {
+      requestId: request.id,
+      releaseId: request.releaseId,
+      billokSha: request.billokSha,
+      upstreamShas: request.upstreamShas,
+      expiresAt: request.expiresAt.getTime(),
+      consumed: false,
+    },
+    currentBillokSha,
+    now.getTime(),
+  );
+  const rows = await tx.upstreamDiscovery.findMany({
+    where: { releaseId: request.releaseId, sha: { in: request.upstreamShas } },
+  });
+  if (rows.length !== request.upstreamShas.length) throw new AppError('CONFLICT');
+  const bySha = new Map(rows.map((row) => [row.sha, row]));
+  for (const item of analysis.items) {
+    const id = decisionCardId(request.releaseId, item.upstreamShas);
+    if (
+      item.upstreamShas.some((sha) => {
+        const row = bySha.get(sha);
+        return !row || (row.cardId !== null && row.cardId !== id);
+      })
+    )
+      throw new AppError('CONFLICT');
+    const card = await tx.upstreamCard.findUnique({
+      where: { id },
+      include: { discoveries: { select: { sha: true } } },
+    });
+    if (
+      card &&
+      (card.releaseId !== request.releaseId ||
+        card.discoveries.length !== item.upstreamShas.length ||
+        card.discoveries.some((row) => !item.upstreamShas.includes(row.sha)))
+    )
+      throw new AppError('CONFLICT');
+    const revision = (card?.analysisRevision ?? 0) + 1;
+    if (card) {
+      await tx.upstreamCard.update({ where: { id }, data: { analysisRevision: revision } });
+    } else {
+      await tx.upstreamCard.create({
+        data: { id, releaseId: request.releaseId, analysisRevision: revision, decision: { create: {} } },
+      });
+      const assigned = await tx.upstreamDiscovery.updateMany({
+        where: { releaseId: request.releaseId, sha: { in: item.upstreamShas }, cardId: null },
+        data: { cardId: id },
+      });
+      if (assigned.count !== item.upstreamShas.length) throw new AppError('CONFLICT');
+    }
+    await tx.upstreamAnalysisRevision.create({
+      data: {
+        cardId: id,
+        revision,
+        requestId,
+        billokSha: analysis.billokSha,
+        fileHash: analysis.sha256,
+        titleRu: item.titleRu,
+        descriptionRu: item.descriptionRu,
+        billokStateRu: item.billokStateRu,
+        evidenceRu: item.evidenceRu,
+        benefitRu: item.benefitRu,
+        risksRu: item.risksRu,
+        componentsRu: item.componentsRu,
+        migrationRu: item.migrationRu,
+        recommendation: item.recommendation,
+        recommendationReasonRu: item.recommendationReasonRu,
+      },
+    });
+  }
+  const consumed = await tx.upstreamAnalysisRequest.updateMany({
+    where: { id: requestId, ownerId, consumedAt: null, expiresAt: { gt: now } },
+    data: { consumedAt: now, importedHash: analysis.sha256 },
+  });
+  if (consumed.count !== 1) throw new AppError('CONFLICT');
+  const release = await tx.upstreamRelease.updateMany({
+    where: { id: request.releaseId, revision: request.releaseRevision },
+    data: { revision: { increment: 1 } },
+  });
+  if (release.count !== 1) throw new AppError('CONFLICT');
+  return { requestId, fileHash: analysis.sha256, count: analysis.items.length };
+}
+
+// No route calls this until the certificate registry/verification worker is
+// implemented. The future caller must obtain and recheck verification from
+// that trusted service, never from request JSON. Even then a separate exact
+// Passkey proof is mandatory and consumed in the same transaction.
+export async function commitVerifiedUpstreamAnalysis(
+  db: PrismaClient,
+  input: {
+    ownerId: string;
+    sessionHash: string;
+    approvalToken: string;
+    binding: VerifiedImportBinding;
+    verifiedJson: Uint8Array;
+    verifiedChecksum: string;
+    currentBillokSha: string;
+  },
+) {
+  return db.$transaction(
+    async (tx) => {
+      await lockUpdatesOwner(tx, input.ownerId);
+      const binding = input.binding;
+      const request = await tx.upstreamAnalysisRequest.findUnique({ where: { id: binding.requestId } });
+      if (
+        !request ||
+        request.ownerId !== input.ownerId ||
+        request.consumedAt ||
+        request.releaseId !== binding.releaseId ||
+        request.releaseRevision !== binding.releaseRevision ||
+        request.billokSha !== binding.billokSha ||
+        input.currentBillokSha !== binding.billokSha ||
+        createHash('sha256').update(input.verifiedJson).digest('hex') !== binding.fileHash ||
+        input.verifiedChecksum !== binding.fileHash
+      )
+        throw new AppError('CONFLICT');
+      await redeemUpstreamImportApproval(tx, {
+        ownerId: input.ownerId,
+        sessionHash: input.sessionHash,
+        token: input.approvalToken,
+        binding,
+      });
+      const result = await persistValidatedAnalysis(
+        tx,
+        input.ownerId,
+        binding.requestId,
+        input.verifiedJson,
+        input.verifiedChecksum,
+        input.currentBillokSha,
+      );
+      await tx.securityEvent.create({
+        data: {
+          actorId: input.ownerId,
+          action: 'admin.upstream.import',
+          outcome: 'ALLOWED',
+          targetFingerprint: binding.fileHash,
+        },
+      });
+      return result;
+    },
+    { timeout: 30000 },
+  );
+}

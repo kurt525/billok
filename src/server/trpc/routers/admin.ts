@@ -21,6 +21,8 @@ import { normalizeSecurityActorUuid } from '@/lib/security-actor-uuid';
 import { systemInviteCreateApprovalTarget } from '@/lib/system-invite-approval-target';
 import { registrationModeApprovalTarget, announcementApprovalTarget } from '@/lib/admin-setting-approval-target';
 
+import { upstreamRouter } from './upstream';
+
 const serverStartTime = new Date();
 const buildInfo = getBuildInfo();
 const { version: cachedVersion, commitSha: cachedCommitSha } = buildInfo;
@@ -55,6 +57,7 @@ export async function logAdminAction(
 }
 
 export const adminRouter = createTRPCRouter({
+  upstream: upstreamRouter,
   ownerRegisteredUsers: ownerUsersProcedure
     .input(
       z.object({

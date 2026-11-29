@@ -42,6 +42,7 @@ export default function AdminPage() {
 
       <div className="grid gap-6 [&>*]:min-w-0">
         <SystemHealthSection />
+        <UpstreamUpdatesEntry />
         <UserManagementEntry {...(currentUserEmail !== undefined ? { currentUserEmail } : {})} />
         <Separator />
         <GroupOverviewSection />
@@ -59,6 +60,21 @@ export default function AdminPage() {
         <AuditLogSection />
       </div>
     </div>
+  );
+}
+
+function UpstreamUpdatesEntry() {
+  const access = trpc.admin.upstream.releases.useQuery(undefined, { retry: false, staleTime: 60_000 });
+  if (!access.isSuccess) return null;
+  return (
+    <Link
+      href="/admin/updates"
+      data-testid="owner-updates-nav"
+      className="flex min-h-11 min-w-0 items-center gap-2 rounded-xl border p-3 text-sm font-medium text-primary"
+    >
+      <Package className="size-5 shrink-0" />
+      <span className="min-w-0 break-words">Обновления</span>
+    </Link>
   );
 }
 

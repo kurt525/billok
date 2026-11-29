@@ -33,6 +33,8 @@ async function performAuditedOwnerPost(request: Request, session: Session | null
     if (raw.length > 512) return denied();
     const data = JSON.parse(raw) as { action?: unknown; targetId?: unknown };
     if (!isOwnerPasskeyAction(data.action)) return denied();
+    // TASK-BILLOK-013: no verified preview/crypto integration yet. Fail closed.
+    if (data.action === 'UPSTREAM_IMPORT') return denied();
     if (data.targetId !== undefined && data.targetId !== null && typeof data.targetId !== 'string') return denied();
     const sessionHash = ownerSessionFingerprint(request.headers);
     const bindingSecret = newWebAuthnBindingSecret();

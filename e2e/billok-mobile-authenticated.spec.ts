@@ -2928,3 +2928,32 @@ test('TASK-BILLOK-012 real Passkey email change and mobile profile in 32 combina
     await stale.close();
   }
 });
+
+test('TASK-BILLOK-013: раздел обновлений доступен только владельцу и не выходит за мобильный экран', async ({
+  page,
+}) => {
+  test.setTimeout(180_000);
+  await signInAsOwnerAdmin(page);
+  await page.goto('/admin', { waitUntil: 'domcontentloaded' });
+  await expect(page.getByTestId('owner-updates-nav')).toBeVisible();
+  await page.getByTestId('owner-updates-nav').click();
+  await expect(page.getByTestId('owner-updates-page')).toBeVisible();
+  const historical = page.getByRole('button', { name: 'Первичный исторический выпуск' });
+  await expect(historical).toBeVisible({ timeout: 90000 });
+  await historical.click();
+  await expect(page.getByText('Ожидают анализа: 54. Анализ готов: 0.')).toBeVisible();
+  await expect(
+    page.getByText('Импорт заблокирован до проверки совместимости КриптоАРМ ГОСТ.', { exact: false }),
+  ).toBeVisible();
+  await expect(page.locator('input[type="file"]')).toHaveCount(0);
+  for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
+    await page.setViewportSize({ width, height: 704 });
+    await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+    await auditMobileViewport(page, width, 'Обновления');
+    await auditMobileTarget(historical, width, 'Исторический выпуск');
+  }
+  await page.context().clearCookies();
+  await signInAsSeedAdmin(page);
+  await page.goto('/admin/updates', { waitUntil: 'domcontentloaded' });
+  await expect(page.getByTestId('owner-updates-page')).toHaveCount(0);
+});

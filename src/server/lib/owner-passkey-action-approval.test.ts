@@ -97,6 +97,7 @@ function fixture(n = 2, action: OwnerPasskeyAction = 'REVOKE') {
       'OWNER_SETTING_UPDATE',
       'IMPERSONATE',
       'ADMIN_EXPORT',
+      'UPSTREAM_IMPORT',
     ].includes(action)
       ? null
       : 'key-lost',

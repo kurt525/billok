@@ -359,12 +359,13 @@ def read_json(path):
     return json.loads(raw)
 
 
-def atomic_json(path, data):
+def atomic_json(path, data, mode=0o600):
     raw = json.dumps(data, ensure_ascii=True, indent=2) + "\n"
     require(len(raw.encode("utf-8")) <= MAX_BYTES, "Новое состояние слишком велико")
     fd, name = tempfile.mkstemp(prefix=".upstream-review-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), mode)
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
@@ -379,7 +380,24 @@ def atomic_json(path, data):
             os.unlink(name)
 
 
-def run(ledger_path, state_dir, api=api_get):
+def publish_snapshot(state, snapshot_dir):
+    """Only discovery metadata crosses the trust boundary, never instructions."""
+    st = snapshot_dir.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
+            and st.st_mode & 0o027 == 0, "Недоверенный каталог обмена")
+    report = state["latestReport"]
+    snapshot = {
+        "schemaVersion": 1, "documentType": "billok-upstream-discovery",
+        "checkedAt": state["lastSuccessfulCheck"],
+        "upstreamSha": report["upstreamHead"], "billokSha": report["billokHead"],
+        "weeks": state["weeklyReleases"],
+    }
+    # The caller configures a dedicated exchange directory and read-only
+    # consumer access separately. No app, DB or SMTP credentials here.
+    atomic_json(snapshot_dir / "snapshot.json", snapshot, mode=0o640)
+
+
+def run(ledger_path, state_dir, api=api_get, snapshot_dir=None):
     ledger = read_json(ledger_path)
     load_ledger(ledger)
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -412,6 +430,9 @@ def run(ledger_path, state_dir, api=api_get):
         state["lastSuccessfulCheck"] = checked_at.isoformat()
         state["latestReport"] = report
         atomic_json(state_path, state)
+        if snapshot_dir is not None:
+            require(snapshot_dir.resolve() != state_dir.resolve(), "Каталоги состояния и обмена должны различаться")
+            publish_snapshot(state, snapshot_dir)
         return report
 
 
@@ -419,17 +440,18 @@ def main():
     parser = argparse.ArgumentParser(description="Проверка ShareTab без изменения GitHub и production")
     parser.add_argument("--ledger", type=Path, default=Path(__file__).resolve().parents[2] / "docs/upstream-review.json")
     parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--snapshot-dir", type=Path, help="Отдельный подготовленный каталог обмена")
     parser.add_argument("--public", action="store_true", help="Публичный HTTPS API без авторизации")
     parser.add_argument("--diff", metavar="SHA", help="Получить JSON diff одного коммита только для анализа")
     args = parser.parse_args()
     try:
         api = public_api_get if args.public else api_get
         if args.diff:
-            require(args.state_dir is None, "--diff не изменяет состояние; --state-dir не нужен")
+            require(args.state_dir is None and args.snapshot_dir is None, "--diff не изменяет состояние; --state-dir не нужен")
             report = commit_details(api, args.diff, include_patch=True)
         else:
             require(args.state_dir is not None, "Укажите отдельный каталог состояния --state-dir")
-            report = run(args.ledger, args.state_dir, api)
+            report = run(args.ledger, args.state_dir, api, args.snapshot_dir)
         print(json.dumps(report, ensure_ascii=False, indent=2))
     except (ReviewError, KeyError, IndexError, AttributeError, TypeError, ValueError, OSError) as exc:
         # Never log the body of untrusted API responses or authentication data.

@@ -239,6 +239,26 @@ class ReviewTests(unittest.TestCase):
         self.assertIsNone(weeks[0]["checkedAt"])
         self.assertEqual(weeks[1]["items"], [])
 
+    def test_snapshot_publication_has_only_discovery_metadata(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            lp = root / "ledger.json"
+            lp.write_text(json.dumps(ledger()))
+            exchange = root / "exchange"
+            exchange.mkdir(mode=0o750)
+            state_dir = root / "state"
+            r.run(lp, state_dir, Api(), exchange)
+            f = exchange / "snapshot.json"
+            raw = f.read_bytes()
+            parsed = json.loads(raw)
+            self.assertEqual(set(parsed), {"schemaVersion", "documentType", "checkedAt", "upstreamSha", "billokSha", "weeks"})
+            self.assertEqual(f.stat().st_mode & 0o777, 0o640)
+            api = Api()
+            api.failure = "/compare/"
+            with self.assertRaises(r.ReviewError):
+                r.run(lp, state_dir, api, exchange)
+            self.assertEqual(f.read_bytes(), raw)
+
     def test_state_symlink_rejected(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)

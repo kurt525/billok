@@ -30,6 +30,7 @@ export const OWNER_APPROVED_ACTIONS = [
   'OWNER_SETTING_UPDATE',
   'IMPERSONATE',
   'ADMIN_EXPORT',
+  'UPSTREAM_IMPORT',
 ] as const;
 export type OwnerPasskeyAction = (typeof OWNER_APPROVED_ACTIONS)[number];
 type Env = Readonly<Record<string, string | undefined>>;
