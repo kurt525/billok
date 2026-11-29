@@ -2947,7 +2947,7 @@ test('TASK-BILLOK-013: раздел обновлений доступен тол
   ).toBeVisible();
   await expect(page.locator('input[type="file"]')).toHaveCount(0);
   for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
-    await page.setViewportSize({ width, height: 704 });
+    await page.setViewportSize({ width, height: 300 });
     await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
     await auditMobileViewport(page, width, 'Обновления');
     await auditMobileTarget(historical, width, 'Исторический выпуск');
