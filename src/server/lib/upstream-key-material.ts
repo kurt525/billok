@@ -33,16 +33,18 @@ export function decodeCanonicalBase64(value: string, limit: number) {
 // Inspect packet tags before import, including all lengths. A secret key must
 // never enter even a scratch public-only keyring. No compressed or nested
 // packets, unknown tags, partial/indeterminate lengths or trailing data.
-export function checkPublicPackets(bytes: Uint8Array, revocation = false) {
+function readPublicPackets(bytes: Uint8Array, revocation = false) {
   requireKey(bytes.length > 0 && bytes.length <= MAX_PUBLIC_KEY_BYTES);
   let at = 0;
   let primary = 0;
   let count = 0;
+  const packets: { tag: number; bytes: Buffer }[] = [];
   const read = () => {
     requireKey(at < bytes.length);
     return bytes[at++]!;
   };
   while (at < bytes.length) {
+    const start = at;
     const header = read();
     requireKey(header & 128 && ++count <= 512);
     const modern = (header & 64) !== 0;
@@ -69,8 +71,52 @@ export function checkPublicPackets(bytes: Uint8Array, revocation = false) {
     else if (tag === 13) requireKey(primary === 1);
     else if (!primary) requireKey(revocation && count === 1 && bytes[at] === 4 && bytes[at + 1] === 0x20);
     at += size;
+    packets.push({ tag, bytes: Buffer.from(bytes.subarray(start, at)) });
   }
   requireKey(primary === 1 || (revocation && primary === 0 && count === 1));
+  return packets;
+}
+export function checkPublicPackets(bytes: Uint8Array, revocation = false) {
+  readPublicPackets(bytes, revocation);
+}
+
+// GnuPG exports a selected secret subkey first in some keyrings. The
+// transfer certificate does not change when complete subkey+binding
+// signature groups are permuted. Keep the primary/UID prefix and every
+// packet verbatim, sort only complete subkey groups, and re-armor.
+// Any change to a binding signature, revocation, preference, UID or
+// packet remains detectable by the application's exact certificate hash.
+export function canonicalPublicArmor(bytes: Uint8Array) {
+  const prefix: Buffer[] = [];
+  const groups: Buffer[][] = [];
+  for (const packet of readPublicPackets(bytes)) {
+    if (packet.tag === 14) groups.push([packet.bytes]);
+    else if (groups.length) {
+      requireKey(packet.tag === 2);
+      groups[groups.length - 1]!.push(packet.bytes);
+    } else prefix.push(packet.bytes);
+  }
+  requireKey(groups.every((group) => group.length > 1));
+  const canonical = Buffer.concat([...prefix, ...groups.map((group) => Buffer.concat(group)).sort(Buffer.compare)]);
+  // OpenPGP ASCII armor CRC-24 (transport checksum, not a trust check).
+  let crc = 0xb704ce;
+  for (const byte of canonical) {
+    crc ^= byte << 16;
+    for (let i = 0; i < 8; i++) {
+      crc <<= 1;
+      if (crc & 0x1000000) crc ^= 0x1864cfb;
+    }
+  }
+  const checksum = Buffer.from([(crc >> 16) & 255, (crc >> 8) & 255, crc & 255]).toString('base64');
+  const body = canonical
+    .toString('base64')
+    .match(/.{1,64}/gu)
+    ?.join('\n');
+  requireKey(body);
+  const armor =
+    '-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n' + body + '\n=' + checksum + '\n-----END PGP PUBLIC KEY BLOCK-----\n';
+  requireKey(Buffer.byteLength(armor) <= MAX_PUBLIC_KEY_BYTES);
+  return armor;
 }
 
 // This helper belongs to the standalone crypto worker, not a web request
@@ -235,9 +281,9 @@ export async function readPublicKey(home: string, fingerprint?: string, allowRev
     fingerprint,
     allowRevoked,
   );
-  const armor = (
-    await keyGpg(home, ['--armor', '--export-options', 'export-minimal', '--export', info.fingerprint])
-  ).toString('ascii');
+  const armor = canonicalPublicArmor(
+    await keyGpg(home, ['--export-options', 'export-minimal', '--export', info.fingerprint]),
+  );
   requireKey(
     armor.startsWith('-----BEGIN PGP PUBLIC KEY BLOCK-----') && Buffer.byteLength(armor) <= MAX_PUBLIC_KEY_BYTES,
   );

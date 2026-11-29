@@ -1,0 +1,73 @@
+import { createServer } from 'node:net';
+import { chmod, lstat, unlink } from 'node:fs/promises';
+import { CRYPTO_FRAME_MAX, type WorkerResponse } from './upstream-crypto-protocol';
+
+// Only operator-configured paths. No HTTP/request path may reach this function.
+export async function listenCryptoWorker(path: string, perform: (input: unknown) => Promise<WorkerResponse>) {
+  // Only service-owned runtime directory and socket; never unlink an
+  // arbitrary filesystem object supplied by a caller.
+  const previous = await lstat(path).catch((e: NodeJS.ErrnoException) => {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  });
+  if (previous) {
+    if (!previous.isSocket() || previous.uid !== process.getuid?.()) throw new Error('SOCKET');
+    await unlink(path);
+  }
+  let busy = false;
+  const server = createServer({ allowHalfOpen: true }, (socket) => {
+    if (busy) {
+      socket.destroy();
+      return;
+    }
+    busy = true;
+    let size = 0;
+    const chunks: Buffer[] = [];
+    let executing = false;
+    let released = false;
+    const release = () => {
+      if (!released) {
+        released = true;
+        busy = false;
+      }
+    };
+    const deadline = setTimeout(() => socket.destroy(), 30000);
+    socket.setTimeout(30000, () => socket.destroy());
+    socket.on('error', () => socket.destroy());
+    socket.on('close', () => {
+      clearTimeout(deadline);
+      if (!executing) release();
+    });
+    socket.on('data', (data: Buffer) => {
+      size += data.length;
+      if (size > CRYPTO_FRAME_MAX) {
+        socket.destroy();
+        return;
+      }
+      chunks.push(data);
+    });
+    socket.on('end', () => {
+      if (socket.destroyed) return;
+      executing = true;
+      void (async () => {
+        try {
+          const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+          const result = Buffer.from(JSON.stringify(await perform(value)));
+          if (result.length > CRYPTO_FRAME_MAX) throw new Error('FRAME');
+          if (!socket.destroyed) socket.end(result);
+        } catch {
+          if (!socket.destroyed) socket.end('{"type":"error"}');
+        } finally {
+          release();
+        }
+      })();
+    });
+  });
+  server.maxConnections = 2;
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(path, () => resolve());
+  });
+  await chmod(path, 0o660);
+  return server;
+}

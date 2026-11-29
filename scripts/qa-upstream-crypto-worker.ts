@@ -191,7 +191,34 @@ async function main() {
     if (mdcRead.type !== 'bytes') throw Error('mdc');
     assert.deepEqual(Buffer.from(mdcRead.data, 'base64'), analysis);
 
-    const decisions = Buffer.from('{"schemaVersion":1,"documentType":"billok-upstream-decisions","items":[]}\n');
+    const decisions = Buffer.from(
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          documentType: 'billok-upstream-decisions',
+          releaseId: 'initial',
+          startDate: '-',
+          endDate: '-',
+          exportedAt: new Date().toISOString(),
+          items: [],
+          awaitingAnalysis: [],
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+    const invalid = Buffer.from(
+      JSON.stringify({ ...JSON.parse(decisions.toString()), arbitrary: 'Недопустимое поле' }, null, 2) + '\n',
+    );
+    await assert.rejects(
+      sw({
+        action: 'sign',
+        key: own,
+        serverFingerprint: srv.fingerprint,
+        envelope: encodeUpstreamEnvelope(invalid, 'decisions').toString('base64'),
+      }),
+    );
+
     const written = await sw({
       action: 'sign',
       key: own,

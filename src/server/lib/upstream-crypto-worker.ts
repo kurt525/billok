@@ -10,6 +10,8 @@ import {
   type PublicKeyInfo,
 } from './upstream-key-material';
 import { decryptVerifiedEnvelope, signEncryptEnvelope } from './upstream-openpgp';
+import { decodeUpstreamEnvelope } from './upstream-envelope';
+import { validateDecisionSnapshot } from './upstream-export-contract';
 import {
   CRYPTO_KEY_MAX,
   CRYPTO_PAYLOAD_MAX,
@@ -113,13 +115,9 @@ export function createCryptoWorker(role: CryptoRole, home: string, serverFingerp
           );
           return { type: 'bytes', data: result.payload.toString('base64') };
         }
-        const bytes = await signEncryptEnvelope(
-          home,
-          decodeCanonicalBase64(req.envelope, CRYPTO_PAYLOAD_MAX),
-          signer(server),
-          recipient(current),
-          'decisions',
-        );
+        const envelope = decodeCanonicalBase64(req.envelope, CRYPTO_PAYLOAD_MAX);
+        validateDecisionSnapshot(decodeUpstreamEnvelope(envelope, 'decisions').payload);
+        const bytes = await signEncryptEnvelope(home, envelope, signer(server), recipient(current), 'decisions');
         return { type: 'bytes', data: bytes.toString('base64') };
       }
     }

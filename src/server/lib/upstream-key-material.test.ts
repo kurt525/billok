@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { checkPublicPackets, decodeCanonicalBase64, parsePublicListing } from './upstream-key-material';
+import {
+  canonicalPublicArmor,
+  checkPublicPackets,
+  decodeCanonicalBase64,
+  parsePublicListing,
+} from './upstream-key-material';
 import { roleAllows, workerRequestSchema } from './upstream-crypto-protocol';
 
 const packet = (tag: number, data: number[]) => Buffer.from([0xc0 | tag, data.length, ...data]);
@@ -53,6 +58,24 @@ describe('профиль открытых ключей', () => {
     expect(() => checkPublicPackets(packet(2, [4, 0x20]))).toThrow();
     expect(() => checkPublicPackets(packet(2, [4, 0x10]), true)).toThrow();
     expect(() => checkPublicPackets(Buffer.concat([packet(2, [4, 0x20]), packet(2, [4, 0x20])]), true)).toThrow();
+  });
+  it('канонизирует только порядок полных групп подключей, сохраняя все подписи', () => {
+    const pub = packet(6, [4, 0]),
+      uid = packet(13, [65]),
+      cert = packet(2, [4, 0x13]);
+    const subA = packet(14, [4, 1]),
+      sigA = packet(2, [4, 0x18, 1]);
+    const subB = packet(14, [4, 2]),
+      sigB = packet(2, [4, 0x18, 2]);
+    const prefix = [pub, uid, cert];
+    const expected = canonicalPublicArmor(Buffer.concat([...prefix, subA, sigA, subB, sigB]));
+    expect(canonicalPublicArmor(Buffer.concat([...prefix, subB, sigB, subA, sigA]))).toBe(expected);
+    expect(canonicalPublicArmor(Buffer.concat([...prefix, subA, sigA, subB, packet(2, [4, 0x18, 3])]))).not.toBe(
+      expected,
+    );
+    expect(canonicalPublicArmor(Buffer.concat([...prefix, subA, sigA]))).not.toBe(expected);
+    expect(() => canonicalPublicArmor(Buffer.concat([...prefix, subA]))).toThrow('OPENPGP_KEY');
+    expect(() => canonicalPublicArmor(Buffer.concat([...prefix, subA, sigA, uid]))).toThrow('OPENPGP_KEY');
   });
   it('разрешает профиль Kleopatra [SC]+[E] и раздельный подключ подписи BillOK', () => {
     expect(parsePublicListing(listing(), primary, false, now)).toMatchObject({
