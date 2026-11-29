@@ -1,6 +1,11 @@
 import { spawn } from 'node:child_process';
 import { isAbsolute } from 'node:path';
-import { decodeUpstreamEnvelope, type Direction } from './upstream-envelope';
+import {
+  ANALYSIS_ENVELOPE_MAX_BYTES,
+  EXPORT_MAX_BYTES,
+  decodeUpstreamEnvelope,
+  type Direction,
+} from './upstream-envelope';
 
 export type OpenPgpIdentity = Readonly<{ primaryFingerprint: string; keyFingerprint: string }>;
 const FPR = /^[a-f0-9]{40}$/u;
@@ -175,8 +180,8 @@ export function checkOpenPgpStatus(status: string, signer: OpenPgpIdentity, reci
 // NOT a sandbox: deploy it in a separate isolated worker with a trusted
 // dedicated keyring, no network/DB, quotas and a configured secret agent.
 // No request-supplied executable, flags, paths, keyring or environment.
-async function runGpg(home: string, args: readonly string[], input: Uint8Array) {
-  requireProfile(isAbsolute(home) && input.length <= MAX_INPUT);
+async function runGpg(home: string, args: readonly string[], input: Uint8Array, outputLimit = MAX_OUTPUT) {
+  requireProfile(isAbsolute(home) && input.length <= MAX_INPUT && outputLimit > 0 && outputLimit <= MAX_OUTPUT);
   return new Promise<{ bytes: Buffer; status: string }>((resolve, reject) => {
     const child = spawn(
       '/usr/bin/gpg',
@@ -190,6 +195,9 @@ async function runGpg(home: string, args: readonly string[], input: Uint8Array) 
         '--auto-key-locate',
         'local',
         '--no-auto-key-import',
+        '--max-output',
+        String(outputLimit),
+        '--bzip2-decompress-lowmem',
         '--status-fd',
         '3',
         '--output',
@@ -214,7 +222,7 @@ async function runGpg(home: string, args: readonly string[], input: Uint8Array) 
     const timer = setTimeout(stop, 15000);
     child.stdout.on('data', (data: Buffer) => {
       size += data.length;
-      if (size > MAX_OUTPUT) stop();
+      if (size > outputLimit) stop();
       else if (!failed) chunks.push(data);
     });
     const statusStream = child.stdio[3];
@@ -248,7 +256,9 @@ export async function decryptVerifiedEnvelope(
   direction: Direction,
 ) {
   checkOpenPgpContainer(encrypted, recipient);
-  const result = await runGpg(home, ['--decrypt'], encrypted);
+  const outputLimit =
+    direction === 'analysis' ? ANALYSIS_ENVELOPE_MAX_BYTES : Math.ceil(EXPORT_MAX_BYTES / 3) * 4 + 1024;
+  const result = await runGpg(home, ['--decrypt'], encrypted, outputLimit);
   checkOpenPgpStatus(result.status, signer, recipient);
   return decodeUpstreamEnvelope(result.bytes, direction);
 }

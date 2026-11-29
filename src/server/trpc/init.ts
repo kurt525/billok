@@ -73,7 +73,7 @@ const loggingMiddleware = t.middleware(async ({ path, type, next, ctx, getRawInp
   if (type === 'mutation' && path.startsWith('admin.')) {
     let targetFingerprint: string | null = null;
     try {
-      targetFingerprint = securityTargetFromInput(await getRawInput());
+      targetFingerprint = securityTargetFromInput(await getRawInput(), path);
     } catch {
       // Invalid/unreadable inputs are still audited without their contents.
     }

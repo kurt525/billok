@@ -157,6 +157,148 @@ async function main() {
     assert.equal(read.type, 'bytes');
     if (read.type !== 'bytes') throw Error('decrypt');
     assert.deepEqual(Buffer.from(read.data, 'base64'), analysis);
+    stage = 'compression-bounds';
+    const signedCompressed = (payload: Uint8Array, algorithm: string) =>
+      gpg(
+        owner,
+        [
+          '--rfc4880',
+          '--force-mdc',
+          '--trust-model',
+          'always',
+          '--local-user',
+          own.signingFingerprint + '!',
+          '--recipient',
+          srv.encryptionFingerprint + '!',
+          '--cipher-algo',
+          'AES256',
+          '--digest-algo',
+          'SHA512',
+          '--compress-algo',
+          algorithm,
+          '--compress-level',
+          '6',
+          '--output',
+          '-',
+          '--sign',
+          '--encrypt',
+        ],
+        payload,
+      );
+    for (const algorithm of ['ZIP', 'ZLIB', 'BZIP2']) {
+      const compressed = signedCompressed(encodeUpstreamEnvelope(analysis, 'analysis'), algorithm);
+      const result = await dw({
+        action: 'decrypt',
+        key: own,
+        serverFingerprint: srv.fingerprint,
+        container: compressed.toString('base64'),
+      });
+      assert.equal(result.type, 'bytes');
+      if (result.type !== 'bytes') throw Error('compressed');
+      assert.deepEqual(Buffer.from(result.data, 'base64'), analysis);
+    }
+    // Ordinary 3 MiB QA document exceeds only the analysis envelope limit.
+    // The test checks the GnuPG output cap, not a large-resource load test.
+    const beyondLimit = Buffer.from(
+      '{"schemaVersion":1,"documentType":"billok-upstream-analysis","note":"' + 'A'.repeat(3 * 1024 * 1024) + '"}\n',
+    );
+    const tooLarge = signedCompressed(beyondLimit, 'ZLIB');
+    await assert.rejects(
+      decryptVerifiedEnvelope(decrypt, tooLarge, identity(own, 'sign'), identity(srv, 'decrypt'), 'analysis'),
+      /OPENPGP_FAILED/u,
+    );
+    // A mathematically correct signature must not approve a wrong embedded
+    // checksum or an unknown envelope version.
+    const envelopeText = encodeUpstreamEnvelope(analysis, 'analysis').toString('utf8');
+    const wrongHash = Buffer.from(
+      envelopeText.replace(/"sha256":"[a-f0-9]{64}"/u, '"sha256":"' + '0'.repeat(64) + '"'),
+    );
+    const wrongVersion = Buffer.from(envelopeText.replace('"schemaVersion":1', '"schemaVersion":2'));
+    const duplicate = Buffer.from(envelopeText.replace('"schemaVersion":1', '"schemaVersion":1,"schemaVersion":1'));
+    for (const [invalid, reason] of [
+      [wrongHash, /ENVELOPE_HASH/u],
+      [wrongVersion, /ENVELOPE_FORMAT/u],
+      [duplicate, /ENVELOPE_FORMAT/u],
+    ] as const) {
+      const signed = signedCompressed(invalid, 'none');
+      await assert.rejects(
+        decryptVerifiedEnvelope(decrypt, signed, identity(own, 'sign'), identity(srv, 'decrypt'), 'analysis'),
+        reason,
+      );
+    }
+    const afterLimit = await dw({
+      action: 'decrypt',
+      key: own,
+      serverFingerprint: srv.fingerprint,
+      container: cipher.toString('base64'),
+    });
+    assert.equal(afterLimit.type, 'bytes');
+    console.log(
+      'COMPRESSED_OPENPGP_BOUNDS=PASS ZIP/ZLIB/BZIP2 and oversized output rejection, subsequent normal request succeeds',
+    );
+
+    stage = 'negative-containers';
+    const common = [
+      '--trust-model',
+      'always',
+      '--recipient',
+      srv.encryptionFingerprint + '!',
+      '--cipher-algo',
+      'AES256',
+      '--compress-algo',
+      'none',
+      '--output',
+      '-',
+    ];
+    const validEnvelope = encodeUpstreamEnvelope(analysis, 'analysis');
+    const unsigned = gpg(owner, [...common, '--encrypt'], validEnvelope);
+    await assert.rejects(
+      decryptVerifiedEnvelope(decrypt, unsigned, identity(own, 'sign'), identity(srv, 'decrypt'), 'analysis'),
+    );
+    const multiple = gpg(
+      owner,
+      [
+        ...common,
+        '--recipient',
+        own.encryptionFingerprint + '!',
+        '--local-user',
+        own.signingFingerprint + '!',
+        '--digest-algo',
+        'SHA256',
+        '--sign',
+        '--encrypt',
+      ],
+      validEnvelope,
+    );
+    await assert.rejects(
+      decryptVerifiedEnvelope(decrypt, multiple, identity(own, 'sign'), identity(srv, 'decrypt'), 'analysis'),
+    );
+    const differentCipher = gpg(
+      owner,
+      [
+        '--trust-model',
+        'always',
+        '--recipient',
+        srv.encryptionFingerprint + '!',
+        '--local-user',
+        own.signingFingerprint + '!',
+        '--cipher-algo',
+        'AES128',
+        '--digest-algo',
+        'SHA256',
+        '--compress-algo',
+        'none',
+        '--output',
+        '-',
+        '--sign',
+        '--encrypt',
+      ],
+      validEnvelope,
+    );
+    await assert.rejects(
+      decryptVerifiedEnvelope(decrypt, differentCipher, identity(own, 'sign'), identity(srv, 'decrypt'), 'analysis'),
+    );
+    console.log('SIGNED_INVALID_ENVELOPE_AND_CONTAINER=PASS');
     const mdc = gpg(
       owner,
       [

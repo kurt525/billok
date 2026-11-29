@@ -38,9 +38,42 @@ export function securityTargetFingerprint(value: unknown): string | null {
 }
 
 /** Explicit allowlist only. Never serialize the entire untrusted request. */
-export function securityTargetFromInput(raw: unknown): string | null {
+export function securityTargetFromInput(raw: unknown, action?: string): string | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const record = raw as Record<string, unknown>;
+  // The upstream exchange has its own opaque operation/container identifiers.
+  // Never use the actual signature, envelope, expected hash or proof as audit data.
+  if (action?.startsWith('admin.upstream.')) {
+    if (
+      [
+        'admin.upstream.confirmImport',
+        'admin.upstream.confirmExport',
+        'admin.upstream.confirmKey',
+        'admin.upstream.cancelCrypto',
+        'admin.upstream.proveKey',
+      ].includes(action)
+    ) {
+      return typeof record.operationId === 'string' && /^[a-f0-9]{32}$/u.test(record.operationId)
+        ? securityTargetFingerprint(record.operationId)
+        : null;
+    }
+    if (action === 'admin.upstream.prepareImport') {
+      return typeof record.containerId === 'string' && /^[a-f0-9]{64}$/u.test(record.containerId)
+        ? securityTargetFingerprint(record.containerId)
+        : null;
+    }
+    if (action === 'admin.upstream.prepareRevocation') {
+      return typeof record.fingerprint === 'string' && /^[a-f0-9]{40}$/u.test(record.fingerprint)
+        ? securityTargetFingerprint(record.fingerprint)
+        : null;
+    }
+    if (action === 'admin.upstream.decision') {
+      return typeof record.cardId === 'string' && /^[a-f0-9]{64}$/u.test(record.cardId)
+        ? securityTargetFingerprint(record.cardId)
+        : null;
+    }
+    return null;
+  }
   for (const key of ['userId', 'inviteId', 'targetId', 'groupId', 'placeholderUserId']) {
     if (key in record) return securityTargetFingerprint(record[key]);
   }

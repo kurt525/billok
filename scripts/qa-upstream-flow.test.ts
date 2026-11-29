@@ -31,6 +31,14 @@ vi.mock('../src/server/lib/upstream-inbox', async (original) => {
   return { ...real, readIncomingContainer: (id: string) => real.readIncomingContainer(id, qa.incoming) };
 });
 vi.mock('../src/server/lib/build-info', () => ({ getBuildInfo: () => ({ commitSha: qa.build }) }));
+// Use real tRPC middleware and the disposable database, never an actual
+// Auth.js singleton or SMTP server in this server integration scenario.
+vi.mock('../src/server/auth', () => ({ auth: vi.fn() }));
+vi.mock('../src/server/db', () => ({ db: {} }));
+vi.mock('next/headers', () => ({ cookies: vi.fn() }));
+vi.mock('../src/server/lib/transactional-email', () => ({
+  sendBillokTransactionalEmail: vi.fn().mockResolvedValue(undefined),
+}));
 
 import { createCryptoWorker } from '../src/server/lib/upstream-crypto-worker';
 import { listenCryptoWorker } from '../src/server/lib/upstream-crypto-socket';
@@ -63,9 +71,14 @@ import {
 import {
   beginOwnerPasskeyActionApproval,
   finishOwnerPasskeyActionApproval,
+  ownerSessionFingerprint,
 } from '../src/server/lib/owner-passkey-action-approval';
 import { decisionCardId } from '../src/server/lib/upstream-review-decisions';
 import { assertDisposableQaDatabase } from './qa-fixture-database';
+import { createTRPCRouter } from '../src/server/trpc/init';
+import { upstreamRouter } from '../src/server/trpc/routers/upstream';
+import { securityTargetFingerprint } from '../src/server/lib/security-event-audit';
+const qaRouter = createTRPCRouter({ admin: createTRPCRouter({ upstream: upstreamRouter }) });
 
 const hash = (value: Uint8Array | string) => createHash('sha256').update(value).digest('hex');
 const gpg = (home: string, args: string[], input?: Uint8Array) =>
@@ -146,10 +159,36 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     const credential = await store.passkeyCredential.create({
       data: { userId: owner.id, credentialId, publicKey: cose, deviceType: 'singleDevice' },
     });
-    const actor = { ownerId: owner.id, sessionHash: hash('QA-session') };
+    const headers = new Headers({ cookie: 'authjs.session-token=qa-fixture-session' });
+    const actor = { ownerId: owner.id, sessionHash: ownerSessionFingerprint(headers) };
+    const caller = qaRouter.createCaller({
+      db: store,
+      session: { user: { id: owner.id, email: owner.email }, expires: new Date(Date.now() + 3600000).toISOString() },
+      headers,
+      impersonating: null,
+      locale: 'ru',
+    });
+    const ordinary = await store.user.create({
+      data: { email: 'upstream-ordinary-qa@mail.ru', name: 'QA ordinary', emailVerified: new Date() },
+    });
+    const ordinaryCaller = qaRouter.createCaller({
+      db: store,
+      session: {
+        user: { id: ordinary.id, email: ordinary.email },
+        expires: new Date(Date.now() + 3600000).toISOString(),
+      },
+      headers,
+      impersonating: null,
+      locale: 'ru',
+    });
+
     const env = { NEXTAUTH_URL: 'https://billok.ru', BILLOK_WEBAUTHN_RP_ID: 'billok.ru' };
     let counter = 0;
-    async function approve(action: OwnerPasskeyAction, targetId: string) {
+    async function approve(
+      action: OwnerPasskeyAction,
+      targetId: string,
+      extra?: { id: string; privateKey: typeof privateKey; beforeFinish?: () => Promise<void> },
+    ) {
       expect(await validateUpstreamApprovalTarget(store, actor, action, targetId)).toBe(true);
       const bindingSecret = randomBytes(32).toString('base64url');
       const options = await beginOwnerPasskeyActionApproval({
@@ -172,12 +211,13 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       const authData = Buffer.alloc(37);
       createHash('sha256').update('billok.ru').digest().copy(authData);
       authData[32] = 0x05;
-      authData.writeUInt32BE(++counter, 33);
+      authData.writeUInt32BE(extra ? 1 : ++counter, 33);
       const signature = signBytes(
         'sha256',
         Buffer.concat([authData, createHash('sha256').update(clientData).digest()]),
-        privateKey,
+        extra?.privateKey ?? privateKey,
       );
+      await extra?.beforeFinish?.();
       const result = await finishOwnerPasskeyActionApproval({
         db: store,
         userId: owner.id,
@@ -185,8 +225,8 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
         bindingSecret,
         env,
         response: {
-          id: credentialId,
-          rawId: credentialId,
+          id: extra?.id ?? credentialId,
+          rawId: extra?.id ?? credentialId,
           type: 'public-key',
           clientExtensionResults: {},
           response: {
@@ -197,6 +237,21 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
         },
       });
       return result.approvalToken;
+    }
+    async function additionalAuthenticator() {
+      const pair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+      const pub = pair.publicKey.export({ format: 'jwk' });
+      const publicKey = Buffer.concat([
+        Buffer.from('a5010203262001215820', 'hex'),
+        Buffer.from(pub.x!, 'base64url'),
+        Buffer.from('225820', 'hex'),
+        Buffer.from(pub.y!, 'base64url'),
+      ]);
+      const id = randomBytes(32).toString('base64url');
+      const row = await store.passkeyCredential.create({
+        data: { userId: owner.id, credentialId: id, publicKey, deviceType: 'singleDevice' },
+      });
+      return { id, rowId: row.id, privateKey: pair.privateKey };
     }
     function generate(home: string, label: string, dedicated: boolean) {
       gpg(home, [
@@ -271,7 +326,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       decrypt: createCryptoWorker('decrypt', decryptHome, srv.fingerprint),
     };
     for (const role of ['inspect', 'sign', 'decrypt'] as const)
-      servers.push(await listenCryptoWorker(cryptoSocket(role), qa.workers[role]));
+      servers.push(await listenCryptoWorker(cryptoSocket(role), (input) => qa.workers[role](input)));
     vi.stubEnv('BILLOK_UPSTREAM_CRYPTO_ENABLED', '1');
     vi.stubEnv('BILLOK_UPSTREAM_INBOX_ENABLED', '1');
     vi.stubEnv('BILLOK_CRYPTO_SERVER_FINGERPRINT', srv.fingerprint);
@@ -384,7 +439,47 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       return { id, file, bytes, cipher, sha: hash(bytes) };
     }
     const p = await packet('first', 'Первичный анализ');
-    await expect(prepareAnalysisImport(store, actor, day, p.id, '0'.repeat(64))).rejects.toThrow();
+    const beforeRejected = await store.upstreamAnalysisRequest.count({ where: { consumedAt: { not: null } } });
+    const badInput = { releaseId: day, containerId: p.id, expectedHash: '0'.repeat(64) };
+    await expect(caller.admin.upstream.prepareImport(badInput)).rejects.toThrow();
+    await expect(
+      ordinaryCaller.admin.upstream.prepareImport({ ...badInput, expectedHash: p.sha }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const denied = await store.securityEvent.findMany({
+      where: { action: 'admin.upstream.prepareImport', outcome: 'DENIED' },
+    });
+    expect(denied).toHaveLength(2);
+    expect(denied.map((row) => row.actorId).sort()).toEqual([owner.id, ordinary.id].sort());
+    expect(denied.every((row) => row.targetFingerprint === securityTargetFingerprint(p.id))).toBe(true);
+    expect(await store.upstreamAnalysisRequest.count({ where: { consumedAt: { not: null } } })).toBe(beforeRejected);
+    expect(await store.upstreamCryptoOperation.count()).toBe(0);
+    expect(await store.upstreamCard.count()).toBe(0);
+    console.log('FLOW_DENIED_AUDIT=PASS');
+    // Valid cryptographic protection does not allow unknown fields or a
+    // different SHA set inside the inner analysis. Neither rejection may
+    // consume the request or create a preview.
+    for (const bad of [
+      Buffer.from(p.bytes.toString().replace('"schemaVersion":1', '"schemaVersion":1,"unknown":true')),
+      Buffer.from(p.bytes.toString().replace(sha, 'd'.repeat(40))),
+    ]) {
+      await writeFile(
+        p.file,
+        await signEncryptEnvelope(
+          ownerHome,
+          encodeUpstreamEnvelope(bad, 'analysis'),
+          identity(own, 'sign'),
+          identity(srv, 'decrypt'),
+          'analysis',
+        ),
+        { mode: 0o600 },
+      );
+      await expect(prepareAnalysisImport(store, actor, day, p.id, hash(bad))).rejects.toThrow();
+      expect(await store.upstreamCryptoOperation.count()).toBe(0);
+      expect(await store.upstreamAnalysisRequest.count({ where: { consumedAt: { not: null } } })).toBe(beforeRejected);
+    }
+    await writeFile(p.file, p.cipher, { mode: 0o600 });
+    console.log('FLOW_INVALID_SIGNED_ANALYSIS=PASS');
+
     const preview = await prepareAnalysisImport(store, actor, day, p.id, p.sha);
     expect(preview.verifiedHash).toBe(p.sha);
     expect(
@@ -396,7 +491,43 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       ),
     ).toBe(false);
     expect(await validateUpstreamApprovalTarget(store, actor, 'UPSTREAM_EXPORT', preview.targetId)).toBe(false);
+    // An actual ES256 proof, issued while the secondary fixture Passkey was
+    // valid, must not be redeemable after its revocation. Keep another live
+    // credential so refusal is not merely due to an empty key list.
+    const extra = await additionalAuthenticator();
+    const revokedProof = await approve('UPSTREAM_IMPORT', preview.targetId, extra);
+    const revokedRow = await store.ownerPasskeyActionProof.findUniqueOrThrow({
+      where: { tokenHash: hash(revokedProof) },
+    });
+    await store.passkeyCredential.update({ where: { id: extra.rowId }, data: { revokedAt: new Date() } });
+    await expect(
+      caller.admin.upstream.confirmImport({ operationId: preview.operationId, approvalToken: revokedProof }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(
+      (await store.ownerPasskeyActionProof.findUniqueOrThrow({ where: { id: revokedRow.id } })).consumedAt,
+    ).toBeNull();
+    expect(await store.upstreamCryptoExchangeEvent.count()).toBe(0);
+    expect(await store.upstreamCard.count()).toBe(0);
+    const revokedAudit = await store.securityEvent.findFirstOrThrow({
+      where: { action: 'admin.upstream.confirmImport', outcome: 'DENIED', actorId: owner.id },
+    });
+    expect(revokedAudit.targetFingerprint).toBe(securityTargetFingerprint(preview.operationId));
+    expect(JSON.stringify(revokedAudit)).not.toContain(revokedProof);
+    const second = await additionalAuthenticator();
+    await expect(
+      approve('UPSTREAM_IMPORT', preview.targetId, {
+        ...second,
+        beforeFinish: async () => {
+          await store.passkeyCredential.update({ where: { id: second.rowId }, data: { revokedAt: new Date() } });
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    console.log('FLOW_REVOKED_PASSKEY=PASS');
     const token = await approve('UPSTREAM_IMPORT', preview.targetId);
+    await expect(
+      caller.admin.upstream.confirmImport({ operationId: preview.operationId, approvalToken: 'x'.repeat(43) }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
     // Replace the incoming file after preview: immutable stored bytes must win.
     await writeFile(p.file, Buffer.from('changed'));
     const attempts = await Promise.allSettled([
@@ -444,7 +575,24 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     expect(await store.upstreamDecisionEvent.count()).toBe(2);
     const output = await prepareDecisionExport(store, actor, day);
     const exportToken = await approve('UPSTREAM_EXPORT', output.targetId);
+    await expect(confirmDecisionExport(store, actor, output.operationId, 'z'.repeat(43))).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    const signWorker = qa.workers.sign;
+    qa.workers.sign = async (input) => {
+      if (typeof input === 'object' && input && 'action' in input && input.action === 'sign')
+        throw Error('QA signing unavailable');
+      return signWorker(input);
+    };
+    await expect(confirmDecisionExport(store, actor, output.operationId, exportToken)).rejects.toThrow();
+    expect(
+      (await store.ownerPasskeyActionProof.findUniqueOrThrow({ where: { tokenHash: hash(exportToken) } })).consumedAt,
+    ).toBeNull();
+    expect(await store.upstreamCryptoOperation.findUnique({ where: { id: output.operationId } })).not.toBeNull();
+    qa.workers.sign = signWorker;
     const result = await confirmDecisionExport(store, actor, output.operationId, exportToken);
+    console.log('FLOW_EXPORT_FAILURE_ROLLBACK=PASS');
+
     expect(result.filename.endsWith('.gpg')).toBe(true);
     const decoded = await decryptVerifiedEnvelope(
       ownerHome,
@@ -461,6 +609,50 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     });
     await expect(confirmDecisionExport(store, actor, output.operationId, exportToken)).rejects.toThrow();
     console.log('FLOW_VOTE_REIMPORT_EXPORT=PASS');
+    // Real new signed snapshots after every remaining decision value.
+    // Previously issued ciphertext stays a historical snapshot.
+    let revision = 2;
+    for (const decision of ['accepted', 'rejected', 'pending'] as const) {
+      const comment = 'QA решение ' + decision;
+      await updateUpstreamDecision(store, owner.id, {
+        cardId,
+        expectedRevision: revision,
+        expectedAnalysisRevision: 2,
+        decision,
+        comment,
+        acknowledgeLinkedTask: false,
+      });
+      revision++;
+      const current = await prepareDecisionExport(store, actor, day);
+      const exported = await confirmDecisionExport(
+        store,
+        actor,
+        current.operationId,
+        await approve('UPSTREAM_EXPORT', current.targetId),
+      );
+      const data = await decryptVerifiedEnvelope(
+        ownerHome,
+        Buffer.from(exported.data, 'base64'),
+        identity(srv, 'sign'),
+        identity(own, 'decrypt'),
+        'decisions',
+      );
+      expect(data.sha256).toBe(current.fileHash);
+      expect(JSON.parse(data.payload.toString()).items[0]).toMatchObject({
+        decision,
+        comment,
+        decisionRevision: revision,
+        analysisRevision: 2,
+      });
+      expect((await store.upstreamDecision.findUniqueOrThrow({ where: { cardId } })).revision).toBe(revision);
+    }
+    expect(await store.upstreamDecisionEvent.count()).toBe(5);
+    expect(JSON.parse(decoded.payload.toString()).items[0]).toMatchObject({
+      decision: 'deferred',
+      decisionRevision: 2,
+    });
+    console.log('FLOW_ALL_DECISIONS_REEXPORT=PASS');
+
     const pending = await prepareDecisionExport(store, actor, day);
     const pendingToken = await approve('UPSTREAM_EXPORT', pending.targetId);
     const disable = await prepareKeyDisable(store, actor);
@@ -474,7 +666,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     expect((await listCryptoKeys(store, owner.id)).keys[0]?.status).toBe('revoked');
     await expect(prepareKeyRegistration(store, actor, b64(ownerArmor))).rejects.toThrow();
     await expect(prepareDecisionExport(store, actor, day)).rejects.toThrow();
-    expect(await store.upstreamCryptoExchangeEvent.count()).toBe(3);
+    expect(await store.upstreamCryptoExchangeEvent.count()).toBe(6);
     expect((await store.passkeyCredential.findUniqueOrThrow({ where: { id: credential.id } })).signCount).toBe(
       BigInt(counter),
     );
