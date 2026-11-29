@@ -91,10 +91,7 @@
         "scripts/check-translations.ts",
         "vitest.config.ts"
       ],
-      "protectedFiles": [
-        "package-lock.json",
-        "package.json"
-      ],
+      "protectedFiles": ["package-lock.json", "package.json"],
       "adoptedInBillok": null
     },
     {
@@ -205,11 +202,7 @@
         "src/server/trpc/routers/auth.ts",
         "unraid/sharetab.xml"
       ],
-      "protectedFiles": [
-        ".env.example",
-        "docker/docker-compose.yml",
-        "prisma/schema.prisma"
-      ],
+      "protectedFiles": [".env.example", "docker/docker-compose.yml", "prisma/schema.prisma"],
       "adoptedInBillok": null
     },
     {
@@ -218,18 +211,9 @@
       "subject": "Zod внутри Meridian.",
       "status": "excluded",
       "evidence": "Meridian отсутствует в package.json; возвращать AI-провайдер нельзя.",
-      "files": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "overlapWithBillok": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "protectedFiles": [
-        "package-lock.json",
-        "package.json"
-      ],
+      "files": ["package-lock.json", "package.json"],
+      "overlapWithBillok": ["package-lock.json", "package.json"],
+      "protectedFiles": ["package-lock.json", "package.json"],
       "adoptedInBillok": null
     },
     {
@@ -332,9 +316,7 @@
         "src/server/trpc/routers/auth.test.ts",
         "src/server/trpc/routers/auth.ts"
       ],
-      "protectedFiles": [
-        ".github/workflows/test.yml"
-      ],
+      "protectedFiles": [".github/workflows/test.yml"],
       "adoptedInBillok": null
     },
     {
@@ -343,15 +325,9 @@
       "subject": "Исправление зависимости body-parser для аудита.",
       "status": "candidate",
       "evidence": "package-lock.json: BillOK 2.3.0, upstream 2.4.0; проверить дерево зависимости и фактическую применимость advisories, без копирования lockfile.",
-      "files": [
-        "package-lock.json"
-      ],
-      "overlapWithBillok": [
-        "package-lock.json"
-      ],
-      "protectedFiles": [
-        "package-lock.json"
-      ],
+      "files": ["package-lock.json"],
+      "overlapWithBillok": ["package-lock.json"],
+      "protectedFiles": ["package-lock.json"],
       "adoptedInBillok": null
     },
     {
@@ -401,9 +377,7 @@
         "src/server/trpc/routers/auth.ts",
         "unraid/sharetab.xml"
       ],
-      "protectedFiles": [
-        ".env.example"
-      ],
+      "protectedFiles": [".env.example"],
       "adoptedInBillok": null
     },
     {
@@ -466,9 +440,7 @@
         "src/server/trpc/routers/auth.ts",
         "src/types/next-auth.d.ts"
       ],
-      "protectedFiles": [
-        "prisma/schema.prisma"
-      ],
+      "protectedFiles": ["prisma/schema.prisma"],
       "adoptedInBillok": null
     },
     {
@@ -514,9 +486,7 @@
         "src/server/trpc/routers/auth.ts",
         "unraid/sharetab.xml"
       ],
-      "protectedFiles": [
-        ".env.example"
-      ],
+      "protectedFiles": [".env.example"],
       "adoptedInBillok": null
     },
     {
@@ -587,18 +557,9 @@
       "subject": "Обновление embedded-postgres.",
       "status": "analyze",
       "evidence": "package-lock.json: 18.3.0-beta.16 против beta.17; это только среда разработки, проверить отдельно, production внешний PostgreSQL.",
-      "files": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "overlapWithBillok": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "protectedFiles": [
-        "package-lock.json",
-        "package.json"
-      ],
+      "files": ["package-lock.json", "package.json"],
+      "overlapWithBillok": ["package-lock.json", "package.json"],
+      "protectedFiles": ["package-lock.json", "package.json"],
       "adoptedInBillok": null
     },
     {
@@ -607,18 +568,9 @@
       "subject": "Пакет обновлений npm.",
       "status": "analyze",
       "evidence": "package.json: React Query, lucide, nodemailer, shadcn остаются актуальными для анализа; Meridian и ICU-пакет upstream не переносить.",
-      "files": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "overlapWithBillok": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "protectedFiles": [
-        "package-lock.json",
-        "package.json"
-      ],
+      "files": ["package-lock.json", "package.json"],
+      "overlapWithBillok": ["package-lock.json", "package.json"],
+      "protectedFiles": ["package-lock.json", "package.json"],
       "adoptedInBillok": null
     },
     {
@@ -627,15 +579,9 @@
       "subject": "Обновление fast-uri.",
       "status": "candidate",
       "evidence": "package-lock.json: 4.2.2 против 4.2.3; проверить advisory и совместимость транзитивных зависимостей.",
-      "files": [
-        "package-lock.json"
-      ],
-      "overlapWithBillok": [
-        "package-lock.json"
-      ],
-      "protectedFiles": [
-        "package-lock.json"
-      ],
+      "files": ["package-lock.json"],
+      "overlapWithBillok": ["package-lock.json"],
+      "protectedFiles": ["package-lock.json"],
       "adoptedInBillok": null
     },
     {
@@ -644,15 +590,9 @@
       "subject": "Обновление Vite.",
       "status": "analyze",
       "evidence": "package-lock.json: 8.0.16 против 8.3.5; проверить совместимость Vitest, не переносить весь lockfile.",
-      "files": [
-        "package-lock.json"
-      ],
-      "overlapWithBillok": [
-        "package-lock.json"
-      ],
-      "protectedFiles": [
-        "package-lock.json"
-      ],
+      "files": ["package-lock.json"],
+      "overlapWithBillok": ["package-lock.json"],
+      "protectedFiles": ["package-lock.json"],
       "adoptedInBillok": null
     },
     {
@@ -661,15 +601,9 @@
       "subject": "Обновление hono.",
       "status": "candidate",
       "evidence": "package-lock.json: 4.13.7 против 4.13.18 на upstream head; рассмотреть вместе с df26e34, проверить advisory.",
-      "files": [
-        "package-lock.json"
-      ],
-      "overlapWithBillok": [
-        "package-lock.json"
-      ],
-      "protectedFiles": [
-        "package-lock.json"
-      ],
+      "files": ["package-lock.json"],
+      "overlapWithBillok": ["package-lock.json"],
+      "protectedFiles": ["package-lock.json"],
       "adoptedInBillok": null
     },
     {
@@ -722,16 +656,8 @@
       "subject": "Проверка state при Cloudflare OIDC.",
       "status": "excluded",
       "evidence": "OIDC исключён, собственная WebAuthn-защита.",
-      "files": [
-        "CLAUDE.md",
-        "src/server/auth.test.ts",
-        "src/server/auth.ts"
-      ],
-      "overlapWithBillok": [
-        "CLAUDE.md",
-        "src/server/auth.test.ts",
-        "src/server/auth.ts"
-      ],
+      "files": ["CLAUDE.md", "src/server/auth.test.ts", "src/server/auth.ts"],
+      "overlapWithBillok": ["CLAUDE.md", "src/server/auth.test.ts", "src/server/auth.ts"],
       "protectedFiles": [],
       "adoptedInBillok": null
     },
@@ -839,11 +765,7 @@
         "src/server/ai/providers/openai-codex.ts",
         "unraid/sharetab.xml"
       ],
-      "protectedFiles": [
-        ".env.example",
-        "docker/docker-compose.yml",
-        "docker/entrypoint.sh"
-      ],
+      "protectedFiles": [".env.example", "docker/docker-compose.yml", "docker/entrypoint.sh"],
       "adoptedInBillok": null
     },
     {
@@ -864,16 +786,8 @@
         "src/server/lib/session-cookie.ts",
         "unraid/sharetab.xml"
       ],
-      "overlapWithBillok": [
-        ".env.example",
-        "CLAUDE.md",
-        "README.md",
-        "src/middleware.ts",
-        "unraid/sharetab.xml"
-      ],
-      "protectedFiles": [
-        ".env.example"
-      ],
+      "overlapWithBillok": [".env.example", "CLAUDE.md", "README.md", "src/middleware.ts", "unraid/sharetab.xml"],
+      "protectedFiles": [".env.example"],
       "adoptedInBillok": null
     },
     {
@@ -1022,11 +936,7 @@
         "scripts/docker-smoke.sh",
         "unraid/sharetab.xml"
       ],
-      "protectedFiles": [
-        ".env.example",
-        "docker/docker-compose.yml",
-        "docker/entrypoint.sh"
-      ],
+      "protectedFiles": [".env.example", "docker/docker-compose.yml", "docker/entrypoint.sh"],
       "adoptedInBillok": null
     },
     {
@@ -1264,11 +1174,7 @@
         "src/server/trpc/routers/receipts.ts",
         "unraid/sharetab.xml"
       ],
-      "protectedFiles": [
-        ".env.example",
-        ".github/workflows/test.yml",
-        "docker/docker-compose.yml"
-      ],
+      "protectedFiles": [".env.example", ".github/workflows/test.yml", "docker/docker-compose.yml"],
       "adoptedInBillok": null
     },
     {
@@ -1277,18 +1183,9 @@
       "subject": "Обновление docker/login-action.",
       "status": "analyze",
       "evidence": ".github/workflows/docker.yml и promote-stable.yml — ручные защищённые workflows, выключены; проверять только при отдельном согласовании.",
-      "files": [
-        ".github/workflows/docker.yml",
-        ".github/workflows/promote-stable.yml"
-      ],
-      "overlapWithBillok": [
-        ".github/workflows/docker.yml",
-        ".github/workflows/promote-stable.yml"
-      ],
-      "protectedFiles": [
-        ".github/workflows/docker.yml",
-        ".github/workflows/promote-stable.yml"
-      ],
+      "files": [".github/workflows/docker.yml", ".github/workflows/promote-stable.yml"],
+      "overlapWithBillok": [".github/workflows/docker.yml", ".github/workflows/promote-stable.yml"],
+      "protectedFiles": [".github/workflows/docker.yml", ".github/workflows/promote-stable.yml"],
       "adoptedInBillok": null
     },
     {
@@ -1297,15 +1194,9 @@
       "subject": "Обновление @hono/node-server.",
       "status": "candidate",
       "evidence": "package-lock.json: 2.1.1 против 2.1.6; оценить advisories и совместимость отдельно.",
-      "files": [
-        "package-lock.json"
-      ],
-      "overlapWithBillok": [
-        "package-lock.json"
-      ],
-      "protectedFiles": [
-        "package-lock.json"
-      ],
+      "files": ["package-lock.json"],
+      "overlapWithBillok": ["package-lock.json"],
+      "protectedFiles": ["package-lock.json"],
       "adoptedInBillok": null
     },
     {
@@ -1314,18 +1205,9 @@
       "subject": "Групповое обновление зависимостей npm.",
       "status": "analyze",
       "evidence": "package.json: Next 16.4.2, tRPC 11.19.0, React Query 5.104.3; проверить полезные пакеты, Meridian исключён.",
-      "files": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "overlapWithBillok": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "protectedFiles": [
-        "package-lock.json",
-        "package.json"
-      ],
+      "files": ["package-lock.json", "package.json"],
+      "overlapWithBillok": ["package-lock.json", "package.json"],
+      "protectedFiles": ["package-lock.json", "package.json"],
       "adoptedInBillok": null
     },
     {
@@ -1334,18 +1216,9 @@
       "subject": "TypeScript 6.",
       "status": "analyze",
       "evidence": "BillOK TypeScript 5.9.3, upstream 6.0.3; MAJOR зависимости, оценить отдельно, не менять автоматически.",
-      "files": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "overlapWithBillok": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "protectedFiles": [
-        "package-lock.json",
-        "package.json"
-      ],
+      "files": ["package-lock.json", "package.json"],
+      "overlapWithBillok": ["package-lock.json", "package.json"],
+      "protectedFiles": ["package-lock.json", "package.json"],
       "adoptedInBillok": null
     },
     {
@@ -1354,18 +1227,9 @@
       "subject": "dotenv 18.",
       "status": "analyze",
       "evidence": "BillOK 17.4.2, upstream 18.0.10; проверка совместимости загрузки конфигурации и секретов.",
-      "files": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "overlapWithBillok": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "protectedFiles": [
-        "package-lock.json",
-        "package.json"
-      ],
+      "files": ["package-lock.json", "package.json"],
+      "overlapWithBillok": ["package-lock.json", "package.json"],
+      "protectedFiles": ["package-lock.json", "package.json"],
       "adoptedInBillok": null
     },
     {
@@ -1374,18 +1238,9 @@
       "subject": "Обновление OpenAI SDK.",
       "status": "excluded",
       "evidence": "package.json: SDK отсутствует.",
-      "files": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "overlapWithBillok": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "protectedFiles": [
-        "package-lock.json",
-        "package.json"
-      ],
+      "files": ["package-lock.json", "package.json"],
+      "overlapWithBillok": ["package-lock.json", "package.json"],
+      "protectedFiles": ["package-lock.json", "package.json"],
       "adoptedInBillok": null
     },
     {
@@ -1445,9 +1300,7 @@
         "src/server/trpc/routers/receipts.ts",
         "src/server/trpc/routers/settlements.ts"
       ],
-      "protectedFiles": [
-        "prisma/schema.prisma"
-      ],
+      "protectedFiles": ["prisma/schema.prisma"],
       "adoptedInBillok": null
     },
     {
@@ -1484,14 +1337,8 @@
       "subject": "Авторизация Claude/Meridian.",
       "status": "excluded",
       "evidence": "Meridian отсутствует, Passkey-only.",
-      "files": [
-        "src/server/lib/meridian-login.test.ts",
-        "src/server/lib/meridian-login.ts"
-      ],
-      "overlapWithBillok": [
-        "src/server/lib/meridian-login.test.ts",
-        "src/server/lib/meridian-login.ts"
-      ],
+      "files": ["src/server/lib/meridian-login.test.ts", "src/server/lib/meridian-login.ts"],
+      "overlapWithBillok": ["src/server/lib/meridian-login.test.ts", "src/server/lib/meridian-login.ts"],
       "protectedFiles": [],
       "adoptedInBillok": null
     },
@@ -1613,9 +1460,7 @@
         "src/server/trpc/routers/settlements.test.ts",
         "src/server/trpc/routers/settlements.ts"
       ],
-      "protectedFiles": [
-        "prisma/schema.prisma"
-      ],
+      "protectedFiles": ["prisma/schema.prisma"],
       "adoptedInBillok": null
     },
     {
@@ -1836,9 +1681,7 @@
         "src/server/trpc/routers/groups.test.ts",
         "src/server/trpc/routers/groups.ts"
       ],
-      "protectedFiles": [
-        "prisma/schema.prisma"
-      ],
+      "protectedFiles": ["prisma/schema.prisma"],
       "adoptedInBillok": null
     },
     {
@@ -1928,9 +1771,7 @@
         "src/server/trpc/routers/receipts.test.ts",
         "src/server/trpc/routers/receipts.ts"
       ],
-      "protectedFiles": [
-        "prisma/schema.prisma"
-      ],
+      "protectedFiles": ["prisma/schema.prisma"],
       "adoptedInBillok": null
     },
     {
@@ -1938,7 +1779,7 @@
       "upstreamPr": 534,
       "subject": "Дата расхода по дате чека.",
       "status": "analyze",
-      "evidence": "receipts.saveAsExpense формирует расход из ручного чека; исходная дата OCR и курсы валют отсутствуют, проверить требуется ли ручной выбор даты, не вводить автоматическую валютную логику.",
+      "evidence": "src/server/trpc/routers/receipts.ts формирует расход из ручного чека; исходная дата OCR и курсы валют отсутствуют, проверить требуется ли ручной выбор даты, не вводить автоматическую валютную логику.",
       "files": [
         "CLAUDE.md",
         "e2e/receipt-currency.spec.ts",
@@ -2013,10 +1854,7 @@
         "src/server/lib/password-login.ts",
         "unraid/sharetab.xml"
       ],
-      "protectedFiles": [
-        ".env.example",
-        ".github/workflows/test.yml"
-      ],
+      "protectedFiles": [".env.example", ".github/workflows/test.yml"],
       "adoptedInBillok": null
     },
     {
@@ -2140,15 +1978,9 @@
       "subject": "Повторное обновление hono.",
       "status": "candidate",
       "evidence": "package-lock.json: 4.13.7 против 4.13.18; единый кандидат вместе с 36d7ea3, не создавать два обновления.",
-      "files": [
-        "package-lock.json"
-      ],
-      "overlapWithBillok": [
-        "package-lock.json"
-      ],
-      "protectedFiles": [
-        "package-lock.json"
-      ],
+      "files": ["package-lock.json"],
+      "overlapWithBillok": ["package-lock.json"],
+      "protectedFiles": ["package-lock.json"],
       "adoptedInBillok": null
     },
     {
@@ -2157,18 +1989,9 @@
       "subject": "Новый пакет npm minor/patch.",
       "status": "analyze",
       "evidence": "Next/tRPC/React Query/next-intl/nodemailer/Playwright/prettier отличаются; AI SDK, dotenv MAJOR не переносить пакетом. Отдельная оценка зависимостей.",
-      "files": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "overlapWithBillok": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "protectedFiles": [
-        "package-lock.json",
-        "package.json"
-      ],
+      "files": ["package-lock.json", "package.json"],
+      "overlapWithBillok": ["package-lock.json", "package.json"],
+      "protectedFiles": ["package-lock.json", "package.json"],
       "adoptedInBillok": null
     },
     {
@@ -2200,18 +2023,9 @@
       "subject": "Vitest и minimatch.",
       "status": "analyze",
       "evidence": "BillOK Vitest и coverage-v8 4.1.11, upstream 4.1.12; проверить совместимость обоих и фактическое дерево minimatch, без ослабления CI.",
-      "files": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "overlapWithBillok": [
-        "package-lock.json",
-        "package.json"
-      ],
-      "protectedFiles": [
-        "package-lock.json",
-        "package.json"
-      ],
+      "files": ["package-lock.json", "package.json"],
+      "overlapWithBillok": ["package-lock.json", "package.json"],
+      "protectedFiles": ["package-lock.json", "package.json"],
       "adoptedInBillok": null
     },
     {
