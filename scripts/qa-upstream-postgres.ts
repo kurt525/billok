@@ -161,9 +161,12 @@ async function main() {
         releaseRevision: current.revision,
         billokSha,
         fileHash: hash,
-        signerFingerprint: 'd'.repeat(64),
-        analysisContainerHash: 'e'.repeat(64),
-        checksumContainerHash: 'f'.repeat(64),
+        signerFingerprint: 'd'.repeat(40),
+        signerPrimaryFingerprint: '1'.repeat(40),
+        recipientFingerprint: '2'.repeat(40),
+        recipientPrimaryFingerprint: '3'.repeat(40),
+        containerHash: 'e'.repeat(64),
+        envelopeVersion: 1 as const,
       };
       const token = randomBytes(32).toString('base64url');
       const sessionHash = '1'.repeat(64);
@@ -194,7 +197,7 @@ async function main() {
     await assert.rejects(
       commitVerifiedUpstreamAnalysis(db, {
         ...input,
-        binding: { ...input.binding, checksumContainerHash: '0'.repeat(64) },
+        binding: { ...input.binding, containerHash: '0'.repeat(64) },
       }),
     );
     assert.equal(await db.upstreamCard.count(), 0);

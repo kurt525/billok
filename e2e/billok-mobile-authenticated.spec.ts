@@ -2943,9 +2943,11 @@ test('TASK-BILLOK-013: раздел обновлений доступен тол
   await historical.click();
   await expect(page.getByText('Ожидают анализа: 54. Анализ готов: 0.')).toBeVisible();
   await expect(
-    page.getByText('Импорт заблокирован до проверки совместимости КриптоАРМ ГОСТ.', { exact: false }),
+    page.getByText('Импорт заблокирован до проверки совместимости OpenPGP.', { exact: false }),
   ).toBeVisible();
   await expect(page.locator('input[type="file"]')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Выгрузить решения (.gpg)', exact: true })).toBeDisabled();
+  expect((await trpcQuery(page.request, 'admin.upstream.export', { releaseId: 'initial' })).status()).toBe(404);
   for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
     await page.setViewportSize({ width, height: 300 });
     await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });

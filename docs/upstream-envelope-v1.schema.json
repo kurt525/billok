@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BillOK — оболочка OpenPGP v1",
+  "description": "Порядок и уникальность ключей, канонический Base64, SHA-256, ограничения размера и направление проверяются отдельным кодеком.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "documentType", "sha256", "payloadBase64"],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "documentType": {
+      "enum": ["billok-upstream-analysis", "billok-upstream-decisions"]
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "payloadBase64": {
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 22369624,
+      "pattern": "^[A-Za-z0-9+/]+={0,2}$"
+    }
+  }
+}

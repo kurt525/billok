@@ -437,7 +437,7 @@ export async function exportUpstreamRelease(db: PrismaClient, ownerId: string, r
 
 // Internal persistence primitive for the future crypto integration. No HTTP
 // caller can invoke it. The caller must lock owner+release, verify the exact
-// registered certificates and both immutable containers and redeem the
+// registered keys and immutable OpenPGP container and redeem the
 // UPSTREAM_IMPORT proof in this SAME transaction before calling this.
 async function persistValidatedAnalysis(
   tx: Store,
@@ -543,7 +543,7 @@ async function persistValidatedAnalysis(
   return { requestId, fileHash: analysis.sha256, count: analysis.items.length };
 }
 
-// No route calls this until the certificate registry/verification worker is
+// No route calls this until the key registry/verification worker is
 // implemented. The future caller must obtain and recheck verification from
 // that trusted service, never from request JSON. Even then a separate exact
 // Passkey proof is mandatory and consumed in the same transaction.

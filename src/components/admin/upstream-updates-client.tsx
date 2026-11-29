@@ -235,8 +235,6 @@ function ReleasePanel({ id }: { id: string }) {
   const request = trpc.admin.upstream.request.useMutation({
     onSuccess: (value) => download('billok-request-' + id + '.json', JSON.stringify(value, null, 2) + '\n'),
   });
-  const utils = trpc.useUtils();
-  const [exportError, setExportError] = useState(false);
   if (query.isPending) return <p>Загрузка выпуска…</p>;
   if (query.isError) return <p role="alert">Не удалось загрузить выпуск.</p>;
   const data = query.data;
@@ -266,28 +264,10 @@ function ReleasePanel({ id }: { id: string }) {
           Запрос не создан. Нужна актуальная проверка GitHub и установленная ревизия BillOK.
         </p>
       )}
-      <Button
-        variant="outline"
-        className="w-full min-h-11 whitespace-normal"
-        onClick={async () => {
-          setExportError(false);
-          try {
-            download(
-              'billok-decisions-' + id + '.json',
-              await utils.admin.upstream.export.fetch({ releaseId: id }, { staleTime: 0 }),
-            );
-          } catch {
-            setExportError(true);
-          }
-        }}
-      >
-        Выгрузить решения
+      <Button variant="outline" className="w-full min-h-11 whitespace-normal" disabled>
+        Выгрузить решения (.gpg)
       </Button>
-      {exportError && (
-        <p role="alert" className="text-sm text-destructive">
-          Не удалось выгрузить решения.
-        </p>
-      )}
+      <p className="text-sm">Защищённая выгрузка недоступна до подключения OpenPGP.</p>
       <label className="block text-sm" htmlFor={'filter-' + id}>
         Состояние
       </label>
@@ -378,7 +358,7 @@ export function UpstreamUpdatesClient() {
       <section className="min-w-0 space-y-2 rounded-xl border p-3">
         <h2 className="font-semibold">Входящие файлы</h2>
         <p className="text-sm">
-          Импорт заблокирован до проверки совместимости КриптоАРМ ГОСТ. Загрузка через сайт не предусмотрена.
+          Импорт заблокирован до проверки совместимости OpenPGP. Загрузка через сайт не предусмотрена.
         </p>
         {inbox.isError || inbox.data?.status === 'error' ? (
           <p role="alert">Ошибка чтения входящего каталога.</p>
@@ -388,9 +368,7 @@ export function UpstreamUpdatesClient() {
           inbox.data?.items.map((item) => (
             <div className="rounded border p-2 break-all" key={item.id}>
               <p>{item.label}</p>
-              <p className="text-sm">
-                {item.state === 'ready' ? 'Комплект получен, проверка недоступна' : 'Ожидается второй файл'}
-              </p>
+              <p className="text-sm">Получен контейнер, проверка недоступна</p>
             </div>
           ))
         )}

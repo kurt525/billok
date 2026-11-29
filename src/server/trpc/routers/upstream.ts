@@ -8,7 +8,6 @@ import { getBuildInfo } from '@/server/lib/build-info';
 import { getUpstreamSnapshotStatus } from '@/server/lib/upstream-maintenance';
 import { listIncomingPackages } from '@/server/lib/upstream-inbox';
 import {
-  exportUpstreamRelease,
   issueUpstreamRequest,
   listUpstreamReleases,
   lockUpdatesOwner,
@@ -82,9 +81,7 @@ export const upstreamRouter = createTRPCRouter({
       }),
     )
     .mutation(({ ctx, input }) => updateUpstreamDecision(ctx.db, ctx.user.id, input)),
-  export: adminProcedure
-    .input(release)
-    .query(({ ctx, input }) => exportUpstreamRelease(ctx.db, ctx.user.id, input.releaseId)),
+  // Plaintext decision exports are deliberately not exposed.
   inbox: adminProcedure.query(async () => {
     if (process.env.BILLOK_UPSTREAM_INBOX_ENABLED !== '1') return { status: 'not_configured' as const, items: [] };
     try {

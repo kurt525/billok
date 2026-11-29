@@ -10,8 +10,11 @@ export type VerifiedImportBinding = Readonly<{
   billokSha: string;
   fileHash: string;
   signerFingerprint: string;
-  analysisContainerHash: string;
-  checksumContainerHash: string;
+  containerHash: string;
+  signerPrimaryFingerprint: string;
+  recipientFingerprint: string;
+  recipientPrimaryFingerprint: string;
+  envelopeVersion: 1;
 }>;
 
 // Fixed and domain-separated, no arbitrary action payload. The crypto
@@ -23,30 +26,38 @@ export function upstreamImportApprovalTarget(input: VerifiedImportBinding) {
     !Number.isSafeInteger(input.releaseRevision) ||
     input.releaseRevision < 0 ||
     !/^[a-f0-9]{40}$/u.test(input.billokSha) ||
-    ![input.fileHash, input.signerFingerprint, input.analysisContainerHash, input.checksumContainerHash].every((v) =>
-      /^[a-f0-9]{64}$/u.test(v),
-    )
+    input.envelopeVersion !== 1 ||
+    ![input.fileHash, input.containerHash].every((v) => /^[a-f0-9]{64}$/u.test(v)) ||
+    ![
+      input.signerFingerprint,
+      input.signerPrimaryFingerprint,
+      input.recipientFingerprint,
+      input.recipientPrimaryFingerprint,
+    ].every((v) => /^[a-f0-9]{40}$/u.test(v))
   )
     throw new Error('IMPORT_BINDING');
   return createHash('sha256')
     .update(
       JSON.stringify([
-        'billok-upstream-import-v1',
+        'billok-upstream-import-openpgp-v1',
         input.requestId,
         input.releaseId,
         input.releaseRevision,
         input.billokSha,
         input.fileHash,
         input.signerFingerprint,
-        input.analysisContainerHash,
-        input.checksumContainerHash,
+        input.signerPrimaryFingerprint,
+        input.recipientFingerprint,
+        input.recipientPrimaryFingerprint,
+        input.containerHash,
+        input.envelopeVersion,
       ]),
     )
     .digest('hex');
 }
 
 // Internal only. Must be called under the locked owner+release transaction,
-// after rechecking the immutable package and certificate policy.
+// after rechecking the immutable package and key policy.
 export async function redeemUpstreamImportApproval(
   tx: Prisma.TransactionClient,
   input: {
