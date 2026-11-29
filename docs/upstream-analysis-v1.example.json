@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "documentType": "billok-upstream-analysis",
+  "requestId": "0123456789abcdef0123456789abcdef",
+  "releaseId": "initial",
+  "billokSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "items": [
+    {
+      "upstreamShas": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+      "titleRu": "Пример описания обновления",
+      "descriptionRu": "Иллюстрация структуры файла, не фактический анализ.",
+      "billokStateRu": "Требуется проверка.",
+      "evidenceRu": "-",
+      "benefitRu": "-",
+      "risksRu": "-",
+      "componentsRu": "-",
+      "migrationRu": "-",
+      "recommendation": "analyze",
+      "recommendationReasonRu": "Демонстрационные данные не являются рекомендацией."
+    }
+  ]
+}

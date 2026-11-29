@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests of the read-only collector (never executes upstream code)."""
 import copy
+import datetime
 import importlib.util
 import json
 import tempfile
@@ -32,7 +33,7 @@ def comparison(base, keys):
 
 
 def detail(key):
-    return {"sha": key, "commit": {"message": "fix: data (#123)"},
+    return {"sha": key, "commit": {"message": "fix: data (#123)", "committer": {"date": "2026-11-27T21:00:00Z"}},
             "files": [{"filename": "src/auth.ts", "status": "modified", "patch": "+not executable"},
                       {"filename": "prisma/schema.prisma", "status": "modified"},
                       {"filename": "src/new.ts", "previous_filename": "src/old.ts", "status": "renamed"}]}
@@ -205,6 +206,38 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(state["upstreamHead"], N)
             self.assertIn("lastSuccessfulCheck", state)
             self.assertEqual((state_dir / "state.json").stat().st_mode & 0o777, 0o600)
+
+    def test_week_boundaries_and_repeat(self):
+        now = datetime.datetime.fromisoformat("2026-12-05T05:00:00+00:00")
+        self.assertEqual(r.week_start(r.parse_timestamp("2026-12-04T20:59:59Z")).isoformat(), "2026-11-28")
+        self.assertEqual(r.week_start(r.parse_timestamp("2026-12-04T21:00:00Z")).isoformat(), "2026-12-05")
+        _, report = r.collect(Api(), ledger())
+        weeks = r.weekly_releases(None, report, now)
+        self.assertEqual(weeks[0]["releaseId"], "2026-11-28")
+        self.assertEqual(weeks[0]["endDate"], "2026-12-04")
+        self.assertEqual(len(weeks[0]["items"]), 1)
+        self.assertFalse(weeks[0]["items"][0]["late"])
+        self.assertEqual(r.weekly_releases({"weeklyReleases": weeks}, report, now), weeks)
+
+    def test_empty_week_and_preserve_earlier_items(self):
+        now = r.parse_timestamp("2026-12-12T05:00:00Z")
+        _, report = r.collect(Api(), ledger())
+        weeks = r.weekly_releases(None, report, now)
+        self.assertEqual(weeks[0]["releaseId"], "2026-12-05")
+        self.assertEqual(weeks[0]["items"], [])
+        self.assertTrue(weeks[1]["items"][0]["late"])
+        self.assertIsNone(weeks[1]["checkedAt"])
+        result = r.weekly_releases({"weeklyReleases": weeks}, {"pending": []}, now)
+        self.assertEqual(result, weeks)
+
+    def test_current_saturday_not_in_previous_week(self):
+        now = r.parse_timestamp("2026-12-05T05:00:00Z")
+        _, report = r.collect(Api(), ledger())
+        report["pending"][0]["committedAt"] = "2026-12-05T00:00:00Z"
+        weeks = r.weekly_releases(None, report, now)
+        self.assertEqual(weeks[0]["releaseId"], "2026-12-05")
+        self.assertIsNone(weeks[0]["checkedAt"])
+        self.assertEqual(weeks[1]["items"], [])
 
     def test_state_symlink_rejected(self):
         with tempfile.TemporaryDirectory() as work:

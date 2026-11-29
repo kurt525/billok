@@ -21,6 +21,8 @@ STATUSES = {"implemented", "excluded", "candidate", "analyze"}
 MAX_BYTES = 16 * 1024 * 1024
 MAX_COMMITS = 1000
 PAGE = 100
+MSK = datetime.timezone(datetime.timedelta(hours=3))
+MAX_WEEKS = 520
 
 
 class ReviewError(Exception):
@@ -160,10 +162,80 @@ def compare(api, base, head):
     return found
 
 
+def parse_timestamp(value):
+    require(isinstance(value, str) and len(value) <= 40, "Некорректная дата коммита")
+    try:
+        date = datetime.datetime.fromisoformat(value)
+        require(date.tzinfo is not None, "Дата без часового пояса")
+        return date.astimezone(datetime.timezone.utc)
+    except ValueError as exc:
+        raise ReviewError("Некорректная дата коммита") from exc
+
+
+def week_start(date):
+    local = date.astimezone(MSK).date()
+    return local - datetime.timedelta(days=(local.weekday() - 5) % 7)
+
+
+def weekly_releases(prior, report, checked_at):
+    """Calendar weeks, independent of check time or analysis status.
+
+    Only store discovery metadata, never owner decisions or SMTP credentials.
+    No successful empty report is fabricated for an unobserved week.
+    """
+    now_week = week_start(checked_at)
+    closed = now_week - datetime.timedelta(days=7)
+    rows = (prior or {}).get("weeklyReleases", [])
+    require(isinstance(rows, list) and len(rows) <= MAX_WEEKS, "Повреждена история выпусков")
+    weeks = {}
+    seen = set()
+    for row in rows:
+        day = datetime.date.fromisoformat(row["releaseId"])
+        require(day.weekday() == 5 and day.isoformat() == row["releaseId"]
+                and day not in weeks and row["endDate"] == (day + datetime.timedelta(days=6)).isoformat()
+                and isinstance(row["items"], list), "Некорректный выпуск")
+        if row["checkedAt"] is not None:
+            parse_timestamp(row["checkedAt"])
+        for item in row["items"]:
+            key = sha(item["sha"])
+            require(key not in seen and week_start(parse_timestamp(item["committedAt"])) == day
+                    and isinstance(item["upstreamSubject"], str)
+                    and type(item["late"]) is bool, "Некорректная запись выпуска")
+            parse_timestamp(item["discoveredAt"])
+            seen.add(key)
+        weeks[day] = {**row, "items": list(row["items"])}
+
+    def release(day):
+        if day not in weeks:
+            require(len(weeks) < MAX_WEEKS, "Превышен лимит истории выпусков")
+            weeks[day] = {"releaseId": day.isoformat(),
+                          "endDate": (day + datetime.timedelta(days=6)).isoformat(),
+                          "checkedAt": None, "items": []}
+        return weeks[day]
+
+    # Backfill records from still-pending rows if the pre-weekly collector
+    # already observed them. Preserve historical rows after ledger updates.
+    for item in report["pending"]:
+        key = sha(item["sha"])
+        if key in seen:
+            continue
+        day = week_start(parse_timestamp(item["committedAt"]))
+        target = release(day)
+        target["items"].append({"sha": key, "upstreamPr": item["upstreamPr"],
+                                "upstreamSubject": item["upstreamSubject"],
+                                "committedAt": item["committedAt"],
+                                "discoveredAt": checked_at.isoformat(),
+                                "late": day < closed})
+        seen.add(key)
+    release(closed)["checkedAt"] = checked_at.isoformat()
+    return [weeks[day] for day in sorted(weeks, reverse=True)]
+
+
 def commit_details(api, commit_sha, include_patch=False):
     key = sha(commit_sha)
     files = []
     original = None
+    committed = None
     for page in range(1, 31):
         data = api(f"repos/{UPSTREAM}/commits/{key}?per_page={PAGE}&page={page}")
         require(data.get("sha") == key, "GitHub вернул другую ревизию")
@@ -171,6 +243,7 @@ def commit_details(api, commit_sha, include_patch=False):
             message = data["commit"]["message"]
             require(isinstance(message, str), "Некорректное сообщение коммита")
             original = (message.splitlines() or [""])[0][:1000]
+            committed = parse_timestamp(data["commit"]["committer"]["date"]).isoformat()
         rows = data.get("files")
         require(isinstance(rows, list) and len(rows) <= PAGE, "Не получен список файлов коммита")
         for row in rows:
@@ -191,7 +264,7 @@ def commit_details(api, commit_sha, include_patch=False):
     numbers = re.findall(r"\(#(\d+)\)", original)
     return {
         "sha": key, "upstreamPr": int(numbers[-1]) if numbers else None,
-        "upstreamSubject": original, "files": files,
+        "upstreamSubject": original, "committedAt": committed, "files": files,
     }
 
 
@@ -245,8 +318,9 @@ def collect(api, ledger, prior=None):
     require(set(seen) <= valid, "Ранее наблюдавшийся коммит исчез из истории upstream")
     new_keys = [key for key in keys if key not in seen]
     current = {key: seen[key] for key in keys if key in seen}
-    for key in new_keys:
-        current[key] = commit_details(api, key)
+    for key in keys:
+        if key not in current or "committedAt" not in current[key]:
+            current[key] = commit_details(api, key)
     pending = []
     if keys:
         original = tree(api, UPSTREAM, ledger["commonBase"])
@@ -333,7 +407,9 @@ def run(ledger_path, state_dir, api=api_get):
         state, report = collect(api, ledger, prior)
         # One atomic file preserves both cursor and observed metadata. Failed
         # requests, incomplete pages, concurrent heads leave it untouched.
-        state["lastSuccessfulCheck"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        checked_at = datetime.datetime.now(datetime.timezone.utc)
+        state["weeklyReleases"] = weekly_releases(prior, report, checked_at)
+        state["lastSuccessfulCheck"] = checked_at.isoformat()
         state["latestReport"] = report
         atomic_json(state_path, state)
         return report

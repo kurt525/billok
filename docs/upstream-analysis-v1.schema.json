@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BillOK — импорт анализа ShareTab v1",
+  "description": "Дополнительные обязательные проверки байтов, порядка, Unicode, SHA и запроса описаны в upstream-analysis-v1.md. Порядок properties соответствует порядку полей в файле.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "documentType", "requestId", "releaseId", "billokSha", "items"],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "documentType": {
+      "const": "billok-upstream-analysis"
+    },
+    "requestId": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{32}$"
+    },
+    "releaseId": {
+      "type": "string",
+      "pattern": "^(initial|[0-9]{4}-[0-9]{2}-[0-9]{2})$"
+    },
+    "billokSha": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "items": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "upstreamShas",
+          "titleRu",
+          "descriptionRu",
+          "billokStateRu",
+          "evidenceRu",
+          "benefitRu",
+          "risksRu",
+          "componentsRu",
+          "migrationRu",
+          "recommendation",
+          "recommendationReasonRu"
+        ],
+        "properties": {
+          "upstreamShas": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1000,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{40}$"
+            }
+          },
+          "titleRu": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180,
+            "description": "Содержательный обычный текст; дефис не заменяет значение."
+          },
+          "descriptionRu": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 3000,
+            "description": "Содержательный обычный текст; дефис не заменяет значение."
+          },
+          "billokStateRu": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 3000,
+            "description": "Содержательный обычный текст; дефис не заменяет значение."
+          },
+          "evidenceRu": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 6000,
+            "description": "Один ASCII-дефис допускается при отсутствии информации."
+          },
+          "benefitRu": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "Один ASCII-дефис допускается при отсутствии информации."
+          },
+          "risksRu": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "Один ASCII-дефис допускается при отсутствии информации."
+          },
+          "componentsRu": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "Один ASCII-дефис допускается при отсутствии информации."
+          },
+          "migrationRu": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "Один ASCII-дефис допускается при отсутствии информации."
+          },
+          "recommendation": {
+            "type": "string",
+            "enum": ["implemented", "excluded", "candidate", "analyze"]
+          },
+          "recommendationReasonRu": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 3000,
+            "description": "Содержательный обычный текст; дефис не заменяет значение."
+          }
+        }
+      }
+    }
+  }
+}
