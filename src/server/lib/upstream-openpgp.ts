@@ -75,6 +75,31 @@ export function checkOpenPgpContainer(bytes: Uint8Array, recipient: OpenPgpIdent
   requireProfile(tags === 2 && at === bytes.length);
 }
 
+// Gpg4win/Kleopatra emits a noncritical, human-readable "manu"
+// signature notation. Accept only the observed bounded metadata triplet,
+// between GOODSIG and VALIDSIG. Never interpret its contents as a command
+// or as authority; cryptographic verification is still mandatory.
+export function validKleopatraNotation(rows: readonly string[][]): boolean {
+  const notation = rows.map((row, index) => ({ row, index })).filter(({ row }) => row[0]?.startsWith('NOTATION_'));
+  if (!notation.length) return true;
+  if (notation.length !== 3) return false;
+  const [name, flags, data] = notation;
+  if (!name || !flags || !data) return false;
+  const good = rows.findIndex((row) => row[0] === 'GOODSIG');
+  const valid = rows.findIndex((row) => row[0] === 'VALIDSIG');
+  return (
+    good >= 0 &&
+    name.index > good &&
+    data.index < valid &&
+    flags.index === name.index + 1 &&
+    data.index === flags.index + 1 &&
+    name.row.join(' ') === 'NOTATION_NAME manu' &&
+    flags.row.join(' ') === 'NOTATION_FLAGS 0 1' &&
+    data.row.length === 2 &&
+    /^[0-9.,+_-]{1,128}$/u.test(data.row[1] ?? '')
+  );
+}
+
 // Use dedicated machine status fd, never parse localized stderr or UID text
 // as instructions. Full primary and subkey fingerprints must match a trusted
 // local registry. Registry revocation/expiry must also be checked by caller.
@@ -107,6 +132,9 @@ export function checkOpenPgpStatus(status: string, signer: OpenPgpIdentity, reci
     'NEWSIG',
     'SIG_ID',
     'GOODSIG',
+    'NOTATION_NAME',
+    'NOTATION_FLAGS',
+    'NOTATION_DATA',
     'VALIDSIG',
     'TRUST_UNDEFINED',
     'TRUST_NEVER',
@@ -118,7 +146,7 @@ export function checkOpenPgpStatus(status: string, signer: OpenPgpIdentity, reci
     'END_DECRYPTION',
     'PROGRESS',
   ]);
-  requireProfile(rows.every((row) => allowed.has(row[0]!)));
+  requireProfile(rows.every((row) => allowed.has(row[0]!)) && validKleopatraNotation(rows));
   const enc = one('ENC_TO');
   requireProfile(enc[1]?.toLowerCase() === recipient.keyFingerprint.slice(-16) && enc[2] === '18');
   const key = one('DECRYPTION_KEY');
@@ -133,7 +161,7 @@ export function checkOpenPgpStatus(status: string, signer: OpenPgpIdentity, reci
       sig[10]?.toLowerCase() === signer.primaryFingerprint &&
       sig[5] === '4' &&
       sig[7] === '22' &&
-      sig[8] === '8' &&
+      ['8', '10'].includes(sig[8]!) &&
       sig[9] === '00',
   );
   const plain = one('PLAINTEXT');

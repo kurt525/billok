@@ -5,6 +5,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { normalizeRevocationArmor } from './upstream-revocation';
+import { validKleopatraNotation } from './upstream-openpgp';
 
 const exec = promisify(execFile);
 export const MAX_PUBLIC_KEY_BYTES = 64 * 1024;
@@ -381,6 +382,9 @@ export async function verifyKeyChallenge(key: PublicKeyInfo, nonce: Uint8Array, 
       'KEY_CONSIDERED',
       'SIG_ID',
       'GOODSIG',
+      'NOTATION_NAME',
+      'NOTATION_FLAGS',
+      'NOTATION_DATA',
       'VALIDSIG',
       'TRUST_UNDEFINED',
       'TRUST_NEVER',
@@ -390,6 +394,7 @@ export async function verifyKeyChallenge(key: PublicKeyInfo, nonce: Uint8Array, 
     ]);
     requireKey(
       rows.every((r) => allowed.has(r[0]!)) &&
+        validKleopatraNotation(rows) &&
         valid.length === 1 &&
         rows.filter((r) => r[0] === 'GOODSIG').length === 1 &&
         valid[0]![1]?.toLowerCase() === key.signingFingerprint &&

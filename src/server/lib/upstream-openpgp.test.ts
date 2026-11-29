@@ -97,4 +97,22 @@ describe('ограниченный профиль OpenPGP', () => {
       checkOpenPgpStatus(status(statusRows.map((r) => r.replace(' 22 8 00 ', ' 22 2 00 '))), signer, recipient),
     ).toThrow();
   });
+  it('принимает SHA-512 и только проверенную некритическую нотацию Kleopatra', () => {
+    const compatible = statusRows.map((r) => r.replace(' 22 8 00 ', ' 22 10 00 '));
+    compatible.splice(7, 0, 'NOTATION_NAME manu', 'NOTATION_FLAGS 0 1', 'NOTATION_DATA 2,2.5+1.12,2,1');
+    expect(() => checkOpenPgpStatus(status(compatible), signer, recipient)).not.toThrow();
+    for (const bad of [
+      compatible.map((r) => (r === 'NOTATION_FLAGS 0 1' ? 'NOTATION_FLAGS 1 1' : r)),
+      compatible.map((r) => (r === 'NOTATION_NAME manu' ? 'NOTATION_NAME other' : r)),
+      compatible.map((r) => (r.startsWith('NOTATION_DATA') ? 'NOTATION_DATA ' + '1'.repeat(129) : r)),
+      compatible.filter((r) => !r.startsWith('NOTATION_FLAGS')),
+      [...compatible, 'NOTATION_DATA 1'],
+      compatible.map((r) => r.replace(' 22 10 00 ', ' 22 2 00 ')),
+      [...compatible, 'REVKEYSIG'],
+      compatible.map((r) =>
+        r.startsWith('VALIDSIG') ? r.replace(signer.keyFingerprint.toUpperCase(), 'e'.repeat(40)) : r,
+      ),
+    ])
+      expect(() => checkOpenPgpStatus(status(bad), signer, recipient)).toThrow('OPENPGP_PROFILE');
+  });
 });
