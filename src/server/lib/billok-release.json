@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "1.4.0",
-  "taskId": "TASK-BILLOK-013",
-  "taskTitle": "Выборочная проверка и заимствование обновлений ShareTab",
-  "pullRequest": 44
+  "version": "1.4.1",
+  "taskId": "TASK-BILLOK-015",
+  "taskTitle": "Исправление криптографической сессии и оформления",
+  "pullRequest": 47
 }

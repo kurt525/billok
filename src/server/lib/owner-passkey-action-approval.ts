@@ -206,6 +206,7 @@ export async function finishOwnerPasskeyActionApproval(input: {
   db: PrismaClient;
   userId: string;
   sessionHash: string;
+  resolveUpstreamSessionHash?: () => Promise<string>;
   bindingSecret: string;
   response: AuthenticationResponseJSON;
   env?: Env;
@@ -215,16 +216,23 @@ export async function finishOwnerPasskeyActionApproval(input: {
     throw new AppError('FORBIDDEN');
   }
   const now = input.now ?? new Date();
-  const bindingHash = validateBinding(input.sessionHash, input.bindingSecret);
   const challengeHash = signedChallenge(input.response);
   const challenge = await input.db.webAuthnChallenge.findUnique({ where: { challengeHash } });
+  // Only the stored challenge determines the binding scheme.
+  // Never fall back to the raw cookie for an upstream proof.
+  const sessionHash = isUpstreamApproval(challenge?.ownerActionType)
+    ? await input.resolveUpstreamSessionHash?.()
+    : input.sessionHash;
+  if (!sessionHash) throw new AppError('FORBIDDEN');
+  const bindingHash = validateBinding(sessionHash, input.bindingSecret);
+
   if (
     !challenge ||
     challenge.purpose !== 'OWNER_APPROVAL' ||
     challenge.userId !== input.userId ||
     !challenge.ownerActionType ||
     !SHA256.test(challenge.sessionBindingHash ?? '') ||
-    challenge.sessionBindingHash !== input.sessionHash ||
+    challenge.sessionBindingHash !== sessionHash ||
     challenge.bindingHash !== bindingHash ||
     challenge.usedAt ||
     challenge.expiresAt <= now
@@ -299,7 +307,7 @@ export async function finishOwnerPasskeyActionApproval(input: {
       if (
         !(await checkStagedUpstreamApproval(
           tx,
-          { ownerId: input.userId, sessionHash: input.sessionHash },
+          { ownerId: input.userId, sessionHash },
           challenge.ownerActionType!,
           targetId,
         ))
@@ -325,7 +333,7 @@ export async function finishOwnerPasskeyActionApproval(input: {
         purpose: 'OWNER_APPROVAL',
         challengeHash,
         bindingHash,
-        sessionBindingHash: input.sessionHash,
+        sessionBindingHash: sessionHash,
         ownerActionType: challenge.ownerActionType,
         targetCredentialRowId: challenge.targetCredentialRowId,
         ...(!isCredentialAction(challenge.ownerActionType!)
@@ -357,7 +365,7 @@ export async function finishOwnerPasskeyActionApproval(input: {
           : {}),
         signerCredentialRowId: signer.id,
         tokenHash: digest(approvalToken),
-        sessionBindingHash: input.sessionHash,
+        sessionBindingHash: sessionHash,
         sessionSecurityVersion: user.sessionSecurityVersion,
         expiresAt: new Date(now.getTime() + OWNER_APPROVAL_TICKET_TTL_MS),
       },

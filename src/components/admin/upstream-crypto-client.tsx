@@ -40,13 +40,13 @@ function downloadBinary(name: string, data: string) {
 function KeyDetails({ value }: { value: Key }) {
   return (
     <dl className="space-y-1 break-all text-sm">
-      <dt className="font-medium">Основной отпечаток</dt>
+      <dt className="font-semibold">Основной отпечаток</dt>
       <dd className="font-mono">{value.fingerprint}</dd>
-      <dt>Подпись</dt>
+      <dt className="font-semibold">Подпись</dt>
       <dd className="font-mono">{value.signingFingerprint}</dd>
-      <dt>Шифрование</dt>
+      <dt className="font-semibold">Шифрование</dt>
       <dd className="font-mono">{value.encryptionFingerprint}</dd>
-      <dt>Действует до</dt>
+      <dt className="font-semibold">Действует до</dt>
       <dd>
         {value.expiresAt
           ? new Date(value.expiresAt).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' }) + ' МСК'
@@ -103,19 +103,19 @@ export function CryptoKeysPanel({ data, refresh }: { data: Outputs['keys'] | und
     <section className="min-w-0 space-y-3 rounded-xl border p-3" data-testid="upstream-crypto-keys">
       <h2 className="font-semibold">Криптографические ключи</h2>
       <div className="space-y-2 rounded-lg border p-2">
-        <h3 className="font-medium">Ключ BillOK</h3>
+        <h3 className="font-semibold">Ключ BillOK</h3>
         {data.server ? (
           <>
             <KeyDetails value={data.server} />
             {data.generation?.status === 'active' && (
               <div className="space-y-1 text-sm">
                 <p>
-                  Активирован:{' '}
+                  <strong>Активирован:</strong>{' '}
                   {new Date(data.generation.activatedAt * 1000).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' })}{' '}
                   МСК
                 </p>
                 <p>
-                  Следующая ротация не позднее:{' '}
+                  <strong>Следующая ротация не позднее:</strong>{' '}
                   {new Date(data.generation.expiresAt * 1000).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' })}{' '}
                   МСК
                 </p>
@@ -137,18 +137,22 @@ export function CryptoKeysPanel({ data, refresh }: { data: Outputs['keys'] | und
           </>
         ) : (
           <p role="status" className="text-sm">
-            Обмен заблокирован: серверный ключ не активен или службы недоступны. После ротации создайте новый запрос и
-            зашифруйте файл действующим ключом.
+            <strong>Обмен заблокирован:</strong> серверный ключ не активен или службы недоступны. После ротации создайте
+            новый запрос и зашифруйте файл действующим ключом.
           </p>
         )}
       </div>
-      <h3 className="font-medium">Ключи владельца</h3>
-      {data.keys.length === 0 && <p className="text-sm">Открытый ключ владельца не зарегистрирован.</p>}
+      <h3 className="font-semibold">Ключи владельца</h3>
+      {data.keys.length === 0 && (
+        <p className="text-sm">
+          <strong>Открытый ключ владельца не зарегистрирован.</strong>
+        </p>
+      )}
       {data.keys.map((row) => (
         <details key={row.key.fingerprint} className="min-w-0 rounded-lg border p-2">
           <summary className="cursor-pointer break-all text-sm">
-            {keyStates[row.status] ?? 'Неизвестное состояние'} · {row.key.fingerprint.slice(-16)}
-            {row.expired ? ' · Срок истёк' : ''}
+            <strong>{keyStates[row.status] ?? 'Неизвестное состояние'}</strong> · {row.key.fingerprint.slice(-16)}
+            {row.expired && <strong> · Срок истёк</strong>}
           </summary>
           <KeyDetails value={row.key} />
           <Button
@@ -167,7 +171,7 @@ export function CryptoKeysPanel({ data, refresh }: { data: Outputs['keys'] | und
       ))}
       {!registration && !pending && (
         <>
-          <label className="block text-sm" htmlFor="upstream-key-file">
+          <label className="block text-sm font-semibold" htmlFor="upstream-key-file">
             Открытый ключ владельца (.asc)
           </label>
           <input
@@ -210,7 +214,7 @@ export function CryptoKeysPanel({ data, refresh }: { data: Outputs['keys'] | und
           )}
           {data.keys.some((row) => row.status !== 'revoked') && (
             <>
-              <label className="block text-sm" htmlFor="upstream-revoke-key">
+              <label className="block text-sm font-semibold" htmlFor="upstream-revoke-key">
                 Ключ для криптографического отзыва
               </label>
               <select
@@ -228,7 +232,7 @@ export function CryptoKeysPanel({ data, refresh }: { data: Outputs['keys'] | und
                     </option>
                   ))}
               </select>
-              <label className="block text-sm" htmlFor="upstream-revoke-file">
+              <label className="block text-sm font-semibold" htmlFor="upstream-revoke-file">
                 Сертификат отзыва или обновлённый открытый ключ (.rev/.asc)
               </label>
               <input
@@ -262,7 +266,7 @@ export function CryptoKeysPanel({ data, refresh }: { data: Outputs['keys'] | und
       )}
       {registration && !pending && (
         <div className="space-y-2 rounded-lg border p-2">
-          <h3 className="font-medium">Проверка владения ключом</h3>
+          <h3 className="font-semibold">Проверка владения ключом</h3>
           <KeyDetails value={registration.key} />
           <label className="flex items-start gap-2 text-sm">
             <input type="checkbox" checked={checked} onChange={(e) => setChecked(e.target.checked)} />
@@ -280,7 +284,7 @@ export function CryptoKeysPanel({ data, refresh }: { data: Outputs['keys'] | und
             Расшифруйте задание своим ключом, сохраните исходный файл без изменений и создайте отдельную бинарную
             подпись OpenPGP этого файла. Загрузите только подпись.
           </p>
-          <label className="block text-sm" htmlFor="upstream-proof-file">
+          <label className="block text-sm font-semibold" htmlFor="upstream-proof-file">
             Отдельная подпись задания (.sig)
           </label>
           <input
@@ -403,7 +407,7 @@ export function ProtectedExchange({
     );
   return (
     <div className="min-w-0 space-y-2 rounded-lg border p-2">
-      <h3 className="font-medium">Защищённый обмен OpenPGP</h3>
+      <h3 className="font-semibold">Защищённый обмен OpenPGP</h3>
       {!ready && (
         <p role="status" className="text-sm">
           Для обмена необходимы действующие ключи обеих сторон и подключённые криптографические службы.
@@ -411,7 +415,7 @@ export function ProtectedExchange({
       )}
       {!preview && !exportPreview && (
         <>
-          <label className="block text-sm" htmlFor={'upstream-file-' + releaseId}>
+          <label className="block text-sm font-semibold" htmlFor={'upstream-file-' + releaseId}>
             Входящий контейнер .gpg
           </label>
           <select
@@ -428,7 +432,7 @@ export function ProtectedExchange({
               </option>
             ))}
           </select>
-          <label className="block text-sm" htmlFor={'upstream-hash-' + releaseId}>
+          <label className="block text-sm font-semibold" htmlFor={'upstream-hash-' + releaseId}>
             SHA-256 исходного анализа из доверенного диалога
           </label>
           <input
@@ -472,10 +476,20 @@ export function ProtectedExchange({
       {preview && (
         <div className="space-y-2 break-all">
           <h4 className="font-semibold">Проверенный анализ: {preview.items.length} карточек</h4>
-          <p className="text-sm">Подписант: {preview.binding.signerPrimaryFingerprint}</p>
-          <p className="text-sm">Ожидаемый SHA-256: {preview.binding.fileHash}</p>
-          <p className="text-sm">Вычисленный SHA-256: {preview.verifiedHash}</p>
-          <p className="text-sm">SHA-256 контейнера: {preview.binding.containerHash}</p>
+          <p className="text-sm">
+            <strong>Подписант:</strong>{' '}
+            <span className="font-mono break-all">{preview.binding.signerPrimaryFingerprint}</span>
+          </p>
+          <p className="text-sm">
+            <strong>Ожидаемый SHA-256:</strong> <span className="font-mono break-all">{preview.binding.fileHash}</span>
+          </p>
+          <p className="text-sm">
+            <strong>Вычисленный SHA-256:</strong> <span className="font-mono break-all">{preview.verifiedHash}</span>
+          </p>
+          <p className="text-sm">
+            <strong>SHA-256 контейнера:</strong>{' '}
+            <span className="font-mono break-all">{preview.binding.containerHash}</span>
+          </p>
           {preview.items.map(({ analysis, previous }) => (
             <details key={analysis.upstreamShas.join('-')} className="min-w-0 rounded border p-2 break-words">
               <summary className="cursor-pointer font-medium">{analysis.titleRu}</summary>
@@ -543,9 +557,15 @@ export function ProtectedExchange({
       {exportPreview && (
         <div className="space-y-2 break-all">
           <h4 className="font-semibold">Подготовлен снимок решений</h4>
-          <p className="text-sm">Ревизия выпуска: {exportPreview.releaseRevision}</p>
-          <p className="text-sm">SHA-256: {exportPreview.fileHash}</p>
-          <p className="text-sm">Подключ получателя: {exportPreview.recipient}</p>
+          <p className="text-sm">
+            <strong>Ревизия выпуска:</strong> {exportPreview.releaseRevision}
+          </p>
+          <p className="text-sm">
+            <strong>SHA-256:</strong> <span className="font-mono break-all">{exportPreview.fileHash}</span>
+          </p>
+          <p className="text-sm">
+            <strong>Подключ получателя:</strong> <span className="font-mono break-all">{exportPreview.recipient}</span>
+          </p>
           <Button
             className={actionButton}
             disabled={busy}
