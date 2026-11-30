@@ -2967,6 +2967,8 @@ test('TASK-BILLOK-013: раздел обновлений доступен тол
   await page.goto('/admin/updates', { waitUntil: 'domcontentloaded' });
   await expect(page.getByTestId('owner-updates-page')).toHaveCount(0);
   expect((await trpcQuery(page.request, 'admin.upstream.keys', undefined)).ok()).toBe(false);
+  await expect(page.getByText('/var/lib/billok-import/incoming/', { exact: true })).toHaveCount(0);
+  expect((await trpcQuery(page.request, 'admin.upstream.inbox', undefined)).ok()).toBe(false);
 });
 
 // Genuine authorized voting against a separate disposable QA release.
@@ -3001,6 +3003,20 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
   let previews = 0,
     exports = 0,
     cancels = 0;
+  let delivered = false;
+  let inboxReads = 0;
+  await page.addInitScript(() => {
+    let clipboard = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (value: string) => {
+          clipboard = value;
+        },
+        readText: async () => clipboard,
+      },
+    });
+  });
   await page.route('**/api/trpc/**', async (route) => {
     const url = new URL(route.request().url());
     const procedures = url.pathname.split('/api/trpc/')[1]?.split(',') ?? [];
@@ -3025,8 +3041,13 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
         }
         if (name === 'admin.upstream.inbox') {
           expect(entries[i]?.result?.data).toBeDefined();
+          inboxReads++;
           entries[i].result.data = {
-            json: { status: 'ok', items: [{ id: containerId, label: containerName, bytes: 1024 }] },
+            json: {
+              status: 'ok',
+              serverDirectory: '/var/lib/billok-import/incoming/',
+              items: delivered ? [{ id: containerId, label: containerName, bytes: 1024 }] : [],
+            },
           };
         }
       }
@@ -3124,6 +3145,20 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
   await expect(card).toHaveCount(1);
   const exportButton = section.getByRole('button', { name: 'Выгрузить решения (.gpg)', exact: true });
   await expect(exportButton).toBeEnabled();
+  const instructions = section.getByTestId('upstream-delivery-instructions');
+  const copyPath = instructions.getByRole('button', { name: 'Скопировать путь' });
+  const refreshInbox = section.getByRole('button', { name: 'Обновить список входящих контейнеров' });
+  await expect(instructions.getByTestId('upstream-server-inbox-path')).toHaveText('/var/lib/billok-import/incoming/');
+  await expect(section.getByLabel('Входящий контейнер .gpg').locator('option')).toHaveCount(1);
+  await expect(instructions).toContainText('analysis.gpg.part');
+  await expect(instructions).toContainText('0640');
+  await expect(instructions).toContainText('4 МиБ');
+  await expect(copyPath).toBeEnabled();
+  const initialReads = inboxReads;
+  delivered = true;
+  await refreshInbox.click();
+  await expect(section.getByLabel('Входящий контейнер .gpg').locator('option')).toHaveCount(2);
+  expect(inboxReads).toBeGreaterThan(initialReads);
   const votes = ['accepted', 'rejected', 'deferred', 'pending'] as const;
   const runLabel = 'Мобильная проверка ' + Date.now();
   const screenWidths = [320, 360, 393, 412, 430, 480, 600, 720];
@@ -3131,6 +3166,11 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
     await page.setViewportSize({ width, height: 300 });
     await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
     await auditMobileViewport(page, width, 'Обновления: включённое представление');
+    await auditMobileTarget(copyPath, width, 'Копирование пути SFTP');
+    await copyPath.click();
+    await expect(instructions.getByRole('status')).toHaveText('Путь скопирован.');
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('/var/lib/billok-import/incoming/');
+    await auditMobileTarget(refreshInbox, width, 'Обновление входящих контейнеров');
     await auditMobileTarget(keys.getByRole('button', { name: 'Скачать открытый ключ BillOK' }), width, 'Открытый ключ');
     const edit = card.getByRole('button', { name: 'Изменить решение' });
     await auditMobileTarget(edit, width, 'Изменить решение');
