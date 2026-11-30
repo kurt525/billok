@@ -143,6 +143,26 @@ class ContainerIsolationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not a labeled BillOK"):
                 module.inspect_container("other-project")
 
+    def test_backup_toc_rejects_transient_payload_not_schema(self):
+        module.verify_dump_toc("; Archive created by PostgreSQL\n"
+                               "215; 1259 100 TABLE public UpstreamCryptoOperation billok_prod\n"
+                               "3210; 0 101 TABLE DATA public UpstreamDecisionEvent billok_prod\n")
+        for table in ("UpstreamCryptoOperation", '"UpstreamCryptoOperation"'):
+            with self.assertRaisesRegex(ValueError, "transient"):
+                module.verify_dump_toc("3211; 0 102 TABLE DATA public " + table + " billok_prod\n")
+
+    def test_backup_toc_reads_exact_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "database.dump"
+            dump.write_bytes(b"fixture")
+            with patch.object(module, "docker", return_value=subprocess.CompletedProcess(
+                [], 0, "3211; 0 102 TABLE DATA public UpstreamCryptoOperation billok_prod\n", ""
+            )) as call:
+                with self.assertRaisesRegex(ValueError, "transient"):
+                    module.check_dump_toc("billok_pg_prod", dump)
+                self.assertEqual(call.call_args.args,
+                                 ("exec", "-i", "billok_pg_prod", "pg_restore", "--list"))
+
     def test_backup_never_restores_to_existing_data(self):
         source = SCRIPT.read_text(encoding="utf-8")
         self.assertIn('docker("volume", "inspect", name, check=False', source)

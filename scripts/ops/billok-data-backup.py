@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import secrets
+import re
 import shutil
 import stat
 import subprocess
@@ -126,6 +127,27 @@ def verify(snapshot):
     return manifest
 
 
+def verify_dump_toc(toc):
+    """Reject transient exchange table data, not its schema.
+
+    PostgreSQL custom archive TOC: id; catalog_oid object_oid TABLE DATA
+    schema table owner. The BillOK table uses a fixed ASCII identifier.
+    Do not silently accept quoted or unqualified spellings of its name.
+    """
+    for line in toc.splitlines():
+        if line.lstrip().startswith(";"):
+            continue
+        if re.search(r'\bTABLE DATA\s+.*\bUpstreamCryptoOperation\b', line):
+            raise ValueError("Backup contains transient crypto operation data")
+
+
+def check_dump_toc(container, dump):
+    with dump.open("rb") as source:
+        result = docker("exec", "-i", container, "pg_restore", "--list",
+                        stdin=source, capture_output=True, text=True)
+    verify_dump_toc(result.stdout)
+
+
 def backup(container, parent):
     volumes = inspect_container(container)
     temp = snapshot_location(Path(parent))
@@ -138,9 +160,8 @@ def backup(container, parent):
                    stdout=target,stderr=subprocess.PIPE)
         if not dump.stat().st_size:
             raise ValueError("Empty PostgreSQL dump")
-        with dump.open("rb") as source:
-            docker("exec","-i","billok_pg_prod","pg_restore","--list",
-                   stdin=source,stdout=subprocess.DEVNULL)
+        check_dump_toc("billok_pg_prod", dump)
+        print("BILLOK_BACKUP_TRANSIENT_DATA_EXCLUDED=PASS", flush=True)
         upload_dir = temp / "uploads"
         upload_dir.mkdir(mode=0o700)
         docker("cp", container + ":/app/uploads/.", str(upload_dir))
@@ -208,6 +229,7 @@ def drill(snapshot):
             time.sleep(1)
         else:
             raise RuntimeError("Isolated PostgreSQL restore container not ready")
+        check_dump_toc(container, snapshot / "database.dump")
         with (snapshot / "database.dump").open("rb") as source:
             docker("exec", "-i", container, "pg_restore", "-U", "postgres",
                    "-d", "postgres", "--exit-on-error", "--no-owner", "--no-acl",
@@ -217,6 +239,20 @@ def drill(snapshot):
                       capture_output=True, text=True).stdout.strip()
         if not rows.isdecimal() or int(rows) < 1:
             raise ValueError("Restore contains no public application tables")
+        # Previous releases may not have this table yet. When present it
+        # must contain zero rows; never delete rows to make the drill pass.
+        exists = docker("exec", container, "psql", "-U", "postgres", "-d", "postgres",
+                        "-tA", "-c", """SELECT to_regclass('public."UpstreamCryptoOperation"') IS NOT NULL""",
+                        capture_output=True, text=True).stdout.strip()
+        if exists not in ("t", "f"):
+            raise ValueError("Restore transient table check failed")
+        if exists == "t":
+            count = docker("exec", container, "psql", "-U", "postgres", "-d", "postgres",
+                           "-tA", "-c", 'SELECT count(*) FROM public."UpstreamCryptoOperation"',
+                           capture_output=True, text=True).stdout.strip()
+            if count != "0":
+                raise ValueError("Restore contains transient crypto operations")
+        print("BILLOK_RESTORE_TRANSIENT_DATA_ABSENT=PASS", flush=True)
         docker("run", "--rm", "--network", "none", "--memory", "128m", "--pids-limit", "64",
                "--mount", "type=volume,src=" + uploads_volume + ",dst=/restore",
                "--mount", "type=bind,src=" + str(snapshot) + ",dst=/input,readonly",
