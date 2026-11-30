@@ -1,5 +1,5 @@
 'use client';
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { trpc } from '@/lib/trpc';
 import { Button } from '@/components/ui/button';
 import { copyToClipboard } from '@/lib/clipboard';
@@ -9,7 +9,7 @@ import type { AppRouter } from '@/server/trpc/router';
 type Outputs = inferRouterOutputs<AppRouter>['admin']['upstream'];
 type Key = NonNullable<Outputs['keys']['server']>;
 type Prepared = { operationId: string; targetId: string };
-const actionButton = 'w-full min-h-11 whitespace-normal';
+const actionButton = 'w-full min-h-11 whitespace-normal scroll-mt-[calc(4.5rem+env(safe-area-inset-top))]';
 const field = 'w-full min-w-0 rounded-md border bg-background p-2 text-sm';
 const keyStates: Record<string, string> = {
   active: 'Действует',
@@ -428,6 +428,17 @@ export function ProtectedExchange({
   const [expected, setExpected] = useState('');
   const [preview, setPreview] = useState<Outputs['prepareImport'] | null>(null);
   const [exportPreview, setExportPreview] = useState<Outputs['prepareExport'] | null>(null);
+  const previewHeading = useRef<HTMLHeadingElement>(null);
+  // A shorter preview replaces the long delivery form. Preserve the user's
+  // reading position at the start of the new step, below the sticky header,
+  // instead of retaining the scroll offset of the removed form.
+  useLayoutEffect(() => {
+    if (!preview && !exportPreview) return;
+    const heading = previewHeading.current;
+    if (!heading) return;
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView({ block: 'start', behavior: 'instant' });
+  }, [preview, exportPreview]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -536,7 +547,13 @@ export function ProtectedExchange({
       )}
       {preview && (
         <div className="space-y-2 break-all">
-          <h4 className="font-semibold">Проверенный анализ: {preview.items.length} карточек</h4>
+          <h4
+            ref={previewHeading}
+            tabIndex={-1}
+            className="font-semibold scroll-mt-[calc(4.5rem+env(safe-area-inset-top))]"
+          >
+            Проверенный анализ: {preview.items.length} карточек
+          </h4>
           <p className="text-sm">
             <strong>Подписант:</strong>{' '}
             <span className="font-mono break-all">{preview.binding.signerPrimaryFingerprint}</span>
@@ -617,7 +634,13 @@ export function ProtectedExchange({
       )}
       {exportPreview && (
         <div className="space-y-2 break-all">
-          <h4 className="font-semibold">Подготовлен снимок решений</h4>
+          <h4
+            ref={previewHeading}
+            tabIndex={-1}
+            className="font-semibold scroll-mt-[calc(4.5rem+env(safe-area-inset-top))]"
+          >
+            Подготовлен снимок решений
+          </h4>
           <p className="text-sm">
             <strong>Ревизия выпуска:</strong> {exportPreview.releaseRevision}
           </p>

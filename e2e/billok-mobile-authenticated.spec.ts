@@ -5,7 +5,7 @@ import {
   loginWithPasskey,
   enableVirtualPasskey,
 } from './passkey-auth';
-import { expect, test, type APIRequestContext, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type Locator, type APIRequestContext, type BrowserContext, type Page } from '@playwright/test';
 import { auditMobileViewport, auditMobileTarget } from './billok-mobile-viewport-audit';
 import { createTestGroup, trpcMutation, trpcQuery, trpcResult, users } from './helpers';
 import { systemInviteCreateApprovalTarget } from '@/lib/system-invite-approval-target';
@@ -3162,6 +3162,24 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
   const votes = ['accepted', 'rejected', 'deferred', 'pending'] as const;
   const runLabel = 'Мобильная проверка ' + Date.now();
   const screenWidths = [320, 360, 393, 412, 430, 480, 600, 720];
+  const expectPreviewBelowHeader = async (heading: Locator) => {
+    await expect(heading).toBeFocused();
+    await expect
+      .poll(() =>
+        heading.evaluate((element) => {
+          const header = document.querySelector('header');
+          if (!header) return false;
+          const rect = element.getBoundingClientRect();
+          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          return (
+            rect.top >= header.getBoundingClientRect().bottom &&
+            rect.bottom <= window.innerHeight &&
+            (hit === element || element.contains(hit))
+          );
+        }),
+      )
+      .toBe(true);
+  };
   for (const [i, width] of screenWidths.entries()) {
     await page.setViewportSize({ width, height: 300 });
     await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
@@ -3216,16 +3234,15 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
     const check = section.getByRole('button', { name: 'Проверить контейнер', exact: true });
     await auditMobileTarget(check, width, 'Проверка контейнера');
     await check.click();
-    await expect(section.getByText('Проверенный анализ: 1 карточек')).toBeVisible();
+    const importHeading = section.getByRole('heading', { name: 'Проверенный анализ: 1 карточек' });
+    await expectPreviewBelowHeader(importHeading);
     await expect(section.getByText('Ожидаемый SHA-256:', { exact: true })).toHaveCSS('font-weight', '700');
     await expect(section.getByText('Вычисленный SHA-256:', { exact: true })).toHaveCSS('font-weight', '700');
     await section.getByText('Проверенный анализ QA', { exact: true }).click();
     await auditMobileViewport(page, width, 'Предпросмотр импорта');
-    await auditMobileTarget(
-      section.getByRole('button', { name: 'Импортировать с подтверждением Passkey' }),
-      width,
-      'Подтверждение импорта',
-    );
+    const confirmImport = section.getByRole('button', { name: 'Импортировать с подтверждением Passkey' });
+    await expect(confirmImport).toBeEnabled();
+    await auditMobileTarget(confirmImport, width, 'Подтверждение импорта');
     // Clicking only starts the asynchronous cancellation. The panel closes
     // after the response; require each cancellation before starting another operation.
     const cancelOperation = section.getByRole('button', { name: 'Отменить операцию', exact: true });
@@ -3235,13 +3252,12 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
     await expect(exportButton).toBeEnabled();
     await auditMobileTarget(exportButton, width, 'Выгрузка решений');
     await exportButton.click();
-    await expect(section.getByText('Подготовлен снимок решений')).toBeVisible();
+    const exportHeading = section.getByRole('heading', { name: 'Подготовлен снимок решений' });
+    await expectPreviewBelowHeader(exportHeading);
     await auditMobileViewport(page, width, 'Предпросмотр экспорта');
-    await auditMobileTarget(
-      section.getByRole('button', { name: 'Подписать и выгрузить с Passkey' }),
-      width,
-      'Подтверждение экспорта',
-    );
+    const confirmExport = section.getByRole('button', { name: 'Подписать и выгрузить с Passkey' });
+    await expect(confirmExport).toBeEnabled();
+    await auditMobileTarget(confirmExport, width, 'Подтверждение экспорта');
     await cancelOperation.click();
     await expect(cancelOperation).toHaveCount(0);
     expect(cancels).toBe(2 * i + 2);
