@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useTranslations } from 'next-intl';
 import { toast } from 'sonner';
 import { Input } from '@/components/ui/input';
@@ -45,29 +45,22 @@ export function GuestItemAllocations({
   const tc = useTranslations('common');
   const utils = trpc.useUtils();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const wasOpen = useRef(false);
   const currentCount = (person: Person, index: number) =>
     assignment?.personIndices.includes(index) ? (assignment.partsByPersonId?.[person.id] ?? 1) : 0;
   const canEdit = (person: Person) => canEditReceiptPerson(people, actorId, isCreator, person.id);
-  useEffect(() => {
-    if (open && !wasOpen.current) {
-      setDrafts(
-        Object.fromEntries(
-          people.map((person, index) => [
-            person.id,
-            String(assignment?.personIndices.includes(index) ? (assignment.partsByPersonId?.[person.id] ?? 1) : 0),
-          ]),
-        ),
-      );
-    }
-    wasOpen.current = open;
-    // Deliberately only reset on closed-to-open, never clobber typed values
-    // after an SSE/React Query refetch while the editor is in use.
-  }, [open, people, assignment]);
+  // Reset on an actual open/close transition, not on server updates.
+  // React retries this render before committing children, so a reopened
+  // editor never displays a previous draft even for one frame.
+  const [previousOpen, setPreviousOpen] = useState(open);
+  if (previousOpen !== open) {
+    setPreviousOpen(open);
+    setDrafts({});
+  }
 
   const update = trpc.guest.setReceiptItemParts.useMutation({
     onSuccess: async () => {
       await utils.guest.getSession.invalidate({ token });
+      setDrafts({});
       onOpenChange(false);
     },
     onError: (error) => {
@@ -79,14 +72,17 @@ export function GuestItemAllocations({
   const countDraft = people.map((person, index) => ({
     person,
     index,
-    value: drafts[person.id] ?? String(currentCount(person, index)),
+    value: open ? (drafts[person.id] ?? String(currentCount(person, index))) : String(currentCount(person, index)),
   }));
   const invalid = countDraft.some(
     ({ person, value }) =>
       canEdit(person) && (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > 10000),
   );
   const changes = countDraft
-    .filter(({ person, index, value }) => canEdit(person) && Number(value) !== currentCount(person, index))
+    .filter(
+      ({ person, index, value }) =>
+        open && Object.hasOwn(drafts, person.id) && canEdit(person) && Number(value) !== currentCount(person, index),
+    )
     .map(({ person, value }) => ({ personId: person.id, parts: Number(value) }));
   const projectedTotal = countDraft.reduce(
     (sum, { person, index, value }) => sum + (canEdit(person) ? Number(value) || 0 : currentCount(person, index)),
@@ -187,7 +183,10 @@ export function GuestItemAllocations({
               variant="outline"
               className="min-h-11"
               data-testid={'dish-parts-cancel-' + itemIndex}
-              onClick={() => onOpenChange(false)}
+              onClick={() => {
+                setDrafts({});
+                onOpenChange(false);
+              }}
             >
               {t('cancelButton')}
             </Button>
