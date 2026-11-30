@@ -3166,7 +3166,13 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
       width,
       'Подтверждение импорта',
     );
-    await section.getByRole('button', { name: 'Отменить операцию', exact: true }).click();
+    // Clicking only starts the asynchronous cancellation. The panel closes
+    // after the response; require each cancellation before starting another operation.
+    const cancelOperation = section.getByRole('button', { name: 'Отменить операцию', exact: true });
+    await cancelOperation.click();
+    await expect(cancelOperation).toHaveCount(0);
+    expect(cancels).toBe(2 * i + 1);
+    await expect(exportButton).toBeEnabled();
     await auditMobileTarget(exportButton, width, 'Выгрузка решений');
     await exportButton.click();
     await expect(section.getByText('Подготовлен снимок решений')).toBeVisible();
@@ -3176,7 +3182,10 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
       width,
       'Подтверждение экспорта',
     );
-    await section.getByRole('button', { name: 'Отменить операцию', exact: true }).click();
+    await cancelOperation.click();
+    await expect(cancelOperation).toHaveCount(0);
+    expect(cancels).toBe(2 * i + 2);
+    await expect(exportButton).toBeEnabled();
   }
   expect({ previews, exports, cancels }).toEqual({ previews: 8, exports: 8, cancels: 16 });
   const history = await trpcResult(await trpcQuery(page.request, 'admin.upstream.history', { cardId }));
