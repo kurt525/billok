@@ -1,6 +1,8 @@
 // Explicit isolated integration acceptance, never part of production startup.
 // Run: vitest run --config scripts/qa-upstream-flow.vitest.config.ts
 import { expect, it, vi } from 'vitest';
+import { encode } from '@auth/core/jwt';
+import { upstreamSessionFingerprint } from '../src/server/lib/upstream-session-binding';
 import { createHash, generateKeyPairSync, randomBytes, sign as signBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -87,7 +89,6 @@ import { parseDiscoverySnapshot, addDays, moscowWeek } from '../src/server/lib/u
 import { expireUpstreamExchange } from '../src/server/lib/upstream-maintenance';
 import {
   prepareKeyRegistration,
-  proveKeyRegistration,
   confirmKeyChange,
   prepareKeyDisable,
   prepareKeyRevocation,
@@ -197,8 +198,27 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     const credential = await store.passkeyCredential.create({
       data: { userId: owner.id, credentialId, publicKey: cose, deviceType: 'singleDevice' },
     });
-    const headers = new Headers({ cookie: 'authjs.session-token=qa-fixture-session' });
-    const actor = { ownerId: owner.id, sessionHash: ownerSessionFingerprint(headers) };
+    const secret = randomBytes(48).toString('base64url');
+    vi.stubEnv('AUTH_SECRET', secret);
+    const salt = 'authjs.session-token';
+    const login = {
+      id: owner.id,
+      sessionSecurityValid: true,
+      sessionSecurityVersion: owner.sessionSecurityVersion,
+      impersonationSessionNonce: randomBytes(32).toString('base64url'),
+    };
+    const headers = new Headers();
+    const refresh = async (nonce = login.impersonationSessionNonce) => {
+      const token = await encode({
+        token: { ...login, impersonationSessionNonce: nonce },
+        secret,
+        salt,
+        maxAge: 43200,
+      });
+      headers.set('cookie', salt + '=' + token);
+    };
+    await refresh();
+    const actor = { ownerId: owner.id, sessionHash: await upstreamSessionFingerprint(store, headers, owner.id) };
     const caller = qaRouter.createCaller({
       db: store,
       session: { user: { id: owner.id, email: owner.email }, expires: new Date(Date.now() + 3600000).toISOString() },
@@ -256,10 +276,12 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
         extra?.privateKey ?? privateKey,
       );
       await extra?.beforeFinish?.();
+      await refresh();
       const result = await finishOwnerPasskeyActionApproval({
         db: store,
         userId: owner.id,
-        sessionHash: actor.sessionHash,
+        sessionHash: ownerSessionFingerprint(headers),
+        resolveUpstreamSessionHash: () => upstreamSessionFingerprint(store, headers, owner.id),
         bindingSecret,
         env,
         response: {
@@ -398,9 +420,38 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
         file,
       ]);
       expect(await validateUpstreamApprovalTarget(store, actor, 'UPSTREAM_KEY_CHANGE', reg.operationId)).toBe(false);
-      const prepared = await proveKeyRegistration(store, actor, reg.operationId, b64(signature));
+      // Only a live stage is redeemable, independently of cookie renewal.
+      const expiration = await store.upstreamCryptoOperation.findUniqueOrThrow({
+        where: { id: reg.operationId },
+        select: { expiresAt: true },
+      });
+      await store.upstreamCryptoOperation.update({ where: { id: reg.operationId }, data: { expiresAt: new Date(0) } });
+      await expect(
+        caller.admin.upstream.proveKey({ operationId: reg.operationId, signature: b64(signature) }),
+      ).rejects.toThrow();
+      // This is a disposable QA fixture, not a way to restore expired production operations.
+      await store.upstreamCryptoOperation.update({
+        where: { id: reg.operationId },
+        data: { expiresAt: expiration.expiresAt },
+      });
+      const oldCookieHash = ownerSessionFingerprint(headers);
+      await refresh();
+      expect(ownerSessionFingerprint(headers)).not.toBe(oldCookieHash);
+      const refreshed = { ownerId: owner.id, sessionHash: await upstreamSessionFingerprint(store, headers, owner.id) };
+      expect(refreshed).toEqual(actor);
+      await refresh(randomBytes(32).toString('base64url'));
+      await expect(
+        caller.admin.upstream.proveKey({ operationId: reg.operationId, signature: b64(signature) }),
+      ).rejects.toThrow();
+      await refresh();
+      const prepared = await caller.admin.upstream.proveKey({
+        operationId: reg.operationId,
+        signature: b64(signature),
+      });
+      console.log('FLOW_COOKIE_REFRESH_REGISTRATION=PASS');
       const token = await approve('UPSTREAM_KEY_CHANGE', prepared.targetId);
-      await confirmKeyChange(store, actor, prepared.operationId, token);
+      await refresh();
+      await caller.admin.upstream.confirmKey({ operationId: prepared.operationId, approvalToken: token });
       await expect(confirmKeyChange(store, actor, prepared.operationId, token)).rejects.toThrow();
     };
     await register();
@@ -908,6 +959,9 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     expect((await store.passkeyCredential.findUniqueOrThrow({ where: { id: credential.id } })).signCount).toBe(
       BigInt(counter),
     );
+    await store.user.update({ where: { id: owner.id }, data: { sessionSecurityVersion: { increment: 1 } } });
+    await expect(upstreamSessionFingerprint(store, headers, owner.id)).rejects.toThrow();
+    console.log('FLOW_REVOKED_LOGIN_REJECTED=PASS');
     console.log('FLOW_DISABLE_REVOCATION_HISTORY=PASS');
   } finally {
     for (const server of servers)

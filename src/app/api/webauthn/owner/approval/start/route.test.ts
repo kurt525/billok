@@ -8,6 +8,9 @@ const { authMock, beginMock, rateMock, sessionFingerprintMock } = vi.hoisted(() 
 }));
 vi.mock('@/server/auth', () => ({ auth: authMock }));
 vi.mock('@/server/db', () => ({ db: {} }));
+vi.mock('@/server/lib/upstream-session-binding', () => ({
+  upstreamSessionFingerprint: vi.fn().mockResolvedValue('c'.repeat(64)),
+}));
 vi.mock('@/server/lib/upstream-crypto-operations', () => ({
   validateUpstreamApprovalTarget: vi.fn().mockResolvedValue(false),
 }));
@@ -43,6 +46,7 @@ vi.mock('@/server/lib/webauthn-relying-party', () => ({
   WEBAUTHN_CHALLENGE_TTL_MS: 300_000,
 }));
 vi.mock('@/server/lib/rate-limit', () => ({ checkRateLimit: rateMock }));
+import { upstreamSessionFingerprint } from '@/server/lib/upstream-session-binding';
 import { requireOwner } from '@/server/lib/owner-access';
 import { POST } from './route';
 import { validateUpstreamApprovalTarget } from '@/server/lib/upstream-crypto-operations';
@@ -60,6 +64,7 @@ beforeEach(() => {
   rateMock.mockReturnValue({ allowed: true });
   beginMock.mockResolvedValue({ challenge: 'q'.repeat(43), allowCredentials: [] });
   sessionFingerprintMock.mockReturnValue('a'.repeat(64));
+  vi.mocked(upstreamSessionFingerprint).mockResolvedValue('c'.repeat(64));
 });
 
 describe('Issue #1 6.10.2.2: approval/start requires logged-in owner', () => {
@@ -143,11 +148,14 @@ describe('TASK-BILLOK-013: неподключённый криптоимпорт
     expect((await POST(createRequest({ action: 'UPSTREAM_EXPORT', targetId }))).status).toBe(200);
     expect(validateUpstreamApprovalTarget).toHaveBeenCalledWith(
       expect.anything(),
-      { ownerId: 'owner', sessionHash: 'a'.repeat(64) },
+      { ownerId: 'owner', sessionHash: 'c'.repeat(64) },
       'UPSTREAM_EXPORT',
       targetId,
     );
-    expect(beginMock).toHaveBeenCalledWith(expect.objectContaining({ action: 'UPSTREAM_EXPORT', targetId }));
+    expect(beginMock).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'UPSTREAM_EXPORT', targetId, sessionHash: 'c'.repeat(64) }),
+    );
+    expect(sessionFingerprintMock).not.toHaveBeenCalled();
     vi.mocked(validateUpstreamApprovalTarget).mockResolvedValueOnce(false);
     expect((await POST(createRequest({ action: 'UPSTREAM_KEY_CHANGE', targetId }))).status).toBe(403);
   });

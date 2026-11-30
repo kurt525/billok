@@ -4,6 +4,7 @@ import type { Session } from 'next-auth';
 import { auth } from '@/server/auth';
 import { recordOwnerSecurityEvent } from '@/server/lib/security-event-audit';
 import { db } from '@/server/db';
+import { upstreamSessionFingerprint } from '@/server/lib/upstream-session-binding';
 import { requireOwner } from '@/server/lib/owner-access';
 import { allowOwnerWebAuthnRequest } from '@/server/lib/owner-webauthn-burst';
 import {
@@ -36,10 +37,12 @@ async function performAuditedOwnerPost(request: Request, session: Session | null
     const bindingSecret = binding.slice(OWNER_APPROVAL_BINDING_COOKIE.length + 1);
     const raw = await request.text();
     if (raw.length > 24_576) return denied();
+    const userId = session.user.id;
     const result = await finishOwnerPasskeyActionApproval({
       db,
       userId: session.user.id,
       sessionHash: ownerSessionFingerprint(request.headers),
+      resolveUpstreamSessionHash: () => upstreamSessionFingerprint(db, request.headers, userId),
       bindingSecret,
       response: JSON.parse(raw) as AuthenticationResponseJSON,
     });

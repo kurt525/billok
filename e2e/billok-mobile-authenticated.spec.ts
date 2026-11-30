@@ -3100,6 +3100,24 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
   const section = page.getByTestId('owner-updates-page');
   const keys = page.getByTestId('upstream-crypto-keys');
   await expect(keys.getByText('Ключ BillOK', { exact: true })).toBeVisible();
+  // Auth.js refreshes a live Passkey session when returning to the browser.
+  // Request the same endpoint SessionProvider calls on visibilitychange.
+  const beforeRefresh = (await page.context().cookies())
+    .filter((c) => /authjs\.session-token/u.test(c.name))
+    .map((c) => c.value)
+    .join('');
+  expect(beforeRefresh.length).toBeGreaterThan(0);
+  const refreshResponse = await page.request.get('/api/auth/session');
+  expect(refreshResponse.ok()).toBe(true);
+  const afterRefresh = (await page.context().cookies())
+    .filter((c) => /authjs\.session-token/u.test(c.name))
+    .map((c) => c.value)
+    .join('');
+  expect(afterRefresh.length).toBeGreaterThan(0);
+  expect(afterRefresh === beforeRefresh).toBe(false);
+  await expect(keys.getByText('Основной отпечаток', { exact: true }).first()).toHaveCSS('font-weight', '600');
+  await expect(keys.getByText('Подпись', { exact: true }).first()).toHaveCSS('font-weight', '600');
+  await expect(keys.getByText('Шифрование', { exact: true }).first()).toHaveCSS('font-weight', '600');
   const week = section.getByRole('button', { name: '01.01.2000 — 07.01.2000', exact: true });
   await week.click();
   const card = section.getByTestId('upstream-analysis-card');
@@ -3159,6 +3177,8 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
     await auditMobileTarget(check, width, 'Проверка контейнера');
     await check.click();
     await expect(section.getByText('Проверенный анализ: 1 карточек')).toBeVisible();
+    await expect(section.getByText('Ожидаемый SHA-256:', { exact: true })).toHaveCSS('font-weight', '700');
+    await expect(section.getByText('Вычисленный SHA-256:', { exact: true })).toHaveCSS('font-weight', '700');
     await section.getByText('Проверенный анализ QA', { exact: true }).click();
     await auditMobileViewport(page, width, 'Предпросмотр импорта');
     await auditMobileTarget(
