@@ -22,7 +22,8 @@ FPR = re.compile(r"[0-9a-f]{40}")
 BOOT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 STATE_MAX = 4096
 FIELDS = {"schemaVersion", "bootId", "status", "reason", "generation",
-          "signingFingerprint", "encryptionFingerprint", "activatedAt", "expiresAt"}
+          "signingFingerprint", "encryptionFingerprint", "activatedAt", "expiresAt",
+          "activatedBootMs", "expiresBootMs"}
 REASONS = {"initial", "rotating", "disabled", "failed", "invalid_state", "expired", "ready"}
 
 
@@ -57,7 +58,7 @@ def _boot_id():
 def blocked(boot, reason):
     return {"schemaVersion": 1, "bootId": boot, "status": "blocked", "reason": reason,
             "generation": None, "signingFingerprint": None, "encryptionFingerprint": None,
-            "activatedAt": None, "expiresAt": None}
+            "activatedAt": None, "expiresAt": None, "activatedBootMs": None, "expiresBootMs": None}
 
 
 def _validate(value, boot):
@@ -76,6 +77,10 @@ def _validate(value, boot):
         raise RotationError("ROTATION_STATE")
     start, end = value["activatedAt"], value["expiresAt"]
     if type(start) is not int or type(end) is not int or not 0 < start < end <= start + LIFETIME_SECONDS:
+        raise RotationError("ROTATION_STATE")
+    mono_start, mono_end = value["activatedBootMs"], value["expiresBootMs"]
+    if (type(mono_start) is not int or type(mono_end) is not int or mono_start < 0
+            or mono_end - mono_start != (end - start) * 1000):
         raise RotationError("ROTATION_STATE")
     return value
 
@@ -99,13 +104,14 @@ class RotationCoordinator:
     """
 
     def __init__(self, control, staging, backend, *, clock=time.time, boot_id=_boot_id,
-                 prepare=prepare_generation):
+                 prepare=prepare_generation, boot_clock=None):
         self.control = Path(control)
         self.staging = Path(staging)
         self.backend = backend
         self.clock = clock
         self.boot = boot_id()
         self.prepare = prepare
+        self.boot_clock = boot_clock or (lambda: time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000)
         if not BOOT.fullmatch(self.boot):
             raise RotationError("ROTATION_BOOT")
         p = self.control
@@ -117,6 +123,43 @@ class RotationCoordinator:
 
     def _now(self):
         return int(self.clock())
+
+    def _valid_time(self, state):
+        return (state["activatedAt"] <= self._now() < state["expiresAt"]
+                and state["activatedBootMs"] <= self.boot_clock() < state["expiresBootMs"])
+
+    def _disabled(self):
+        path = self.control / "disabled"
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return False
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_size != 0):
+                raise RotationError("ROTATION_DISABLE_MARKER")
+            return True
+        finally:
+            os.close(fd)
+
+    def _set_disabled(self, value):
+        path = self.control / "disabled"
+        if value:
+            if not self._disabled():
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        elif self._disabled():
+            path.unlink()
+        directory = os.open(self.control, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
     @contextlib.contextmanager
     def _lock(self):
@@ -197,9 +240,17 @@ class RotationCoordinator:
             raise RotationError("ROTATION_COMMAND")
         with self._lock():
             if disable:
-                self._revoke("disabled")
+                try:
+                    self._set_disabled(True)
+                finally:
+                    self._revoke("disabled")
                 return "disabled"
             try:
+                if self._disabled() and not resume:
+                    self._revoke("disabled")
+                    return "disabled"
+                if resume:
+                    self._set_disabled(False)
                 current = self._read()
             except (RotationError, OSError):
                 self._revoke("invalid_state")
@@ -208,9 +259,8 @@ class RotationCoordinator:
                 # A crash during disable may leave partial cleanup; retry it.
                 self._revoke("disabled")
                 return "disabled"
-            now = self._now()
             if current["status"] == "active" and not force and not resume:
-                if current["activatedAt"] <= now < current["expiresAt"]:
+                if self._valid_time(current):
                     try:
                         if self.backend.verify(current):
                             return "unchanged"
@@ -220,13 +270,16 @@ class RotationCoordinator:
                 self._revoke("rotating")
                 with self.prepare(self.staging) as staged:
                     now = self._now()
+                    boot_now = self.boot_clock()
+                    expires = min(staged.expires_at, now + LIFETIME_SECONDS)
                     state = {"schemaVersion": 1, "bootId": self.boot,
                              "status": "active", "reason": "ready",
                              "generation": staged.primary_fingerprint,
                              "signingFingerprint": staged.signing_fingerprint,
                              "encryptionFingerprint": staged.encryption_fingerprint,
                              "activatedAt": now,
-                             "expiresAt": min(staged.expires_at, now + LIFETIME_SECONDS)}
+                             "expiresAt": expires, "activatedBootMs": boot_now,
+                             "expiresBootMs": boot_now + (expires - now) * 1000}
                     _validate(state, self.boot)
                     if state["generation"] == current["generation"]:
                         raise RotationError("ROTATION_REUSE")
@@ -234,7 +287,7 @@ class RotationCoordinator:
                     if not self.backend.verify(state):
                         raise RotationError("ROTATION_VERIFY")
                 # Staging cleanup must succeed before opening the gate.
-                if not state["activatedAt"] <= self._now() < state["expiresAt"]:
+                if not self._valid_time(state):
                     raise RotationError("ROTATION_EXPIRED")
                 self._write(state)
                 return "rotated"

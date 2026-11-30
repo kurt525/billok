@@ -1,10 +1,11 @@
-import { link, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { listIncomingPackages, MAX_CONTAINER_BYTES, MAX_INBOX_FILES, readIncomingContainer } from './upstream-inbox';
 import { upstreamImportApprovalTarget } from './upstream-import-approval';
 
+const policy = { directoryUid: process.getuid!(), fileUid: process.getuid!() };
 describe('недоверенный входящий каталог OpenPGP', () => {
   it('принимает только один завершённый .gpg, игнорирует старый формат и ссылки', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'billok-inbox-test-'));
@@ -12,20 +13,26 @@ describe('недоверенный входящий каталог OpenPGP', () 
       await writeFile(join(dir, 'sample.json.sig.enc'), 'legacy');
       await writeFile(join(dir, 'sample.sha256.sig'), 'legacy');
       await writeFile(join(dir, 'sample.gpg.part'), 'partial');
-      expect(await listIncomingPackages(dir)).toEqual([]);
+      expect(await listIncomingPackages(dir, policy)).toEqual([]);
       await symlink(join(dir, 'sample.gpg.part'), join(dir, 'sample.gpg'));
-      expect(await listIncomingPackages(dir)).toEqual([]);
+      expect(await listIncomingPackages(dir, policy)).toEqual([]);
       await rm(join(dir, 'sample.gpg'));
-      await writeFile(join(dir, 'sample.gpg'), 'container');
-      const first = (await listIncomingPackages(dir))[0]!;
+      await writeFile(join(dir, 'sample.gpg'), 'container', { mode: 0o600 });
+      const first = (await listIncomingPackages(dir, policy))[0]!;
       expect(first.label).toBe('sample.gpg');
-      const container = await readIncomingContainer(first.id, dir);
+      const container = await readIncomingContainer(first.id, dir, policy);
       expect(container.bytes.toString()).toBe('container');
       expect(container.containerHash).toMatch(/^[a-f0-9]{64}$/u);
+      await chmod(join(dir, 'sample.gpg'), 0o644);
+      expect(await listIncomingPackages(dir, policy)).toEqual([]);
+      await expect(readIncomingContainer(first.id, dir, policy)).rejects.toThrow();
+      await chmod(join(dir, 'sample.gpg'), 0o640);
+      expect(await listIncomingPackages(dir, { ...policy, fileUid: policy.fileUid + 1 })).toEqual([]);
+      await expect(listIncomingPackages(dir, { ...policy, directoryUid: policy.directoryUid + 1 })).rejects.toThrow();
       await link(join(dir, 'sample.gpg'), join(dir, 'extra'));
-      expect(await listIncomingPackages(dir)).toEqual([]);
-      await expect(readIncomingContainer(first.id, dir)).rejects.toThrow('INBOX_CONTAINER');
-      await expect(readIncomingContainer('../outside', dir)).rejects.toThrow();
+      expect(await listIncomingPackages(dir, policy)).toEqual([]);
+      await expect(readIncomingContainer(first.id, dir, policy)).rejects.toThrow('INBOX_CONTAINER');
+      await expect(readIncomingContainer('../outside', dir, policy)).rejects.toThrow();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -34,9 +41,9 @@ describe('недоверенный входящий каталог OpenPGP', () 
     const dir = await mkdtemp(join(tmpdir(), 'billok-inbox-limit-'));
     try {
       await writeFile(join(dir, 'big.gpg'), Buffer.alloc(MAX_CONTAINER_BYTES + 1));
-      expect(await listIncomingPackages(dir)).toEqual([]);
+      expect(await listIncomingPackages(dir, policy)).toEqual([]);
       for (let i = 0; i < MAX_INBOX_FILES; i++) await writeFile(join(dir, 'x' + i + '.part'), '');
-      await expect(listIncomingPackages(dir)).rejects.toThrow('INBOX_COUNT');
+      await expect(listIncomingPackages(dir, policy)).rejects.toThrow('INBOX_COUNT');
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

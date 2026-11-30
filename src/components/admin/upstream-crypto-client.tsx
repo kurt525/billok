@@ -107,6 +107,20 @@ export function CryptoKeysPanel({ data, refresh }: { data: Outputs['keys'] | und
         {data.server ? (
           <>
             <KeyDetails value={data.server} />
+            {data.generation?.status === 'active' && (
+              <div className="space-y-1 text-sm">
+                <p>
+                  Активирован:{' '}
+                  {new Date(data.generation.activatedAt * 1000).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' })}{' '}
+                  МСК
+                </p>
+                <p>
+                  Следующая ротация не позднее:{' '}
+                  {new Date(data.generation.expiresAt * 1000).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' })}{' '}
+                  МСК
+                </p>
+              </div>
+            )}
             <Button
               className={actionButton}
               variant="outline"
@@ -116,11 +130,15 @@ export function CryptoKeysPanel({ data, refresh }: { data: Outputs['keys'] | und
             >
               Скачать открытый ключ BillOK
             </Button>
-            <p className="text-sm">Сверьте полный отпечаток по независимому доверенному каналу перед использованием.</p>
+            <p className="text-sm">
+              После каждой ротации скачайте новый открытый ключ BillOK и сверьте полный отпечаток по независимому
+              доверенному каналу.
+            </p>
           </>
         ) : (
           <p role="status" className="text-sm">
-            Серверные ключи или криптографические службы недоступны.
+            Обмен заблокирован: серверный ключ не активен или службы недоступны. После ротации создайте новый запрос и
+            зашифруйте файл действующим ключом.
           </p>
         )}
       </div>

@@ -133,7 +133,9 @@ def backup(container, parent):
         dump = temp / "database.dump"
         with dump.open("wb") as target:
             docker("exec","billok_pg_prod","pg_dump","-U","billok_prod","-d","billok_prod",
-                   "-Fc","--no-owner","--no-acl",stdout=target,stderr=subprocess.PIPE)
+                   "-Fc","--no-owner","--no-acl",
+                   '--exclude-table-data=public."UpstreamCryptoOperation"',
+                   stdout=target,stderr=subprocess.PIPE)
         if not dump.stat().st_size:
             raise ValueError("Empty PostgreSQL dump")
         with dump.open("rb") as source:

@@ -29,6 +29,7 @@ import {
   cancelCryptoOperation,
 } from '@/server/lib/upstream-crypto-operations';
 import { cryptoEnabled } from '@/server/lib/upstream-crypto-client';
+import { readActiveGeneration } from '@/server/lib/upstream-generation';
 import { ownerSessionFingerprint } from '@/server/lib/owner-passkey-action-approval';
 import { checkRateLimit } from '@/server/lib/rate-limit';
 
@@ -99,7 +100,9 @@ export const upstreamRouter = createTRPCRouter({
     const state = await ctx.db.upstreamCollectorState.findUnique({ where: { id: 1 } });
     // Do not guess the full SHA or prepare against a different deployed build.
     if (!state || state.billokSha !== build || !/^[a-f0-9]{40}$/u.test(build)) throw new AppError('CONFLICT');
-    return issueUpstreamRequest(ctx.db, ctx.user.id, input.releaseId, build);
+    const generation = cryptoEnabled() ? await readActiveGeneration() : null;
+    if (!generation) throw new AppError('CONFLICT');
+    return issueUpstreamRequest(ctx.db, ctx.user.id, input.releaseId, build, new Date(), generation);
   }),
   decision: adminProcedure
     .input(

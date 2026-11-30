@@ -1,4 +1,5 @@
 import type { Prisma } from '@/generated/prisma/client';
+import { readActiveGeneration } from './upstream-generation';
 
 // Checked at challenge creation, challenge completion and grant redemption.
 // The caller already holds the owner lock and the upstream advisory lock.
@@ -31,6 +32,8 @@ export async function checkStagedUpstreamApproval(
   const state = await tx.upstreamCryptoState.findUnique({ where: { id: 1 } });
   if (!state || state.ownerId !== actor.ownerId || state.revision !== op.keyRevision) return false;
   if (kind === 'import' || kind === 'export') {
+    const generation = await readActiveGeneration();
+    if (!generation || op.serverGeneration !== generation.generation) return false;
     if (!op.releaseId || !op.payload?.length || op.releaseRevision === null || !state.activeFingerprint) return false;
     const release = await tx.upstreamRelease.findUnique({ where: { id: op.releaseId }, select: { revision: true } });
     if (!release || release.revision !== op.releaseRevision) return false;

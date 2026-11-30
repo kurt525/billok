@@ -283,7 +283,10 @@ function ReleasePanel({
         variant="outline"
         className="w-full min-h-11 whitespace-normal"
         disabled={
-          request.isPending || (!data.pending.length && !data.cards.length) || (id !== 'initial' && !data.checkedAt)
+          request.isPending ||
+          !cryptoReady ||
+          (!data.pending.length && !data.cards.length) ||
+          (id !== 'initial' && !data.checkedAt)
         }
         onClick={() => request.mutate({ releaseId: id })}
       >
@@ -291,7 +294,7 @@ function ReleasePanel({
       </Button>
       {request.isError && (
         <p role="alert" className="text-sm text-destructive">
-          Запрос не создан. Нужна актуальная проверка GitHub и установленная ревизия BillOK.
+          Запрос не создан. Нужны действующий ключ BillOK, актуальная проверка GitHub и установленная ревизия.
         </p>
       )}
       <ProtectedExchange
@@ -343,7 +346,7 @@ export function UpstreamUpdatesClient() {
   const releases = trpc.admin.upstream.releases.useQuery(undefined, { retry: false, refetchInterval: 60_000 });
   const inbox = trpc.admin.upstream.inbox.useQuery(undefined, { retry: false, refetchInterval: 60_000 });
   const [expanded, setExpanded] = useState<string | null>(null);
-  const keys = trpc.admin.upstream.keys.useQuery(undefined, { retry: false });
+  const keys = trpc.admin.upstream.keys.useQuery(undefined, { retry: false, refetchInterval: 30_000 });
   const enabled = keys.data?.enabled === true;
   const ready =
     !!keys.data?.server &&

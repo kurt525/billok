@@ -17,6 +17,7 @@ const qa = vi.hoisted(() => ({
   build: 'b'.repeat(40),
   incoming: '',
   sockets: '',
+  generation: null as import('../src/server/lib/upstream-generation').ActiveGeneration | null,
   workers: {} as Record<CryptoRole, (input: unknown) => Promise<WorkerResponse>>,
 }));
 // Only fixture socket/mount paths and build configuration are substituted.
@@ -28,7 +29,23 @@ vi.mock('../src/server/lib/upstream-crypto-protocol', async (original) => {
 });
 vi.mock('../src/server/lib/upstream-inbox', async (original) => {
   const real = await original<typeof import('../src/server/lib/upstream-inbox')>();
-  return { ...real, readIncomingContainer: (id: string) => real.readIncomingContainer(id, qa.incoming) };
+  return {
+    ...real,
+    readIncomingContainer: (id: string) =>
+      real.readIncomingContainer(id, qa.incoming, { directoryUid: process.getuid!(), fileUid: process.getuid!() }),
+  };
+});
+vi.mock('../src/server/lib/upstream-generation', async (original) => {
+  const real = await original<typeof import('../src/server/lib/upstream-generation')>();
+  return {
+    ...real,
+    readGenerationState: async () => qa.generation,
+    readActiveGeneration: async () => qa.generation,
+    requireActiveGeneration: async () => {
+      if (!qa.generation) throw new Error('CRYPTO_GENERATION_UNAVAILABLE');
+      return qa.generation;
+    },
+  };
 });
 vi.mock('../src/server/lib/build-info', () => ({ getBuildInfo: () => ({ commitSha: qa.build }) }));
 // Use real tRPC middleware and the disposable database, never an actual
@@ -54,6 +71,7 @@ import {
   updateUpstreamDecision,
 } from '../src/server/lib/upstream-storage';
 import { parseDiscoverySnapshot, addDays, moscowWeek } from '../src/server/lib/upstream-snapshot';
+import { expireUpstreamExchange } from '../src/server/lib/upstream-maintenance';
 import {
   prepareKeyRegistration,
   proveKeyRegistration,
@@ -329,7 +347,21 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       servers.push(await listenCryptoWorker(cryptoSocket(role), (input) => qa.workers[role](input)));
     vi.stubEnv('BILLOK_UPSTREAM_CRYPTO_ENABLED', '1');
     vi.stubEnv('BILLOK_UPSTREAM_INBOX_ENABLED', '1');
-    vi.stubEnv('BILLOK_CRYPTO_SERVER_FINGERPRINT', srv.fingerprint);
+    const activated = Math.floor(Date.now() / 1000);
+    const expires = Date.parse(srv.expiresAt!) / 1000;
+    qa.generation = {
+      schemaVersion: 1,
+      bootId: '11111111-1111-1111-1111-111111111111',
+      status: 'active',
+      reason: 'ready',
+      generation: srv.fingerprint,
+      signingFingerprint: srv.signingFingerprint,
+      encryptionFingerprint: srv.encryptionFingerprint,
+      activatedAt: activated,
+      expiresAt: expires,
+      activatedBootMs: 0,
+      expiresBootMs: (expires - activated) * 1000,
+    };
     const register = async () => {
       const reg = await prepareKeyRegistration(store, actor, b64(ownerArmor));
       const plaintext = gpg(ownerHome, ['--decrypt'], Buffer.from(reg.challenge, 'base64'));
@@ -400,8 +432,8 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       primaryFingerprint: key.fingerprint,
       keyFingerprint: kind === 'sign' ? key.signingFingerprint : key.encryptionFingerprint,
     });
-    async function packet(name: string, title: string) {
-      const req = await issueUpstreamRequest(store, owner.id, day, qa.build);
+    async function packet(name: string, title: string, receiver = srv) {
+      const req = await issueUpstreamRequest(store, owner.id, day, qa.build, new Date(), qa.generation!);
       const bytes = Buffer.from(
         JSON.stringify({
           schemaVersion: 1,
@@ -430,13 +462,15 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
         ownerHome,
         encodeUpstreamEnvelope(bytes, 'analysis'),
         identity(own, 'sign'),
-        identity(srv, 'decrypt'),
+        identity(receiver, 'decrypt'),
         'analysis',
       );
       const file = join(qa.incoming, name + '.gpg');
       await writeFile(file, cipher, { mode: 0o600 });
-      const id = (await listIncomingPackages(qa.incoming)).find((row) => row.label === name + '.gpg')!.id;
-      return { id, file, bytes, cipher, sha: hash(bytes) };
+      const id = (
+        await listIncomingPackages(qa.incoming, { directoryUid: process.getuid!(), fileUid: process.getuid!() })
+      ).find((row) => row.label === name + '.gpg')!.id;
+      return { id, file, bytes, cipher, sha: hash(bytes), requestId: req.requestId };
     }
     const p = await packet('first', 'Первичный анализ');
     const beforeRejected = await store.upstreamAnalysisRequest.count({ where: { consumedAt: { not: null } } });
@@ -593,6 +627,17 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     await expect(confirmDecisionExport(store, actor, output.operationId, 'z'.repeat(43))).rejects.toMatchObject({
       code: 'FORBIDDEN',
     });
+    const currentGeneration = qa.generation;
+    qa.generation = null;
+    expect(await validateUpstreamApprovalTarget(store, actor, 'UPSTREAM_EXPORT', output.targetId)).toBe(false);
+    await expect(confirmDecisionExport(store, actor, output.operationId, exportToken)).rejects.toThrow();
+    expect(
+      (await store.ownerPasskeyActionProof.findUniqueOrThrow({ where: { tokenHash: hash(exportToken) } })).consumedAt,
+    ).toBeNull();
+    qa.generation = { ...currentGeneration!, generation: '7'.repeat(40) };
+    expect(await validateUpstreamApprovalTarget(store, actor, 'UPSTREAM_EXPORT', output.targetId)).toBe(false);
+    await expect(confirmDecisionExport(store, actor, output.operationId, exportToken)).rejects.toThrow();
+    qa.generation = currentGeneration;
     const signWorker = qa.workers.sign;
     qa.workers.sign = async (input) => {
       if (typeof input === 'object' && input && 'action' in input && input.action === 'sign')
@@ -680,6 +725,120 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     });
     console.log('FLOW_ALL_DECISIONS_REEXPORT=PASS');
 
+    // Real second generation: discard all old private server material,
+    // retain only the owner's existing key and the durable database history.
+    const oldPacket = await packet('old-generation', 'Старый запрос');
+    const oldExport = await prepareDecisionExport(store, actor, day);
+    const oldProof = await approve('UPSTREAM_EXPORT', oldExport.targetId);
+    const permanentHistory = await store.upstreamDecisionEvent.count();
+    const importedCount = await store.upstreamAnalysisRequest.count({ where: { consumedAt: { not: null } } });
+    qa.generation = null;
+    await expireUpstreamExchange(store);
+    expect(await store.upstreamCryptoOperation.findUnique({ where: { id: oldExport.operationId } })).toBeNull();
+    expect(
+      (
+        await store.upstreamAnalysisRequest.findUniqueOrThrow({ where: { id: oldPacket.requestId } })
+      ).expiresAt.getTime(),
+    ).toBeLessThanOrEqual(Date.now());
+    await expect(confirmDecisionExport(store, actor, oldExport.operationId, oldProof)).rejects.toThrow();
+    expect(await store.upstreamDecisionEvent.count()).toBe(permanentHistory);
+    expect(await store.upstreamAnalysisRequest.count({ where: { consumedAt: { not: null } } })).toBe(importedCount);
+    for (const home of [serverHome, signHome, decryptHome]) {
+      execFileSync('/usr/bin/gpgconf', ['--homedir', home, '--kill', 'all'], { stdio: 'ignore', timeout: 5000 });
+      await rm(home, { recursive: true, force: true });
+      await mkdir(home, { mode: 0o700 });
+    }
+    const nextArmor = generate(serverHome, 'BillOK flow QA next server', true);
+    const next = await inspectPublicKey(nextArmor);
+    expect(next.fingerprint).not.toBe(srv.fingerprint);
+    for (const [home, fingerprint] of [
+      [signHome, next.signingFingerprint],
+      [decryptHome, next.encryptionFingerprint],
+    ] as const) {
+      const secret = gpg(serverHome, [
+        '--pinentry-mode',
+        'loopback',
+        '--passphrase',
+        '',
+        '--export-secret-subkeys',
+        fingerprint + '!',
+      ]);
+      try {
+        gpg(home, ['--import'], secret);
+        gpg(home, ['--import'], nextArmor);
+      } finally {
+        secret.fill(0);
+      }
+    }
+    execFileSync('/usr/bin/gpgconf', ['--homedir', serverHome, '--kill', 'all'], { stdio: 'ignore', timeout: 5000 });
+    await rm(serverHome, { recursive: true, force: true });
+    gpg(ownerHome, ['--import'], nextArmor);
+    qa.workers.sign = createCryptoWorker('sign', signHome, next.fingerprint);
+    qa.workers.decrypt = createCryptoWorker('decrypt', decryptHome, next.fingerprint);
+    const start = Math.floor(Date.now() / 1000),
+      end = Date.parse(next.expiresAt!) / 1000;
+    qa.generation = {
+      schemaVersion: 1,
+      bootId: '11111111-1111-1111-1111-111111111111',
+      status: 'active',
+      reason: 'ready',
+      generation: next.fingerprint,
+      signingFingerprint: next.signingFingerprint,
+      encryptionFingerprint: next.encryptionFingerprint,
+      activatedAt: start,
+      expiresAt: end,
+      activatedBootMs: 1000,
+      expiresBootMs: 1000 + (end - start) * 1000,
+    };
+    expect((await listCryptoKeys(store, owner.id)).server?.fingerprint).toBe(next.fingerprint);
+    await expect(prepareAnalysisImport(store, actor, day, oldPacket.id, oldPacket.sha)).rejects.toThrow();
+    // Even re-encryption of the old request under the NEW public key
+    // must not revive an expired request from the previous generation.
+    await writeFile(
+      oldPacket.file,
+      await signEncryptEnvelope(
+        ownerHome,
+        encodeUpstreamEnvelope(oldPacket.bytes, 'analysis'),
+        identity(own, 'sign'),
+        identity(next, 'decrypt'),
+        'analysis',
+      ),
+      { mode: 0o600 },
+    );
+    await expect(prepareAnalysisImport(store, actor, day, oldPacket.id, oldPacket.sha)).rejects.toThrow();
+    const freshPacket = await packet('new-generation', 'Новый анализ', next);
+    const freshPreview = await prepareAnalysisImport(store, actor, day, freshPacket.id, freshPacket.sha);
+    await confirmAnalysisImport(
+      store,
+      actor,
+      freshPreview.operationId,
+      await approve('UPSTREAM_IMPORT', freshPreview.targetId),
+    );
+    expect((await store.upstreamDecision.findUniqueOrThrow({ where: { cardId } })).value).toBe('pending');
+    expect(await store.upstreamDecisionEvent.count()).toBe(permanentHistory);
+    const freshExport = await prepareDecisionExport(store, actor, day);
+    const newFile = await confirmDecisionExport(
+      store,
+      actor,
+      freshExport.operationId,
+      await approve('UPSTREAM_EXPORT', freshExport.targetId),
+    );
+    const newDecoded = await decryptVerifiedEnvelope(
+      ownerHome,
+      Buffer.from(newFile.data, 'base64'),
+      identity(next, 'sign'),
+      identity(own, 'decrypt'),
+      'decisions',
+    );
+    expect(newDecoded.sha256).toBe(freshExport.fileHash);
+    expect(JSON.parse(newDecoded.payload.toString()).items[0]).toMatchObject({
+      decision: 'pending',
+      decisionRevision: 5,
+      analysisRevision: 3,
+    });
+    expect(await store.upstreamCryptoOperation.count()).toBe(0);
+    console.log('FLOW_REAL_ROTATION_CLEANUP_REIMPORT_REEXPORT=PASS');
+
     const pending = await prepareDecisionExport(store, actor, day);
     const pendingToken = await approve('UPSTREAM_EXPORT', pending.targetId);
     const disable = await prepareKeyDisable(store, actor);
@@ -693,7 +852,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     expect((await listCryptoKeys(store, owner.id)).keys[0]?.status).toBe('revoked');
     await expect(prepareKeyRegistration(store, actor, b64(ownerArmor))).rejects.toThrow();
     await expect(prepareDecisionExport(store, actor, day)).rejects.toThrow();
-    expect(await store.upstreamCryptoExchangeEvent.count()).toBe(6);
+    expect(await store.upstreamCryptoExchangeEvent.count()).toBe(8);
     expect((await store.passkeyCredential.findUniqueOrThrow({ where: { id: credential.id } })).signCount).toBe(
       BigInt(counter),
     );

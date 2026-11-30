@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Prisma } from '@/generated/prisma/client';
 import { checkStagedUpstreamApproval, isUpstreamApproval } from './upstream-approval-policy';
 
+const generation = vi.hoisted(() => ({ value: '4'.repeat(40) as string | null }));
+vi.mock('./upstream-generation', () => ({
+  readActiveGeneration: async () => (generation.value ? { generation: generation.value } : null),
+}));
 const now = new Date('2026-11-29T12:00:00Z');
 const actor = { ownerId: 'owner', sessionHash: '1'.repeat(64) };
 const target = '2'.repeat(64);
@@ -12,6 +16,7 @@ function store() {
     expiresAt: new Date(now.getTime() + 60000),
     kind: 'import',
     keyRevision: 4,
+    serverGeneration: '4'.repeat(40),
     releaseId: 'initial' as string | null,
     releaseRevision: 7 as number | null,
     payload: Buffer.from('cipher') as Buffer | null,
@@ -28,7 +33,10 @@ function store() {
   return { tx: tx as unknown as Prisma.TransactionClient, op, state, release, key, models: tx };
 }
 describe('Passkey допускается только для актуальной подготовленной операции', () => {
-  beforeEach(() => vi.stubEnv('BILLOK_UPSTREAM_CRYPTO_ENABLED', '1'));
+  beforeEach(() => {
+    generation.value = '4'.repeat(40);
+    vi.stubEnv('BILLOK_UPSTREAM_CRYPTO_ENABLED', '1');
+  });
   afterEach(() => vi.unstubAllEnvs());
   it('проверяет вид операции, текущую сессию, срок, ревизию ключа и выпуска', async () => {
     expect(isUpstreamApproval('UPSTREAM_IMPORT')).toBe(true);
@@ -36,6 +44,11 @@ describe('Passkey допускается только для актуально�
     const x = store(),
       check = () => checkStagedUpstreamApproval(x.tx, actor, 'UPSTREAM_IMPORT', target, now);
     expect(await check()).toBe(true);
+    generation.value = '5'.repeat(40);
+    expect(await check()).toBe(false);
+    generation.value = null;
+    expect(await check()).toBe(false);
+    generation.value = '4'.repeat(40);
     expect(
       await checkStagedUpstreamApproval(
         x.tx,

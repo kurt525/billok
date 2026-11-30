@@ -6,7 +6,13 @@ import { requireOwner } from './owner-access';
 import { readBillokWebAuthnRelyingParty } from './webauthn-relying-party';
 import { logger } from './logger';
 import { readDiscoverySnapshot, moscowWeek } from './upstream-snapshot';
-import { applyDiscoverySnapshot, enqueueUpstreamNotice, initializeUpstreamStorage } from './upstream-storage';
+import {
+  applyDiscoverySnapshot,
+  enqueueUpstreamNotice,
+  initializeUpstreamStorage,
+  lockUpdates,
+} from './upstream-storage';
+import { readActiveGeneration } from './upstream-generation';
 
 const LEASE_MS = 5 * 60_000;
 type Env = Record<string, string | undefined>;
@@ -62,6 +68,22 @@ export async function deliverUpstreamNotice(
   }
 }
 
+export async function expireUpstreamExchange(db: PrismaClient, now = new Date()) {
+  await db.$transaction(async (tx) => {
+    await lockUpdates(tx);
+    const generation = await readActiveGeneration();
+    const stale = generation
+      ? { OR: [{ serverGeneration: null }, { serverGeneration: { not: generation.generation } }] }
+      : {};
+    await tx.upstreamCryptoOperation.deleteMany({
+      where: { OR: [{ expiresAt: { lte: now } }, { kind: { in: ['import', 'export'] }, ...stale }] },
+    });
+    await tx.upstreamAnalysisRequest.updateMany({
+      where: { consumedAt: null, expiresAt: { gt: now }, ...stale },
+      data: { expiresAt: now },
+    });
+  });
+}
 let timer: ReturnType<typeof setInterval> | undefined;
 let running = false;
 let snapshotStatus: 'not_configured' | 'waiting' | 'ok' | 'error' = 'not_configured';
@@ -80,7 +102,7 @@ export function startUpstreamMaintenance(db: PrismaClient, env: Env = process.en
     running = true;
     try {
       await initializeUpstreamStorage(db);
-      await db.upstreamCryptoOperation.deleteMany({ where: { expiresAt: { lte: new Date() } } });
+      await expireUpstreamExchange(db);
       if (uid !== undefined) {
         try {
           if (!/^\d{1,10}$/u.test(uid)) throw new Error('SNAPSHOT_UID');

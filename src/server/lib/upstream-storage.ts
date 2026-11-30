@@ -21,6 +21,7 @@ import {
 } from './upstream-review-decisions';
 import { addDays, moscowWeek, type DiscoverySnapshot } from './upstream-snapshot';
 import { prepareUpstreamNotice } from './upstream-review-notice';
+import { readActiveGeneration, sameGeneration, type ActiveGeneration } from './upstream-generation';
 
 type Store = Prisma.TransactionClient;
 export async function lockUpdates(tx: Store) {
@@ -189,9 +190,11 @@ export async function issueUpstreamRequest(
   releaseId: string,
   billokSha: string,
   now = new Date(),
+  generation?: ActiveGeneration,
 ) {
   return db.$transaction(async (tx) => {
     await lockUpdatesOwner(tx, ownerId);
+    if (generation && !sameGeneration(generation, await readActiveGeneration())) throw new AppError('CONFLICT');
     await ensureInitialRelease(tx);
     const state = await tx.upstreamCollectorState.findUnique({ where: { id: 1 } });
     if (!state || state.billokSha !== billokSha) throw new AppError('CONFLICT');
@@ -208,6 +211,7 @@ export async function issueUpstreamRequest(
         releaseId,
         releaseRevision: release.revision,
         billokSha,
+        serverGeneration: generation?.generation ?? null,
         consumedAt: null,
         expiresAt: { gt: now },
       },
@@ -229,10 +233,12 @@ export async function issueUpstreamRequest(
             releaseRevision: release.revision,
             billokSha,
             upstreamShas: shas,
-            expiresAt: new Date(generated.expiresAt),
+            serverGeneration: generation?.generation ?? null,
+            expiresAt: new Date(Math.min(generated.expiresAt, generation ? generation.expiresAt * 1000 : Infinity)),
           },
         });
       })());
+    if (generation && !sameGeneration(generation, await readActiveGeneration())) throw new AppError('CONFLICT');
     return {
       schemaVersion: 1,
       documentType: 'billok-upstream-request',

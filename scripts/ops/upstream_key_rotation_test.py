@@ -61,13 +61,14 @@ class Tests(unittest.TestCase):
         self.stage = self.root / "stage"
         self.stage.mkdir(mode=0o700)
         self.now = 1800000000
+        self.mono = 1000000
         self.count = 0
         self.fail_prepare = False
         self.fail_cleanup = False
         self.backend = Backend(self.control)
         self.c = RotationCoordinator(self.control, self.stage, self.backend,
                                      clock=lambda: self.now, boot_id=lambda: BOOT,
-                                     prepare=self.prepare)
+                                     prepare=self.prepare, boot_clock=lambda: self.mono)
 
     @contextlib.contextmanager
     def prepare(self, parent):
@@ -90,8 +91,10 @@ class Tests(unittest.TestCase):
         first = self.state()
         self.assertEqual(first["expiresAt"] - first["activatedAt"], LIFETIME_SECONDS)
         self.now += LIFETIME_SECONDS - 1
+        self.mono += (LIFETIME_SECONDS - 1) * 1000
         self.assertEqual(self.c.tick(), "unchanged")
         self.now += 1
+        self.mono += 1000
         self.assertEqual(self.c.tick(), "rotated")
         self.assertNotEqual(first["generation"], self.state()["generation"])
         self.assertEqual(self.count, 2)
@@ -133,6 +136,21 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.c.tick(force=True), "disabled")
         self.assertIsNone(self.backend.active)
         self.assertEqual(self.c.tick(resume=True), "rotated")
+
+    def test_monotonic_expiry_and_persistent_disable(self):
+        self.c.tick()
+        first = self.state()
+        self.mono += LIFETIME_SECONDS * 1000
+        self.now += 10  # UTC stepped back during the period.
+        self.assertEqual(self.c.tick(), "rotated")
+        self.assertNotEqual(first["generation"], self.state()["generation"])
+        self.c.tick(disable=True)
+        other = RotationCoordinator(self.control, self.stage, self.backend,
+                                    clock=lambda: self.now,
+                                    boot_id=lambda: "22222222-2222-2222-2222-222222222222",
+                                    prepare=self.prepare, boot_clock=lambda: self.mono)
+        self.assertEqual(other.tick(), "disabled")
+        self.assertIsNone(self.backend.active)
 
     def test_restart_stale_boot(self):
         self.c.tick()

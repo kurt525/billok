@@ -3,6 +3,7 @@ BEGIN;
 ALTER TYPE "OwnerPasskeyActionType" ADD VALUE 'UPSTREAM_KEY_CHANGE';
 ALTER TYPE "OwnerPasskeyActionType" ADD VALUE 'UPSTREAM_EXPORT';
 ALTER TABLE "UpstreamAnalysisRequest" ADD COLUMN "importedContainerHash" VARCHAR(64);
+ALTER TABLE "UpstreamAnalysisRequest" ADD COLUMN "serverGeneration" VARCHAR(40);
 CREATE UNIQUE INDEX "UpstreamAnalysisRequest_importedContainerHash_key" ON "UpstreamAnalysisRequest"("importedContainerHash");
 CREATE TABLE "UpstreamCryptoKey" (
     "fingerprint" VARCHAR(40) NOT NULL,
@@ -31,6 +32,7 @@ CREATE TABLE "UpstreamCryptoOperation" (
     "kind" VARCHAR(16) NOT NULL,
     "targetId" VARCHAR(64),
     "keyRevision" INTEGER NOT NULL,
+    "serverGeneration" VARCHAR(40),
     "releaseId" VARCHAR(10),
     "releaseRevision" INTEGER,
     "metadata" JSONB NOT NULL,

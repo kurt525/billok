@@ -781,6 +781,7 @@ model UpstreamAnalysisRequest {
   consumedAt      DateTime?
   importedHash    String?                    @db.VarChar(64)
   importedContainerHash String? @unique @db.VarChar(64)
+  serverGeneration String? @db.VarChar(40)
   createdAt       DateTime                   @default(now())
   release         UpstreamRelease            @relation(fields: [releaseId], references: [id], onDelete: Restrict)
   analyses        UpstreamAnalysisRevision[]
@@ -844,6 +845,7 @@ model UpstreamCryptoOperation {
   kind            String   @db.VarChar(16)
   targetId        String?  @unique @db.VarChar(64)
   keyRevision     Int
+  serverGeneration String? @db.VarChar(40)
   releaseId       String?  @db.VarChar(10)
   releaseRevision Int?
   metadata        Json

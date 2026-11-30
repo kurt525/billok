@@ -19,6 +19,12 @@ import { upstreamImportApprovalTarget, type VerifiedImportBinding } from './upst
 import { decisionCardId } from './upstream-review-decisions';
 import { getBuildInfo } from './build-info';
 import { checkStagedUpstreamApproval } from './upstream-approval-policy';
+import {
+  readGenerationState,
+  requireActiveGeneration,
+  sameGeneration,
+  keyMatchesGeneration,
+} from './upstream-generation';
 
 const hash = (data: Uint8Array | string) => createHash('sha256').update(data).digest('hex');
 const fpr = z.string().regex(/^[a-f0-9]{40}$/u);
@@ -85,14 +91,18 @@ function bytes64(value: string, limit: number) {
   return result;
 }
 async function inspectServer() {
-  const pinned = process.env.BILLOK_CRYPTO_SERVER_FINGERPRINT;
-  reject(pinned && fpr.safeParse(pinned).success);
+  const generation = await requireActiveGeneration();
   const [a, b] = await Promise.all([
     callCryptoWorker('sign', { action: 'serverPublic' }),
     callCryptoWorker('decrypt', { action: 'serverPublic' }),
   ]);
   reject(
-    a.type === 'key' && b.type === 'key' && a.key.fingerprint === pinned && sameKey(a.key, b.key) && active(a.key),
+    a.type === 'key' &&
+      b.type === 'key' &&
+      keyMatchesGeneration(a.key, generation) &&
+      sameKey(a.key, b.key) &&
+      active(a.key) &&
+      sameGeneration(generation, await requireActiveGeneration()),
   );
   return a.key;
 }
@@ -139,6 +149,12 @@ async function stage(
   forcedId?: string,
 ) {
   const now = new Date();
+  const exchange = kind === 'import' || kind === 'export';
+  const generation = exchange ? await requireActiveGeneration() : null;
+  if (generation) {
+    const key = kind === 'import' ? importMetadata.parse(metadata).serverKey : exportMetadata.parse(metadata).serverKey;
+    reject(keyMatchesGeneration(key, generation));
+  }
   await tx.upstreamCryptoOperation.deleteMany({ where: { ownerId: actor.ownerId, expiresAt: { lte: now } } });
   const priority = kind === 'disable' || kind === 'revoke';
   if (priority)
@@ -173,11 +189,12 @@ async function stage(
       kind,
       targetId,
       keyRevision,
+      serverGeneration: generation?.generation ?? null,
       metadata,
       ...(payload ? { payload: Buffer.from(payload) } : {}),
       releaseId: release?.id ?? null,
       releaseRevision: release?.revision ?? null,
-      expiresAt: new Date(now.getTime() + ttl),
+      expiresAt: new Date(Math.min(now.getTime() + ttl, generation ? generation.expiresAt * 1000 : Infinity)),
     },
   });
 }
@@ -190,6 +207,8 @@ async function findOperation(tx: Store, actor: Actor, id: string, kind?: string)
       operation.expiresAt > new Date() &&
       (!kind || operation.kind === kind),
   );
+  if (operation.kind === 'import' || operation.kind === 'export')
+    reject(operation.serverGeneration === (await requireActiveGeneration()).generation);
   const current = await state(tx, actor.ownerId);
   reject(operation.keyRevision === current.revision);
   if (operation.releaseId) {
@@ -230,7 +249,8 @@ export async function validateUpstreamApprovalTarget(
 }
 export async function listCryptoKeys(db: PrismaClient, ownerId: string) {
   await requireOwner(db, ownerId);
-  if (!cryptoEnabled()) return { enabled: false, server: null, keys: [], revision: 0, activeFingerprint: null };
+  if (!cryptoEnabled())
+    return { enabled: false, server: null, generation: null, keys: [], revision: 0, activeFingerprint: null };
   const data = await db.$transaction(async (tx) => {
     await lockUpdatesOwner(tx, ownerId);
     const current = await state(tx, ownerId);
@@ -247,7 +267,13 @@ export async function listCryptoKeys(db: PrismaClient, ownerId: string) {
     };
   });
   const server = await inspectServer().catch(() => null);
-  return { enabled: true, server, ...data };
+  const generation = await readGenerationState();
+  return {
+    enabled: true,
+    server: generation?.status === 'active' && server && keyMatchesGeneration(server, generation) ? server : null,
+    generation,
+    ...data,
+  };
 }
 export async function prepareKeyRegistration(db: PrismaClient, actor: Actor, armor64: string) {
   enabled();
@@ -419,7 +445,14 @@ export async function confirmKeyChange(db: PrismaClient, actor: Actor, id: strin
     return { revision, status, fingerprint: key.fingerprint };
   }, options);
 }
-async function verifiedAnalysis(tx: Store, actor: Actor, releaseId: string, bytes: Buffer, fileHash: string) {
+async function verifiedAnalysis(
+  tx: Store,
+  actor: Actor,
+  releaseId: string,
+  bytes: Buffer,
+  fileHash: string,
+  serverGeneration: string,
+) {
   const doc: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
   reject(
     doc &&
@@ -438,6 +471,7 @@ async function verifiedAnalysis(tx: Store, actor: Actor, releaseId: string, byte
     request &&
       request.ownerId === actor.ownerId &&
       request.releaseId === releaseId &&
+      request.serverGeneration === serverGeneration &&
       !request.consumedAt &&
       request.release.revision === request.releaseRevision &&
       request.billokSha === build &&
@@ -502,7 +536,14 @@ export async function prepareAnalysisImport(
       })
     )
       throw new AppError('CONFLICT', 'upstreamAlreadyImported');
-    const { request, analysis, release } = await verifiedAnalysis(tx, actor, releaseId, bytes, expectedHash);
+    const { request, analysis, release } = await verifiedAnalysis(
+      tx,
+      actor,
+      releaseId,
+      bytes,
+      expectedHash,
+      server.fingerprint,
+    );
     const operationId = randomBytes(16).toString('hex');
     const binding: VerifiedImportBinding = {
       requestId: request.id,
@@ -579,7 +620,7 @@ export async function confirmAnalysisImport(db: PrismaClient, actor: Actor, id: 
     reject(response.type === 'bytes');
     const bytes = bytes64(response.data, ANALYSIS_MAX_BYTES);
     reject(hash(bytes) === meta.binding.fileHash && active(key) && active(server) && op.expiresAt > new Date());
-    await verifiedAnalysis(tx, actor, meta.binding.releaseId, bytes, meta.binding.fileHash);
+    await verifiedAnalysis(tx, actor, meta.binding.releaseId, bytes, meta.binding.fileHash, server.fingerprint);
     // The existing import primitive binds its proof to the canonical import
     // target. The staged operation adds the registry/session constraints.
     reject(
@@ -618,6 +659,7 @@ export async function confirmAnalysisImport(db: PrismaClient, actor: Actor, id: 
     });
 
     await tx.upstreamCryptoOperation.delete({ where: { id } });
+    reject(keyMatchesGeneration(server, await requireActiveGeneration()));
     return result;
   }, options);
 }
@@ -713,6 +755,7 @@ export async function confirmDecisionExport(db: PrismaClient, actor: Actor, id: 
         ),
       },
     });
+    reject(keyMatchesGeneration(server, await requireActiveGeneration()));
     return { filename: 'billok-decisions-' + op.releaseId + '.gpg', data: bytes.toString('base64') };
   }, options);
 }
