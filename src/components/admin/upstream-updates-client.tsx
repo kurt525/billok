@@ -254,11 +254,17 @@ function ReleasePanel({
   cryptoEnabled,
   cryptoReady,
   inbox,
+  refreshInbox,
+  inboxRefreshing,
+  serverDirectory,
 }: {
   id: string;
   cryptoEnabled: boolean;
   cryptoReady: boolean;
   inbox: inferRouterOutputs<AppRouter>['admin']['upstream']['inbox']['items'];
+  refreshInbox: () => void;
+  inboxRefreshing: boolean;
+  serverDirectory: string | null;
 }) {
   const query = trpc.admin.upstream.release.useQuery({ releaseId: id }, { retry: false });
   const [filter, setFilter] = useState<'all' | 'awaiting' | Decision>('all');
@@ -302,7 +308,13 @@ function ReleasePanel({
         enabled={cryptoEnabled}
         ready={cryptoReady}
         inbox={inbox}
-        refresh={() => void query.refetch()}
+        refreshInbox={refreshInbox}
+        inboxRefreshing={inboxRefreshing}
+        serverDirectory={serverDirectory}
+        refresh={() => {
+          void query.refetch();
+          refreshInbox();
+        }}
       />
       <label className="block text-sm" htmlFor={'filter-' + id}>
         Состояние
@@ -359,7 +371,10 @@ export function UpstreamUpdatesClient() {
         Администрирование
       </Link>
       <h1 className="text-2xl font-bold">Обновления</h1>
-      <p className="text-sm">Проверка ShareTab по субботам в 08:00 МСК. Обновления не внедряются автоматически.</p>
+      <p className="text-sm">
+        Проверка ShareTab по субботам в 08:00 МСК. После выкладки BillOK выполняется дополнительная проверка при
+        несовпадении ревизий. Обновления ShareTab не внедряются автоматически.
+      </p>
       <CryptoKeysPanel data={keys.data} refresh={() => void keys.refetch()} />
       {releases.isError ? (
         <p role="alert">Не удалось загрузить выпуски.</p>
@@ -400,7 +415,10 @@ export function UpstreamUpdatesClient() {
                   id={row.id}
                   cryptoEnabled={enabled}
                   cryptoReady={ready}
-                  inbox={inbox.data?.items ?? []}
+                  inbox={inbox.isError ? [] : (inbox.data?.items ?? [])}
+                  refreshInbox={() => void inbox.refetch()}
+                  inboxRefreshing={inbox.isFetching}
+                  serverDirectory={inbox.data?.serverDirectory ?? null}
                 />
               )}
             </section>

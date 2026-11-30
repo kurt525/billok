@@ -1,14 +1,15 @@
 'use client';
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { trpc } from '@/lib/trpc';
 import { Button } from '@/components/ui/button';
+import { copyToClipboard } from '@/lib/clipboard';
 import { approveOwnerPrivilegedAction } from '@/lib/owner-admin-approval';
 import type { inferRouterOutputs } from '@trpc/server';
 import type { AppRouter } from '@/server/trpc/router';
 type Outputs = inferRouterOutputs<AppRouter>['admin']['upstream'];
 type Key = NonNullable<Outputs['keys']['server']>;
 type Prepared = { operationId: string; targetId: string };
-const actionButton = 'w-full min-h-11 whitespace-normal';
+const actionButton = 'w-full min-h-11 whitespace-normal scroll-mt-[calc(4.5rem+env(safe-area-inset-top))]';
 const field = 'w-full min-w-0 rounded-md border bg-background p-2 text-sm';
 const keyStates: Record<string, string> = {
   active: 'Действует',
@@ -359,17 +360,63 @@ export function CryptoKeysPanel({ data, refresh }: { data: Outputs['keys'] | und
     </section>
   );
 }
+function DeliveryInstructions({ serverInboxPath }: { serverInboxPath: string }) {
+  const [copied, setCopied] = useState<boolean | null>(null);
+  return (
+    <section className="min-w-0 space-y-2 rounded-md border p-2 text-sm" data-testid="upstream-delivery-instructions">
+      <h4 className="font-semibold">Каталог загрузки на сервере</h4>
+      <p className="font-mono break-all select-all" data-testid="upstream-server-inbox-path">
+        {serverInboxPath}
+      </p>
+      <Button
+        variant="outline"
+        className={actionButton}
+        onClick={async () => setCopied(await copyToClipboard(serverInboxPath))}
+      >
+        Скопировать путь
+      </Button>
+      <p role="status">
+        {copied === null ? '' : copied ? 'Путь скопирован.' : 'Не удалось скопировать. Выделите путь вручную.'}
+      </p>
+      <p className="font-semibold">Порядок доставки через SFTP</p>
+      <ol className="list-decimal space-y-1 pl-5 break-words">
+        <li>
+          Используйте существующее SFTP-подключение к VPS. Передайте один подписанный и зашифрованный бинарный контейнер
+          (не более 4 МиБ), например под именем <code className="break-all">analysis.gpg.part</code>.
+        </li>
+        <li>
+          После завершения передачи установите права <code>0640</code> и переименуйте файл в{' '}
+          <code className="break-all">analysis.gpg</code> без перезаписи существующего файла.
+        </li>
+        <li>
+          Обновите список входящих контейнеров, выберите готовый файл, укажите SHA-256 исходного анализа и после
+          проверки подтвердите импорт через Passkey.
+        </li>
+      </ol>
+      <p>
+        <strong>Не загружайте</strong> открытый JSON, закрытые ключи или незашифрованные данные.
+      </p>
+    </section>
+  );
+}
+
 export function ProtectedExchange({
   releaseId,
   enabled,
   ready,
   inbox,
+  refreshInbox,
+  inboxRefreshing,
+  serverDirectory,
   refresh,
 }: {
   releaseId: string;
   enabled: boolean;
   ready: boolean;
   inbox: Outputs['inbox']['items'];
+  refreshInbox: () => void;
+  inboxRefreshing: boolean;
+  serverDirectory: string | null;
   refresh: () => void;
 }) {
   const prepareImport = trpc.admin.upstream.prepareImport.useMutation(),
@@ -381,6 +428,17 @@ export function ProtectedExchange({
   const [expected, setExpected] = useState('');
   const [preview, setPreview] = useState<Outputs['prepareImport'] | null>(null);
   const [exportPreview, setExportPreview] = useState<Outputs['prepareExport'] | null>(null);
+  const previewHeading = useRef<HTMLHeadingElement>(null);
+  // A shorter preview replaces the long delivery form. Preserve the user's
+  // reading position at the start of the new step, below the sticky header,
+  // instead of retaining the scroll offset of the removed form.
+  useLayoutEffect(() => {
+    if (!preview && !exportPreview) return;
+    const heading = previewHeading.current;
+    if (!heading) return;
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView({ block: 'start', behavior: 'instant' });
+  }, [preview, exportPreview]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -408,6 +466,11 @@ export function ProtectedExchange({
   return (
     <div className="min-w-0 space-y-2 rounded-lg border p-2">
       <h3 className="font-semibold">Защищённый обмен OpenPGP</h3>
+      {serverDirectory ? (
+        <DeliveryInstructions serverInboxPath={serverDirectory} />
+      ) : (
+        <p className="text-sm">Каталог доставки пока недоступен.</p>
+      )}
       {!ready && (
         <p role="status" className="text-sm">
           Для обмена необходимы действующие ключи обеих сторон и подключённые криптографические службы.
@@ -415,6 +478,9 @@ export function ProtectedExchange({
       )}
       {!preview && !exportPreview && (
         <>
+          <Button variant="outline" className={actionButton} disabled={busy || inboxRefreshing} onClick={refreshInbox}>
+            {inboxRefreshing ? 'Обновление списка…' : 'Обновить список входящих контейнеров'}
+          </Button>
           <label className="block text-sm font-semibold" htmlFor={'upstream-file-' + releaseId}>
             Входящий контейнер .gpg
           </label>
@@ -448,7 +514,13 @@ export function ProtectedExchange({
           <Button
             className={actionButton}
             variant="outline"
-            disabled={!ready || busy || !selected || !/^[a-f0-9]{64}$/u.test(expected)}
+            disabled={
+              !ready ||
+              busy ||
+              inboxRefreshing ||
+              !inbox.some((item) => item.id === selected) ||
+              !/^[a-f0-9]{64}$/u.test(expected)
+            }
             onClick={() =>
               void run(async () => {
                 setPreview(
@@ -475,7 +547,13 @@ export function ProtectedExchange({
       )}
       {preview && (
         <div className="space-y-2 break-all">
-          <h4 className="font-semibold">Проверенный анализ: {preview.items.length} карточек</h4>
+          <h4
+            ref={previewHeading}
+            tabIndex={-1}
+            className="font-semibold scroll-mt-[calc(4.5rem+env(safe-area-inset-top))]"
+          >
+            Проверенный анализ: {preview.items.length} карточек
+          </h4>
           <p className="text-sm">
             <strong>Подписант:</strong>{' '}
             <span className="font-mono break-all">{preview.binding.signerPrimaryFingerprint}</span>
@@ -556,7 +634,13 @@ export function ProtectedExchange({
       )}
       {exportPreview && (
         <div className="space-y-2 break-all">
-          <h4 className="font-semibold">Подготовлен снимок решений</h4>
+          <h4
+            ref={previewHeading}
+            tabIndex={-1}
+            className="font-semibold scroll-mt-[calc(4.5rem+env(safe-area-inset-top))]"
+          >
+            Подготовлен снимок решений
+          </h4>
           <p className="text-sm">
             <strong>Ревизия выпуска:</strong> {exportPreview.releaseRevision}
           </p>

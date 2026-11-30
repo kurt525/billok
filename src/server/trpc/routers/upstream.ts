@@ -165,11 +165,15 @@ export const upstreamRouter = createTRPCRouter({
     .mutation(async ({ ctx, input }) => cancelCryptoOperation(ctx.db, await cryptoActor(ctx), input.operationId)),
   // Plaintext decision exports are deliberately not exposed.
   inbox: adminProcedure.query(async () => {
-    if (process.env.BILLOK_UPSTREAM_INBOX_ENABLED !== '1') return { status: 'not_configured' as const, items: [] };
+    if (process.env.BILLOK_UPSTREAM_INBOX_ENABLED !== '1')
+      return { status: 'not_configured' as const, items: [], serverDirectory: null };
+    // Only the authorized owner query returns the HOST delivery path.
+    // It is not a request argument or the container's internal mount.
+    const serverDirectory = '/var/lib/billok-import/incoming/';
     try {
-      return { status: 'ok' as const, items: await listIncomingPackages() };
+      return { status: 'ok' as const, items: await listIncomingPackages(), serverDirectory };
     } catch {
-      return { status: 'error' as const, items: [] };
+      return { status: 'error' as const, items: [], serverDirectory };
     }
   }),
   // No raw JSON upload or plaintext decision export. Only prepared operations

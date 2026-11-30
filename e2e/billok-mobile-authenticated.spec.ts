@@ -5,7 +5,7 @@ import {
   loginWithPasskey,
   enableVirtualPasskey,
 } from './passkey-auth';
-import { expect, test, type APIRequestContext, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type Locator, type APIRequestContext, type BrowserContext, type Page } from '@playwright/test';
 import { auditMobileViewport, auditMobileTarget } from './billok-mobile-viewport-audit';
 import { createTestGroup, trpcMutation, trpcQuery, trpcResult, users } from './helpers';
 import { systemInviteCreateApprovalTarget } from '@/lib/system-invite-approval-target';
@@ -2967,6 +2967,8 @@ test('TASK-BILLOK-013: раздел обновлений доступен тол
   await page.goto('/admin/updates', { waitUntil: 'domcontentloaded' });
   await expect(page.getByTestId('owner-updates-page')).toHaveCount(0);
   expect((await trpcQuery(page.request, 'admin.upstream.keys', undefined)).ok()).toBe(false);
+  await expect(page.getByText('/var/lib/billok-import/incoming/', { exact: true })).toHaveCount(0);
+  expect((await trpcQuery(page.request, 'admin.upstream.inbox', undefined)).ok()).toBe(false);
 });
 
 // Genuine authorized voting against a separate disposable QA release.
@@ -3001,6 +3003,20 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
   let previews = 0,
     exports = 0,
     cancels = 0;
+  let delivered = false;
+  let inboxReads = 0;
+  await page.addInitScript(() => {
+    let clipboard = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (value: string) => {
+          clipboard = value;
+        },
+        readText: async () => clipboard,
+      },
+    });
+  });
   await page.route('**/api/trpc/**', async (route) => {
     const url = new URL(route.request().url());
     const procedures = url.pathname.split('/api/trpc/')[1]?.split(',') ?? [];
@@ -3025,8 +3041,13 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
         }
         if (name === 'admin.upstream.inbox') {
           expect(entries[i]?.result?.data).toBeDefined();
+          inboxReads++;
           entries[i].result.data = {
-            json: { status: 'ok', items: [{ id: containerId, label: containerName, bytes: 1024 }] },
+            json: {
+              status: 'ok',
+              serverDirectory: '/var/lib/billok-import/incoming/',
+              items: delivered ? [{ id: containerId, label: containerName, bytes: 1024 }] : [],
+            },
           };
         }
       }
@@ -3124,13 +3145,50 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
   await expect(card).toHaveCount(1);
   const exportButton = section.getByRole('button', { name: 'Выгрузить решения (.gpg)', exact: true });
   await expect(exportButton).toBeEnabled();
+  const instructions = section.getByTestId('upstream-delivery-instructions');
+  const copyPath = instructions.getByRole('button', { name: 'Скопировать путь' });
+  const refreshInbox = section.getByRole('button', { name: 'Обновить список входящих контейнеров' });
+  await expect(instructions.getByTestId('upstream-server-inbox-path')).toHaveText('/var/lib/billok-import/incoming/');
+  await expect(section.getByLabel('Входящий контейнер .gpg').locator('option')).toHaveCount(1);
+  await expect(instructions).toContainText('analysis.gpg.part');
+  await expect(instructions).toContainText('0640');
+  await expect(instructions).toContainText('4 МиБ');
+  await expect(copyPath).toBeEnabled();
+  const initialReads = inboxReads;
+  delivered = true;
+  await refreshInbox.click();
+  await expect(section.getByLabel('Входящий контейнер .gpg').locator('option')).toHaveCount(2);
+  expect(inboxReads).toBeGreaterThan(initialReads);
   const votes = ['accepted', 'rejected', 'deferred', 'pending'] as const;
   const runLabel = 'Мобильная проверка ' + Date.now();
   const screenWidths = [320, 360, 393, 412, 430, 480, 600, 720];
+  const expectPreviewBelowHeader = async (heading: Locator) => {
+    await expect(heading).toBeFocused();
+    await expect
+      .poll(() =>
+        heading.evaluate((element) => {
+          const header = document.querySelector('header');
+          if (!header) return false;
+          const rect = element.getBoundingClientRect();
+          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          return (
+            rect.top >= header.getBoundingClientRect().bottom &&
+            rect.bottom <= window.innerHeight &&
+            (hit === element || element.contains(hit))
+          );
+        }),
+      )
+      .toBe(true);
+  };
   for (const [i, width] of screenWidths.entries()) {
     await page.setViewportSize({ width, height: 300 });
     await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
     await auditMobileViewport(page, width, 'Обновления: включённое представление');
+    await auditMobileTarget(copyPath, width, 'Копирование пути SFTP');
+    await copyPath.click();
+    await expect(instructions.getByRole('status')).toHaveText('Путь скопирован.');
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('/var/lib/billok-import/incoming/');
+    await auditMobileTarget(refreshInbox, width, 'Обновление входящих контейнеров');
     await auditMobileTarget(keys.getByRole('button', { name: 'Скачать открытый ключ BillOK' }), width, 'Открытый ключ');
     const edit = card.getByRole('button', { name: 'Изменить решение' });
     await auditMobileTarget(edit, width, 'Изменить решение');
@@ -3176,16 +3234,15 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
     const check = section.getByRole('button', { name: 'Проверить контейнер', exact: true });
     await auditMobileTarget(check, width, 'Проверка контейнера');
     await check.click();
-    await expect(section.getByText('Проверенный анализ: 1 карточек')).toBeVisible();
+    const importHeading = section.getByRole('heading', { name: 'Проверенный анализ: 1 карточек' });
+    await expectPreviewBelowHeader(importHeading);
     await expect(section.getByText('Ожидаемый SHA-256:', { exact: true })).toHaveCSS('font-weight', '700');
     await expect(section.getByText('Вычисленный SHA-256:', { exact: true })).toHaveCSS('font-weight', '700');
     await section.getByText('Проверенный анализ QA', { exact: true }).click();
     await auditMobileViewport(page, width, 'Предпросмотр импорта');
-    await auditMobileTarget(
-      section.getByRole('button', { name: 'Импортировать с подтверждением Passkey' }),
-      width,
-      'Подтверждение импорта',
-    );
+    const confirmImport = section.getByRole('button', { name: 'Импортировать с подтверждением Passkey' });
+    await expect(confirmImport).toBeEnabled();
+    await auditMobileTarget(confirmImport, width, 'Подтверждение импорта');
     // Clicking only starts the asynchronous cancellation. The panel closes
     // after the response; require each cancellation before starting another operation.
     const cancelOperation = section.getByRole('button', { name: 'Отменить операцию', exact: true });
@@ -3195,13 +3252,12 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
     await expect(exportButton).toBeEnabled();
     await auditMobileTarget(exportButton, width, 'Выгрузка решений');
     await exportButton.click();
-    await expect(section.getByText('Подготовлен снимок решений')).toBeVisible();
+    const exportHeading = section.getByRole('heading', { name: 'Подготовлен снимок решений' });
+    await expectPreviewBelowHeader(exportHeading);
     await auditMobileViewport(page, width, 'Предпросмотр экспорта');
-    await auditMobileTarget(
-      section.getByRole('button', { name: 'Подписать и выгрузить с Passkey' }),
-      width,
-      'Подтверждение экспорта',
-    );
+    const confirmExport = section.getByRole('button', { name: 'Подписать и выгрузить с Passkey' });
+    await expect(confirmExport).toBeEnabled();
+    await auditMobileTarget(confirmExport, width, 'Подтверждение экспорта');
     await cancelOperation.click();
     await expect(cancelOperation).toHaveCount(0);
     expect(cancels).toBe(2 * i + 2);

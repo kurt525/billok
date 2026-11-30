@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "1.4.1",
-  "taskId": "TASK-BILLOK-015",
-  "taskTitle": "Исправление криптографической сессии и оформления",
-  "pullRequest": 47
+  "version": "1.4.2",
+  "taskId": "TASK-BILLOK-016",
+  "taskTitle": "Синхронизация сборщика и инструкция доставки",
+  "pullRequest": 49
 }

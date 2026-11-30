@@ -82,6 +82,7 @@ import { listIncomingPackages, readIncomingContainer } from '../src/server/lib/u
 import { cleanupConsumedInbox } from '../src/server/lib/upstream-inbox-cleanup';
 import {
   applyDiscoverySnapshot,
+  enqueueUpstreamNotice,
   issueUpstreamRequest,
   updateUpstreamDecision,
 } from '../src/server/lib/upstream-storage';
@@ -467,38 +468,68 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       day = addDays(moscowWeek(now), -7),
       sha = 'a'.repeat(40);
     const checkedAt = now.toISOString();
-    await applyDiscoverySnapshot(
-      store,
-      parseDiscoverySnapshot(
-        Buffer.from(
-          JSON.stringify({
-            schemaVersion: 1,
-            documentType: 'billok-upstream-discovery',
-            checkedAt,
-            upstreamSha: 'c'.repeat(40),
-            billokSha: qa.build,
-            weeks: [
-              {
-                releaseId: day,
-                endDate: addDays(day, 6),
-                checkedAt,
-                items: [
-                  {
-                    sha,
-                    upstreamPr: 10,
-                    upstreamSubject: 'QA',
-                    committedAt: day + 'T09:00:00Z',
-                    discoveredAt: checkedAt,
-                    late: false,
-                  },
-                ],
-              },
-            ],
-          }),
-        ),
-        now,
+    const document = {
+      schemaVersion: 1,
+      documentType: 'billok-upstream-discovery',
+      checkedAt,
+      upstreamSha: 'c'.repeat(40),
+      billokSha: 'f'.repeat(40),
+      weeks: [
+        {
+          releaseId: day,
+          endDate: addDays(day, 6),
+          checkedAt,
+          items: [
+            {
+              sha,
+              upstreamPr: 10,
+              upstreamSubject: 'QA',
+              committedAt: day + 'T09:00:00Z',
+              discoveredAt: checkedAt,
+              late: false,
+            },
+          ],
+        },
+      ],
+    };
+    const previousSnapshot = parseDiscoverySnapshot(Buffer.from(JSON.stringify(document)), now);
+    await applyDiscoverySnapshot(store, previousSnapshot);
+    // Installed build is newer than the last genuine collector snapshot.
+    await expect(caller.admin.upstream.request({ releaseId: day })).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(issueUpstreamRequest(store, owner.id, day, qa.build, new Date(), qa.generation!)).rejects.toThrow();
+    expect(await store.upstreamAnalysisRequest.count()).toBe(0);
+    const notice = await enqueueUpstreamNotice(store, now);
+    expect(notice).not.toBeNull();
+    const counts = async () => ({
+      releases: await store.upstreamRelease.count(),
+      discoveries: await store.upstreamDiscovery.count(),
+      notices: await store.upstreamNotice.count(),
+      revision: (await store.upstreamRelease.findUniqueOrThrow({ where: { id: day } })).revision,
+    });
+    const beforeRefreshCounts = await counts();
+    const nextCheckedAt = new Date(now.getTime() + 1).toISOString();
+    const freshSnapshot = parseDiscoverySnapshot(
+      Buffer.from(
+        JSON.stringify({
+          ...document,
+          billokSha: qa.build,
+          checkedAt: nextCheckedAt,
+          weeks: document.weeks.map((week) => ({ ...week, checkedAt: nextCheckedAt })),
+        }),
       ),
+      now,
     );
+    expect(await applyDiscoverySnapshot(store, freshSnapshot)).toBe(true);
+    expect(await applyDiscoverySnapshot(store, freshSnapshot)).toBe(false);
+    expect(await enqueueUpstreamNotice(store, now)).toBeNull();
+    expect(await counts()).toEqual(beforeRefreshCounts);
+    await expect(applyDiscoverySnapshot(store, previousSnapshot)).rejects.toThrow('SNAPSHOT_ROLLBACK');
+    const freshRequest = await caller.admin.upstream.request({ releaseId: day });
+    expect(freshRequest.billokSha).toBe(qa.build);
+    expect(freshRequest.upstreamShas).toEqual([sha]);
+    const inboxInfo = await caller.admin.upstream.inbox();
+    expect(inboxInfo.serverDirectory).toBe('/var/lib/billok-import/incoming/');
+    console.log('FLOW_DEPLOY_SNAPSHOT_REFRESH_NO_DUPLICATES=PASS');
     const identity = (key: typeof own, kind: 'sign' | 'decrypt') => ({
       primaryFingerprint: key.fingerprint,
       keyFingerprint: kind === 'sign' ? key.signingFingerprint : key.encryptionFingerprint,
