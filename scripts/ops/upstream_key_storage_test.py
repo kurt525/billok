@@ -40,6 +40,7 @@ class Tests(unittest.TestCase):
 
     def test_core_limits_and_pipe(self):
         s.verify_core_limits((0, 0), "00000000", "core")
+        s.verify_core_limits((0, 0), "00000000", "|/usr/share/apport/apport", protected=True)
         for limits, filt, pattern in (((1, 0), "0", "core"), ((0, 0), "33", "core"),
                                       ((0, 0), "0", "|/usr/share/apport/apport")):
             with self.assertRaises(s.StorageError):

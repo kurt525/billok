@@ -19,6 +19,7 @@ import { upstreamImportApprovalTarget, type VerifiedImportBinding } from './upst
 import { decisionCardId } from './upstream-review-decisions';
 import { getBuildInfo } from './build-info';
 import { checkStagedUpstreamApproval } from './upstream-approval-policy';
+import { withGenerationLease } from './upstream-generation-lease';
 import {
   readGenerationState,
   requireActiveGeneration,
@@ -266,7 +267,7 @@ export async function listCryptoKeys(db: PrismaClient, ownerId: string) {
       })),
     };
   });
-  const server = await inspectServer().catch(() => null);
+  const server = await withGenerationLease(inspectServer).catch(() => null);
   const generation = await readGenerationState();
   return {
     enabled: true,
@@ -511,253 +512,261 @@ export async function prepareAnalysisImport(
   enabled();
   reject(process.env.BILLOK_UPSTREAM_INBOX_ENABLED === '1' && digest.safeParse(expectedHash).success);
   const container = await readIncomingContainer(containerId);
-  return db.$transaction(async (tx) => {
-    await lockUpdatesOwner(tx, actor.ownerId);
-    if (
-      await tx.upstreamAnalysisRequest.findFirst({
-        where: { ownerId: actor.ownerId, importedContainerHash: container.containerHash, consumedAt: { not: null } },
-      })
-    )
-      throw new AppError('CONFLICT', 'upstreamAlreadyImported');
-    const { current, key } = await ownerKey(tx, actor.ownerId);
-    const server = await inspectServer();
-    const result = await callCryptoWorker('decrypt', {
-      action: 'decrypt',
-      key,
-      serverFingerprint: server.fingerprint,
-      container: container.bytes.toString('base64'),
-    });
-    reject(result.type === 'bytes');
-    const bytes = bytes64(result.data, ANALYSIS_MAX_BYTES);
-    reject(hash(bytes) === expectedHash);
-    if (
-      await tx.upstreamAnalysisRequest.findFirst({
-        where: { ownerId: actor.ownerId, importedHash: expectedHash, consumedAt: { not: null } },
-      })
-    )
-      throw new AppError('CONFLICT', 'upstreamAlreadyImported');
-    const { request, analysis, release } = await verifiedAnalysis(
-      tx,
-      actor,
-      releaseId,
-      bytes,
-      expectedHash,
-      server.fingerprint,
-    );
-    const operationId = randomBytes(16).toString('hex');
-    const binding: VerifiedImportBinding = {
-      requestId: request.id,
-      operationId,
-      keyRevision: current.revision,
-      releaseId,
-      releaseRevision: request.releaseRevision,
-      billokSha: request.billokSha,
-      fileHash: expectedHash,
-      containerHash: container.containerHash,
-      signerFingerprint: key.signingFingerprint,
-      signerPrimaryFingerprint: key.fingerprint,
-      recipientFingerprint: server.encryptionFingerprint,
-      recipientPrimaryFingerprint: server.fingerprint,
-      envelopeVersion: 1,
-    };
-    const op = await stage(
-      tx,
-      actor,
-      'import',
-      current.revision,
-      { binding, serverKey: server, ownerKey: key },
-      container.bytes,
-      { id: releaseId, revision: request.releaseRevision },
-      false,
-      operationId,
-    );
-    const targetId = upstreamImportApprovalTarget(binding);
-    // Every preview has a fresh target; consumption is serialized on the request.
-    await tx.upstreamCryptoOperation.update({ where: { id: op.id }, data: { targetId } });
-    return {
-      operationId: op.id,
-      targetId,
-      binding,
-      verifiedHash: hash(bytes),
-      items: analysis.items.map((item) => {
-        const prior = release.cards.find((card) => card.id === decisionCardId(releaseId, item.upstreamShas));
-        return {
-          analysis: item,
-          previous: prior
-            ? {
-                analysis: prior.analysis,
-                analysisRevision: prior.analysisRevision,
-                decision: prior.decision.decision,
-                decisionRevision: prior.decision.revision,
-              }
-            : null,
-        };
-      }),
-    };
-  }, options);
+  return withGenerationLease(() =>
+    db.$transaction(async (tx) => {
+      await lockUpdatesOwner(tx, actor.ownerId);
+      if (
+        await tx.upstreamAnalysisRequest.findFirst({
+          where: { ownerId: actor.ownerId, importedContainerHash: container.containerHash, consumedAt: { not: null } },
+        })
+      )
+        throw new AppError('CONFLICT', 'upstreamAlreadyImported');
+      const { current, key } = await ownerKey(tx, actor.ownerId);
+      const server = await inspectServer();
+      const result = await callCryptoWorker('decrypt', {
+        action: 'decrypt',
+        key,
+        serverFingerprint: server.fingerprint,
+        container: container.bytes.toString('base64'),
+      });
+      reject(result.type === 'bytes');
+      const bytes = bytes64(result.data, ANALYSIS_MAX_BYTES);
+      reject(hash(bytes) === expectedHash);
+      if (
+        await tx.upstreamAnalysisRequest.findFirst({
+          where: { ownerId: actor.ownerId, importedHash: expectedHash, consumedAt: { not: null } },
+        })
+      )
+        throw new AppError('CONFLICT', 'upstreamAlreadyImported');
+      const { request, analysis, release } = await verifiedAnalysis(
+        tx,
+        actor,
+        releaseId,
+        bytes,
+        expectedHash,
+        server.fingerprint,
+      );
+      const operationId = randomBytes(16).toString('hex');
+      const binding: VerifiedImportBinding = {
+        requestId: request.id,
+        operationId,
+        keyRevision: current.revision,
+        releaseId,
+        releaseRevision: request.releaseRevision,
+        billokSha: request.billokSha,
+        fileHash: expectedHash,
+        containerHash: container.containerHash,
+        signerFingerprint: key.signingFingerprint,
+        signerPrimaryFingerprint: key.fingerprint,
+        recipientFingerprint: server.encryptionFingerprint,
+        recipientPrimaryFingerprint: server.fingerprint,
+        envelopeVersion: 1,
+      };
+      const op = await stage(
+        tx,
+        actor,
+        'import',
+        current.revision,
+        { binding, serverKey: server, ownerKey: key },
+        container.bytes,
+        { id: releaseId, revision: request.releaseRevision },
+        false,
+        operationId,
+      );
+      const targetId = upstreamImportApprovalTarget(binding);
+      // Every preview has a fresh target; consumption is serialized on the request.
+      await tx.upstreamCryptoOperation.update({ where: { id: op.id }, data: { targetId } });
+      return {
+        operationId: op.id,
+        targetId,
+        binding,
+        verifiedHash: hash(bytes),
+        items: analysis.items.map((item) => {
+          const prior = release.cards.find((card) => card.id === decisionCardId(releaseId, item.upstreamShas));
+          return {
+            analysis: item,
+            previous: prior
+              ? {
+                  analysis: prior.analysis,
+                  analysisRevision: prior.analysisRevision,
+                  decision: prior.decision.decision,
+                  decisionRevision: prior.decision.revision,
+                }
+              : null,
+          };
+        }),
+      };
+    }, options),
+  );
 }
 export async function confirmAnalysisImport(db: PrismaClient, actor: Actor, id: string, token: string) {
   enabled();
-  return db.$transaction(async (tx) => {
-    await lockUpdatesOwner(tx, actor.ownerId);
-    const op = await findOperation(tx, actor, id, 'import');
-    const meta = importMetadata.parse(op.metadata);
-    const { key } = await ownerKey(tx, actor.ownerId);
-    const server = await inspectServer();
-    reject(
-      sameKey(key, meta.ownerKey) &&
-        sameKey(server, meta.serverKey) &&
-        op.payload &&
-        hash(op.payload) === meta.binding.containerHash &&
-        active(key),
-    );
-    const response = await callCryptoWorker('decrypt', {
-      action: 'decrypt',
-      key,
-      serverFingerprint: server.fingerprint,
-      container: Buffer.from(op.payload).toString('base64'),
-    });
-    reject(response.type === 'bytes');
-    const bytes = bytes64(response.data, ANALYSIS_MAX_BYTES);
-    reject(hash(bytes) === meta.binding.fileHash && active(key) && active(server) && op.expiresAt > new Date());
-    await verifiedAnalysis(tx, actor, meta.binding.releaseId, bytes, meta.binding.fileHash, server.fingerprint);
-    // The existing import primitive binds its proof to the canonical import
-    // target. The staged operation adds the registry/session constraints.
-    reject(
-      op.id === meta.binding.operationId &&
-        op.keyRevision === meta.binding.keyRevision &&
-        op.targetId === upstreamImportApprovalTarget(meta.binding),
-    );
-    const result = await commitVerifiedUpstreamAnalysisInTransaction(tx, {
-      ...actor,
-      approvalToken: token,
-      binding: meta.binding,
-      verifiedJson: bytes,
-      verifiedChecksum: meta.binding.fileHash,
-      currentBillokSha: getBuildInfo().commitSha,
-    });
-    await tx.upstreamAnalysisRequest.update({
-      where: { id: meta.binding.requestId },
-      data: { importedContainerHash: meta.binding.containerHash },
-    });
-    await tx.upstreamCryptoExchangeEvent.create({
-      data: {
-        id: op.id,
-        ownerId: actor.ownerId,
-        kind: 'import',
-        releaseId: meta.binding.releaseId,
-        releaseRevision: meta.binding.releaseRevision,
-        keyRevision: op.keyRevision,
-        requestId: meta.binding.requestId,
-        fileHash: meta.binding.fileHash,
-        containerHash: meta.binding.containerHash,
-        signerPrimaryFingerprint: key.fingerprint,
-        signerFingerprint: key.signingFingerprint,
-        recipientPrimaryFingerprint: server.fingerprint,
-        recipientFingerprint: server.encryptionFingerprint,
-      },
-    });
+  return withGenerationLease(() =>
+    db.$transaction(async (tx) => {
+      await lockUpdatesOwner(tx, actor.ownerId);
+      const op = await findOperation(tx, actor, id, 'import');
+      const meta = importMetadata.parse(op.metadata);
+      const { key } = await ownerKey(tx, actor.ownerId);
+      const server = await inspectServer();
+      reject(
+        sameKey(key, meta.ownerKey) &&
+          sameKey(server, meta.serverKey) &&
+          op.payload &&
+          hash(op.payload) === meta.binding.containerHash &&
+          active(key),
+      );
+      const response = await callCryptoWorker('decrypt', {
+        action: 'decrypt',
+        key,
+        serverFingerprint: server.fingerprint,
+        container: Buffer.from(op.payload).toString('base64'),
+      });
+      reject(response.type === 'bytes');
+      const bytes = bytes64(response.data, ANALYSIS_MAX_BYTES);
+      reject(hash(bytes) === meta.binding.fileHash && active(key) && active(server) && op.expiresAt > new Date());
+      await verifiedAnalysis(tx, actor, meta.binding.releaseId, bytes, meta.binding.fileHash, server.fingerprint);
+      // The existing import primitive binds its proof to the canonical import
+      // target. The staged operation adds the registry/session constraints.
+      reject(
+        op.id === meta.binding.operationId &&
+          op.keyRevision === meta.binding.keyRevision &&
+          op.targetId === upstreamImportApprovalTarget(meta.binding),
+      );
+      const result = await commitVerifiedUpstreamAnalysisInTransaction(tx, {
+        ...actor,
+        approvalToken: token,
+        binding: meta.binding,
+        verifiedJson: bytes,
+        verifiedChecksum: meta.binding.fileHash,
+        currentBillokSha: getBuildInfo().commitSha,
+      });
+      await tx.upstreamAnalysisRequest.update({
+        where: { id: meta.binding.requestId },
+        data: { importedContainerHash: meta.binding.containerHash },
+      });
+      await tx.upstreamCryptoExchangeEvent.create({
+        data: {
+          id: op.id,
+          ownerId: actor.ownerId,
+          kind: 'import',
+          releaseId: meta.binding.releaseId,
+          releaseRevision: meta.binding.releaseRevision,
+          keyRevision: op.keyRevision,
+          requestId: meta.binding.requestId,
+          fileHash: meta.binding.fileHash,
+          containerHash: meta.binding.containerHash,
+          signerPrimaryFingerprint: key.fingerprint,
+          signerFingerprint: key.signingFingerprint,
+          recipientPrimaryFingerprint: server.fingerprint,
+          recipientFingerprint: server.encryptionFingerprint,
+        },
+      });
 
-    await tx.upstreamCryptoOperation.delete({ where: { id } });
-    reject(keyMatchesGeneration(server, await requireActiveGeneration()));
-    return result;
-  }, options);
+      await tx.upstreamCryptoOperation.delete({ where: { id } });
+      reject(keyMatchesGeneration(server, await requireActiveGeneration()));
+      return result;
+    }, options),
+  );
 }
 export async function prepareDecisionExport(db: PrismaClient, actor: Actor, releaseId: string) {
   enabled();
-  return db.$transaction(async (tx) => {
-    await lockUpdatesOwner(tx, actor.ownerId);
-    const { current, key } = await ownerKey(tx, actor.ownerId);
-    const server = await inspectServer();
-    const release = await tx.upstreamRelease.findUnique({ where: { id: releaseId } });
-    reject(release);
-    const bytes = Buffer.from(await exportUpstreamSnapshot(tx, releaseId, new Date()));
-    reject(bytes.length <= EXPORT_MAX_BYTES);
-    const fileHash = hash(bytes);
-    const op = await stage(
-      tx,
-      actor,
-      'export',
-      current.revision,
-      { fileHash, serverKey: server, ownerKey: key },
-      bytes,
-      { id: releaseId, revision: release.revision },
-    );
-    return {
-      operationId: op.id,
-      targetId: op.targetId!,
-      fileHash,
-      recipient: key.encryptionFingerprint,
-      releaseId,
-      releaseRevision: release.revision,
-    };
-  }, options);
+  return withGenerationLease(() =>
+    db.$transaction(async (tx) => {
+      await lockUpdatesOwner(tx, actor.ownerId);
+      const { current, key } = await ownerKey(tx, actor.ownerId);
+      const server = await inspectServer();
+      const release = await tx.upstreamRelease.findUnique({ where: { id: releaseId } });
+      reject(release);
+      const bytes = Buffer.from(await exportUpstreamSnapshot(tx, releaseId, new Date()));
+      reject(bytes.length <= EXPORT_MAX_BYTES);
+      const fileHash = hash(bytes);
+      const op = await stage(
+        tx,
+        actor,
+        'export',
+        current.revision,
+        { fileHash, serverKey: server, ownerKey: key },
+        bytes,
+        { id: releaseId, revision: release.revision },
+      );
+      return {
+        operationId: op.id,
+        targetId: op.targetId!,
+        fileHash,
+        recipient: key.encryptionFingerprint,
+        releaseId,
+        releaseRevision: release.revision,
+      };
+    }, options),
+  );
 }
 export async function confirmDecisionExport(db: PrismaClient, actor: Actor, id: string, token: string) {
   enabled();
-  return db.$transaction(async (tx) => {
-    await lockUpdatesOwner(tx, actor.ownerId);
-    const op = await findOperation(tx, actor, id, 'export');
-    const meta = exportMetadata.parse(op.metadata);
-    const { key } = await ownerKey(tx, actor.ownerId);
-    const server = await inspectServer();
-    reject(
-      op.releaseId &&
-        op.payload &&
-        hash(op.payload) === meta.fileHash &&
-        sameKey(key, meta.ownerKey) &&
-        sameKey(server, meta.serverKey),
-    );
-    await approve(tx, actor, op, token);
-    const envelope = encodeUpstreamEnvelope(op.payload, 'decisions');
-    const response = await callCryptoWorker('sign', {
-      action: 'sign',
-      key,
-      serverFingerprint: server.fingerprint,
-      envelope: envelope.toString('base64'),
-    });
-    reject(response.type === 'bytes');
-    const bytes = bytes64(response.data, CRYPTO_PAYLOAD_MAX);
-    reject(active(key) && active(server) && op.expiresAt > new Date());
-    reject(op.releaseRevision !== null);
-    await tx.upstreamCryptoExchangeEvent.create({
-      data: {
-        id: op.id,
-        ownerId: actor.ownerId,
-        kind: 'export',
-        releaseId: op.releaseId,
-        releaseRevision: op.releaseRevision,
-        keyRevision: op.keyRevision,
-        fileHash: meta.fileHash,
-        containerHash: hash(bytes),
-        signerPrimaryFingerprint: server.fingerprint,
-        signerFingerprint: server.signingFingerprint,
-        recipientPrimaryFingerprint: key.fingerprint,
-        recipientFingerprint: key.encryptionFingerprint,
-      },
-    });
+  return withGenerationLease(() =>
+    db.$transaction(async (tx) => {
+      await lockUpdatesOwner(tx, actor.ownerId);
+      const op = await findOperation(tx, actor, id, 'export');
+      const meta = exportMetadata.parse(op.metadata);
+      const { key } = await ownerKey(tx, actor.ownerId);
+      const server = await inspectServer();
+      reject(
+        op.releaseId &&
+          op.payload &&
+          hash(op.payload) === meta.fileHash &&
+          sameKey(key, meta.ownerKey) &&
+          sameKey(server, meta.serverKey),
+      );
+      await approve(tx, actor, op, token);
+      const envelope = encodeUpstreamEnvelope(op.payload, 'decisions');
+      const response = await callCryptoWorker('sign', {
+        action: 'sign',
+        key,
+        serverFingerprint: server.fingerprint,
+        envelope: envelope.toString('base64'),
+      });
+      reject(response.type === 'bytes');
+      const bytes = bytes64(response.data, CRYPTO_PAYLOAD_MAX);
+      reject(active(key) && active(server) && op.expiresAt > new Date());
+      reject(op.releaseRevision !== null);
+      await tx.upstreamCryptoExchangeEvent.create({
+        data: {
+          id: op.id,
+          ownerId: actor.ownerId,
+          kind: 'export',
+          releaseId: op.releaseId,
+          releaseRevision: op.releaseRevision,
+          keyRevision: op.keyRevision,
+          fileHash: meta.fileHash,
+          containerHash: hash(bytes),
+          signerPrimaryFingerprint: server.fingerprint,
+          signerFingerprint: server.signingFingerprint,
+          recipientPrimaryFingerprint: key.fingerprint,
+          recipientFingerprint: key.encryptionFingerprint,
+        },
+      });
 
-    await tx.upstreamCryptoOperation.delete({ where: { id } });
-    await tx.securityEvent.create({
-      data: {
-        actorId: actor.ownerId,
-        action: 'admin.upstream.export',
-        outcome: 'ALLOWED',
-        targetFingerprint: hash(
-          JSON.stringify([
-            op.releaseId,
-            op.releaseRevision,
-            meta.fileHash,
-            hash(bytes),
-            server.signingFingerprint,
-            key.encryptionFingerprint,
-          ]),
-        ),
-      },
-    });
-    reject(keyMatchesGeneration(server, await requireActiveGeneration()));
-    return { filename: 'billok-decisions-' + op.releaseId + '.gpg', data: bytes.toString('base64') };
-  }, options);
+      await tx.upstreamCryptoOperation.delete({ where: { id } });
+      await tx.securityEvent.create({
+        data: {
+          actorId: actor.ownerId,
+          action: 'admin.upstream.export',
+          outcome: 'ALLOWED',
+          targetFingerprint: hash(
+            JSON.stringify([
+              op.releaseId,
+              op.releaseRevision,
+              meta.fileHash,
+              hash(bytes),
+              server.signingFingerprint,
+              key.encryptionFingerprint,
+            ]),
+          ),
+        },
+      });
+      reject(keyMatchesGeneration(server, await requireActiveGeneration()));
+      return { filename: 'billok-decisions-' + op.releaseId + '.gpg', data: bytes.toString('base64') };
+    }, options),
+  );
 }
 export async function cancelCryptoOperation(db: PrismaClient, actor: Actor, id: string) {
   enabled();

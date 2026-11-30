@@ -1,0 +1,33 @@
+[Unit]
+Description=BillOK: проверка срока и смена криптографического поколения
+Requires=run-billokcryptovault.mount
+After=run-billokcryptovault.mount
+BindsTo=run-billokcryptovault.mount
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+StateDirectory=billok-crypto-control
+StateDirectoryMode=0755
+UMask=0022
+ExecStart=/usr/bin/python3 -B /opt/billok-crypto/upstream_key_backend.py
+TimeoutStartSec=180s
+KillMode=control-group
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateNetwork=true
+PrivateDevices=true
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,noswap,size=32M,mode=1777
+TemporaryFileSystem=/var/tmp:rw,nosuid,nodev,noexec,noswap,size=16M,mode=1777
+ReadWritePaths=/run/billokcryptovault /etc/billok-crypto /var/lib/billok-crypto-control
+InaccessiblePaths=-/opt/billok -/etc/billok -/var/lib/billok-deploy -/var/lib/billok-import -/var/lib/sentinelx -/var/backups/billok -/run/docker.sock
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=384M
+MemorySwapMax=0
+Environment=BILLOK_CRYPTO_PROTECTED=1
+Environment=LD_PRELOAD=/opt/billok-crypto/libbillok_nodump.so
+LimitCORE=0
+CoredumpFilter=0
+TasksMax=32

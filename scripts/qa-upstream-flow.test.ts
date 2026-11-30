@@ -17,6 +17,7 @@ const qa = vi.hoisted(() => ({
   build: 'b'.repeat(40),
   incoming: '',
   sockets: '',
+  lease: '',
   generation: null as import('../src/server/lib/upstream-generation').ActiveGeneration | null,
   workers: {} as Record<CryptoRole, (input: unknown) => Promise<WorkerResponse>>,
 }));
@@ -45,6 +46,17 @@ vi.mock('../src/server/lib/upstream-generation', async (original) => {
       if (!qa.generation) throw new Error('CRYPTO_GENERATION_UNAVAILABLE');
       return qa.generation;
     },
+  };
+});
+vi.mock('../src/server/lib/upstream-generation-lease', async (original) => {
+  const real = await original<typeof import('../src/server/lib/upstream-generation-lease')>();
+  return {
+    ...real,
+    withGenerationLease: async (fn: () => Promise<unknown>) =>
+      real.withSharedFileLease(qa.lease, process.getuid!(), async () => {
+        if (!qa.generation) throw new Error('CRYPTO_GENERATION_UNAVAILABLE');
+        return fn();
+      }),
   };
 });
 vi.mock('../src/server/lib/build-info', () => ({ getBuildInfo: () => ({ commitSha: qa.build }) }));
@@ -113,6 +125,8 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
   const [ownerHome, serverHome, signHome, decryptHome, inspectHome] = homes as [string, string, string, string, string];
   qa.incoming = join(root, 'incoming');
   qa.sockets = join(root, 'ipc');
+  qa.lease = join(root, 'exchange.lock');
+  await writeFile(qa.lease, '', { mode: 0o644 });
   const servers: Server[] = [];
   const socketDir = join(root, 'pgsock');
   const port = await new Promise<number>((resolve, reject) => {

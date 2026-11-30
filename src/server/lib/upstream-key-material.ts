@@ -1,3 +1,4 @@
+import { cryptoProcessEnv } from './upstream-crypto-process';
 import { createHash, randomBytes } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -141,7 +142,7 @@ export async function keyGpg(home: string, args: string[]) {
       encoding: 'buffer',
       timeout: 15000,
       maxBuffer: 256 * 1024,
-      env: { PATH: '/usr/bin:/bin', LC_ALL: 'C', NODE_ENV: 'production' },
+      env: cryptoProcessEnv(),
     },
   );
   // execFile does not accept stdin data. All callers requiring input use
@@ -153,7 +154,10 @@ export async function withPublicScratch<T>(fn: (home: string) => Promise<T>) {
   try {
     return await fn(home);
   } finally {
-    await exec('/usr/bin/gpgconf', ['--homedir', home, '--kill', 'all'], { timeout: 5000 }).catch(() => undefined);
+    await exec('/usr/bin/gpgconf', ['--homedir', home, '--kill', 'all'], {
+      timeout: 5000,
+      env: cryptoProcessEnv(),
+    }).catch(() => undefined);
     await rm(home, { recursive: true, force: true });
   }
 }

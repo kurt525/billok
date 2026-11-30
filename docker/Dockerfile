@@ -26,7 +26,7 @@ ENV NODE_ENV=production
 
 # Only the application is in this image: PostgreSQL exists separately.
 # hadolint ignore=DL3018
-RUN apk add --no-cache su-exec
+RUN apk add --no-cache su-exec flock
 
 # Create users
 RUN addgroup --system --gid 1001 nodejs && \

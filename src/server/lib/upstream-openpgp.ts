@@ -1,3 +1,4 @@
+import { cryptoProcessEnv } from './upstream-crypto-process';
 import { spawn } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 import {
@@ -206,7 +207,7 @@ async function runGpg(home: string, args: readonly string[], input: Uint8Array, 
       ],
       {
         shell: false,
-        env: { PATH: '/usr/bin:/bin', LC_ALL: 'C', NODE_ENV: 'production' },
+        env: cryptoProcessEnv(),
         stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
       },
     );

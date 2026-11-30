@@ -1,0 +1,11 @@
+[Unit]
+Description=BillOK: контроль срока сменяемых ключей
+
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=15s
+AccuracySec=1s
+Unit=billok-upstream-rotation.service
+
+[Install]
+WantedBy=timers.target

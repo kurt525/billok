@@ -30,6 +30,7 @@ import {
 } from '@/server/lib/upstream-crypto-operations';
 import { cryptoEnabled } from '@/server/lib/upstream-crypto-client';
 import { readActiveGeneration } from '@/server/lib/upstream-generation';
+import { withGenerationLease } from '@/server/lib/upstream-generation-lease';
 import { ownerSessionFingerprint } from '@/server/lib/owner-passkey-action-approval';
 import { checkRateLimit } from '@/server/lib/rate-limit';
 
@@ -102,7 +103,9 @@ export const upstreamRouter = createTRPCRouter({
     if (!state || state.billokSha !== build || !/^[a-f0-9]{40}$/u.test(build)) throw new AppError('CONFLICT');
     const generation = cryptoEnabled() ? await readActiveGeneration() : null;
     if (!generation) throw new AppError('CONFLICT');
-    return issueUpstreamRequest(ctx.db, ctx.user.id, input.releaseId, build, new Date(), generation);
+    return withGenerationLease(() =>
+      issueUpstreamRequest(ctx.db, ctx.user.id, input.releaseId, build, new Date(), generation),
+    );
   }),
   decision: adminProcedure
     .input(

@@ -33,11 +33,16 @@ def require(condition):
 
 
 def _run(home, executable, args, data=None):
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": str(home)}
+    if os.environ.get("BILLOK_CRYPTO_PROTECTED") == "1":
+        from upstream_key_storage import GUARD, verify_nodump
+        verify_nodump()
+        env.update(BILLOK_CRYPTO_PROTECTED="1", LD_PRELOAD=str(GUARD))
     try:
         result = subprocess.run(
             [executable, *args], input=data, stdin=None if data is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=home,
-            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": str(home)},
+            env=env,
             timeout=30, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):

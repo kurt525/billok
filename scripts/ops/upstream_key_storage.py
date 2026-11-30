@@ -5,6 +5,7 @@
 Вызывается при запуске служб и перед production-генерацией.
 """
 import contextlib
+import ctypes
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,7 @@ import stat
 import sys
 
 VAULT = Path("/run/billokcryptovault")
+GUARD = Path("/opt/billok-crypto/libbillok_nodump.so")
 ROLES = ("inspect", "sign", "decrypt")
 REQUIRED_OPTIONS = {"rw", "nosuid", "nodev", "noexec", "noswap"}
 
@@ -72,23 +74,33 @@ def verify_cgroup(cgroup_text, read_swap):
     require(read_swap(relative).strip() == "0", "STORAGE_SWAP_ENABLED")
 
 
-def verify_core_limits(limits, core_filter, core_pattern):
+def verify_core_limits(limits, core_filter, core_pattern, *, protected=False):
     require(limits == (0, 0), "STORAGE_CORE_LIMIT")
     require(re.fullmatch(r"[0-9a-fA-F]+", core_filter.strip()) is not None
             and int(core_filter.strip(), 16) == 0, "STORAGE_CORE_FILTER")
-    # Linux may ignore RLIMIT_CORE for a piped handler. Never claim that
-    # a third-party handler is safe just because LimitCORE=0 was set.
-    # A verified per-process solution may extend this policy later.
-    require(not core_pattern.lstrip().startswith("|"), "STORAGE_CORE_PIPE_UNVERIFIED")
+    # RLIMIT_CORE is insufficient for a piped handler. Require an actual
+    # non-dumpable process, checked independently of the global handler.
+    require(protected or not core_pattern.lstrip().startswith("|"), "STORAGE_CORE_PIPE_UNVERIFIED")
+
+
+def verify_nodump():
+    info = GUARD.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+            and (info.st_mode & 0o022) == 0, "STORAGE_NODUMP_LIBRARY")
+    require(os.environ.get("BILLOK_CRYPTO_PROTECTED") == "1"
+            and os.environ.get("LD_PRELOAD") == str(GUARD), "STORAGE_NODUMP_ENV")
+    require(ctypes.CDLL(None).prctl(3, 0, 0, 0, 0) == 0, "STORAGE_NODUMP_PROCESS")
 
 
 def verify_process():
+    verify_nodump()
     verify_cgroup(Path("/proc/self/cgroup").read_text(),
                   lambda rel: (Path("/sys/fs/cgroup") / rel.relative_to("/") /
                                "memory.swap.max").read_text())
     verify_core_limits(resource.getrlimit(resource.RLIMIT_CORE),
                        Path("/proc/self/coredump_filter").read_text(),
-                       Path("/proc/sys/kernel/core_pattern").read_text())
+                       Path("/proc/sys/kernel/core_pattern").read_text(),
+                       protected=True)
 
 
 def verify_worker(role):
@@ -111,6 +123,8 @@ def verify_generator():
     verify_private_directory(VAULT, 0)
     verify_private_directory(VAULT / "staging", 0)
     require((VAULT / "staging").stat().st_dev == VAULT.stat().st_dev, "STORAGE_STAGING_MOUNT")
+    verify_mount(Path("/tmp"), Path("/proc/self/mountinfo").read_text(), root="/")
+    verify_mount(Path("/var/tmp"), Path("/proc/self/mountinfo").read_text(), root="/")
     verify_process()
     return VAULT / "staging"
 
