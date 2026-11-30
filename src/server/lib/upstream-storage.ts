@@ -20,6 +20,7 @@ import {
   type ExportCard,
 } from './upstream-review-decisions';
 import { addDays, moscowWeek, type DiscoverySnapshot } from './upstream-snapshot';
+import { resolveSnapshotStatus, snapshotRelation } from './upstream-snapshot-status';
 import { prepareUpstreamNotice } from './upstream-review-notice';
 import { readActiveGeneration, sameGeneration, type ActiveGeneration } from './upstream-generation';
 
@@ -50,57 +51,69 @@ export async function ensureInitialRelease(tx: Store) {
   });
 }
 
+// Shared, read-only validation of cumulative history. Both the writer and
+// the status query use it while holding lockUpdates; the query never imports.
+async function planDiscoverySnapshot(tx: Store, snapshot: DiscoverySnapshot) {
+  const weeks = await tx.upstreamRelease.findMany({
+    where: { id: { not: 'initial' } },
+    select: { id: true, checkedAt: true },
+  });
+  const existing = await tx.upstreamDiscovery.findMany({
+    select: {
+      sha: true,
+      releaseId: true,
+      upstreamSubject: true,
+      upstreamPr: true,
+      committedAt: true,
+      discoveredAt: true,
+      late: true,
+    },
+  });
+  const supplied = new Map(snapshot.weeks.map((week) => [week.releaseId, week]));
+  const weekById = new Map(weeks.map((week) => [week.id, week]));
+  if (weeks.some((week) => !supplied.has(week.id))) throw new Error('WEEK_MISSING');
+  const oldBySha = new Map(existing.map((row) => [row.sha, row]));
+  const initialShas = new Set(initialLedger.entries.map((entry) => entry.sha));
+  const suppliedBySha = new Map(
+    snapshot.weeks.flatMap((week) => week.items.map((row) => [row.sha, week.releaseId] as const)),
+  );
+  if (existing.some((row) => row.releaseId !== 'initial' && suppliedBySha.get(row.sha) !== row.releaseId))
+    throw new Error('WEEK_TRUNCATED');
+  return snapshot.weeks.map((week) => {
+    const current = weekById.get(week.releaseId);
+    const time = week.checkedAt ? new Date(week.checkedAt) : null;
+    if (current?.checkedAt && (!time || current.checkedAt > time)) throw new Error('WEEK_ROLLBACK');
+    for (const row of week.items) {
+      const old = oldBySha.get(row.sha);
+      if (initialShas.has(row.sha) || (old && old.releaseId !== week.releaseId)) throw new Error('WEEK_SHA_CONFLICT');
+      if (
+        old &&
+        (old.upstreamSubject !== row.upstreamSubject ||
+          old.upstreamPr !== row.upstreamPr ||
+          old.committedAt?.getTime() !== new Date(row.committedAt).getTime() ||
+          old.discoveredAt.getTime() !== new Date(row.discoveredAt).getTime() ||
+          old.late !== row.late)
+      )
+        throw new Error('WEEK_METADATA_CHANGED');
+    }
+    return { week, time, added: week.items.filter((row) => !oldBySha.has(row.sha)) };
+  });
+}
+
 export async function applyDiscoverySnapshot(db: PrismaClient, snapshot: DiscoverySnapshot) {
   return db.$transaction(
     async (tx) => {
       await lockUpdates(tx);
       await ensureInitialRelease(tx);
       const previous = await tx.upstreamCollectorState.findUnique({ where: { id: 1 } });
-      const checkedAt = new Date(snapshot.checkedAt);
-      if (
-        previous &&
-        (previous.checkedAt > checkedAt ||
-          (previous.checkedAt.getTime() === checkedAt.getTime() && previous.snapshotHash !== snapshot.snapshotHash))
-      )
-        throw new Error('SNAPSHOT_ROLLBACK');
-      if (previous?.snapshotHash === snapshot.snapshotHash) return false;
-      for (const week of snapshot.weeks) {
-        const current = await tx.upstreamRelease.findUnique({ where: { id: week.releaseId } });
-        const time = week.checkedAt ? new Date(week.checkedAt) : null;
-        if (current?.checkedAt && (!time || current.checkedAt > time)) throw new Error('WEEK_ROLLBACK');
+      if (snapshotRelation(snapshot, previous) === 'same') return false;
+      const plan = await planDiscoverySnapshot(tx, snapshot);
+      for (const { week, time, added } of plan) {
         await tx.upstreamRelease.upsert({
           where: { id: week.releaseId },
           create: { id: week.releaseId, startDate: week.releaseId, endDate: week.endDate, checkedAt: time },
           update: { checkedAt: time },
         });
-        // Existing SHA identity and membership cannot be changed by a snapshot.
-        const existing = await tx.upstreamDiscovery.findMany({
-          where: { releaseId: week.releaseId },
-          select: {
-            sha: true,
-            upstreamSubject: true,
-            upstreamPr: true,
-            committedAt: true,
-            discoveredAt: true,
-            late: true,
-          },
-        });
-        const seen = new Set(week.items.map((row) => row.sha));
-        if (existing.some((row) => !seen.has(row.sha))) throw new Error('WEEK_TRUNCATED');
-        const oldBySha = new Map(existing.map((row) => [row.sha, row]));
-        for (const row of week.items) {
-          const old = oldBySha.get(row.sha);
-          if (
-            old &&
-            (old.upstreamSubject !== row.upstreamSubject ||
-              old.upstreamPr !== row.upstreamPr ||
-              old.committedAt?.getTime() !== new Date(row.committedAt).getTime() ||
-              old.discoveredAt.getTime() !== new Date(row.discoveredAt).getTime() ||
-              old.late !== row.late)
-          )
-            throw new Error('WEEK_METADATA_CHANGED');
-        }
-        const added = week.items.filter((row) => !oldBySha.has(row.sha));
         if (added.length) {
           await tx.upstreamDiscovery.createMany({
             data: added.map((row) => ({
@@ -116,12 +129,8 @@ export async function applyDiscoverySnapshot(db: PrismaClient, snapshot: Discove
           await tx.upstreamRelease.update({ where: { id: week.releaseId }, data: { revision: { increment: 1 } } });
         }
       }
-      // A snapshot is cumulative, so disappearance of an earlier release is an error.
-      const allWeeks = await tx.upstreamRelease.findMany({ where: { id: { not: 'initial' } }, select: { id: true } });
-      const supplied = new Set(snapshot.weeks.map((week) => week.releaseId));
-      if (allWeeks.some((week) => !supplied.has(week.id))) throw new Error('WEEK_MISSING');
       const state = {
-        checkedAt,
+        checkedAt: new Date(snapshot.checkedAt),
         snapshotHash: snapshot.snapshotHash,
         billokSha: snapshot.billokSha,
         upstreamSha: snapshot.upstreamSha,
@@ -257,7 +266,7 @@ export async function initializeUpstreamStorage(db: PrismaClient) {
     await ensureInitialRelease(tx);
   });
 }
-export async function listUpstreamReleases(db: PrismaClient, ownerId: string) {
+export async function listUpstreamReleases(db: PrismaClient, ownerId: string, build: string) {
   return db.$transaction(async (tx) => {
     await lockUpdatesOwner(tx, ownerId);
     const releases = await tx.upstreamRelease.findMany({
@@ -271,8 +280,14 @@ export async function listUpstreamReleases(db: PrismaClient, ownerId: string) {
         _count: { select: { discoveries: true, cards: true } },
       },
     });
-    const check = await tx.upstreamCollectorState.findUnique({ where: { id: 1 }, select: { checkedAt: true } });
-    return { releases, checkedAt: check?.checkedAt ?? null };
+    const check = await tx.upstreamCollectorState.findUnique({ where: { id: 1 } });
+    const snapshotStatus = await resolveSnapshotStatus(
+      check,
+      build,
+      process.env.BILLOK_UPSTREAM_SNAPSHOT_UID,
+      (snapshot) => planDiscoverySnapshot(tx, snapshot),
+    );
+    return { releases, checkedAt: check?.checkedAt ?? null, snapshotStatus };
   });
 }
 

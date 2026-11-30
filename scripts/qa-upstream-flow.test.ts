@@ -20,6 +20,7 @@ const qa = vi.hoisted(() => ({
   incoming: '',
   sockets: '',
   lease: '',
+  snapshot: '',
   generation: null as import('../src/server/lib/upstream-generation').ActiveGeneration | null,
   workers: {} as Record<CryptoRole, (input: unknown) => Promise<WorkerResponse>>,
 }));
@@ -37,6 +38,10 @@ vi.mock('../src/server/lib/upstream-inbox', async (original) => {
     readIncomingContainer: (id: string) =>
       real.readIncomingContainer(id, qa.incoming, { directoryUid: process.getuid!(), fileUid: process.getuid!() }),
   };
+});
+vi.mock('../src/server/lib/upstream-snapshot', async (original) => {
+  const real = await original<typeof import('../src/server/lib/upstream-snapshot')>();
+  return { ...real, readDiscoverySnapshot: (uid: number) => real.readDiscoverySnapshot(uid, qa.snapshot) };
 });
 vi.mock('../src/server/lib/upstream-generation', async (original) => {
   const real = await original<typeof import('../src/server/lib/upstream-generation')>();
@@ -130,6 +135,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
   qa.incoming = join(inboxRoot, 'incoming');
   qa.sockets = join(root, 'ipc');
   qa.lease = join(root, 'exchange.lock');
+  qa.snapshot = join(root, 'snapshot.json');
   await writeFile(qa.lease, '', { mode: 0o644 });
   const servers: Server[] = [];
   const socketDir = join(root, 'pgsock');
@@ -492,8 +498,20 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
         },
       ],
     };
-    const previousSnapshot = parseDiscoverySnapshot(Buffer.from(JSON.stringify(document)), now);
+    vi.stubEnv('BILLOK_UPSTREAM_SNAPSHOT_UID', undefined);
+    expect((await caller.admin.upstream.releases()).snapshotStatus).toBe('not_configured');
+    vi.stubEnv('BILLOK_UPSTREAM_SNAPSHOT_UID', String(process.getuid!()));
+    const missingStatus = await caller.admin.upstream.releases();
+    expect(missingStatus.snapshotStatus).toBe('waiting');
+    expect(missingStatus.checkedAt).toBeNull();
+    await expect(ordinaryCaller.admin.upstream.releases()).rejects.toThrow();
+    const previousBytes = Buffer.from(JSON.stringify(document));
+    const previousSnapshot = parseDiscoverySnapshot(previousBytes, now);
+    await writeFile(qa.snapshot, previousBytes, { mode: 0o640 });
+    expect((await caller.admin.upstream.releases()).snapshotStatus).toBe('waiting');
+    expect(await store.upstreamCollectorState.count()).toBe(0);
     await applyDiscoverySnapshot(store, previousSnapshot);
+    expect((await caller.admin.upstream.releases()).snapshotStatus).toBe('waiting');
     // Installed build is newer than the last genuine collector snapshot.
     await expect(caller.admin.upstream.request({ releaseId: day })).rejects.toMatchObject({ code: 'CONFLICT' });
     await expect(issueUpstreamRequest(store, owner.id, day, qa.build, new Date(), qa.generation!)).rejects.toThrow();
@@ -508,22 +526,59 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     });
     const beforeRefreshCounts = await counts();
     const nextCheckedAt = new Date(now.getTime() + 1).toISOString();
-    const freshSnapshot = parseDiscoverySnapshot(
-      Buffer.from(
-        JSON.stringify({
-          ...document,
-          billokSha: qa.build,
-          checkedAt: nextCheckedAt,
-          weeks: document.weeks.map((week) => ({ ...week, checkedAt: nextCheckedAt })),
-        }),
-      ),
-      now,
+    const freshDocument = {
+      ...document,
+      billokSha: qa.build,
+      checkedAt: nextCheckedAt,
+      weeks: document.weeks.map((week) => ({ ...week, checkedAt: nextCheckedAt })),
+    };
+    const freshBytes = Buffer.from(JSON.stringify(freshDocument));
+    const freshSnapshot = parseDiscoverySnapshot(freshBytes, now);
+    await writeFile(qa.snapshot, freshBytes);
+    expect((await caller.admin.upstream.releases()).snapshotStatus).toBe('waiting');
+    expect((await store.upstreamCollectorState.findUniqueOrThrow({ where: { id: 1 } })).snapshotHash).toBe(
+      previousSnapshot.snapshotHash,
     );
     expect(await applyDiscoverySnapshot(store, freshSnapshot)).toBe(true);
     expect(await applyDiscoverySnapshot(store, freshSnapshot)).toBe(false);
     expect(await enqueueUpstreamNotice(store, now)).toBeNull();
     expect(await counts()).toEqual(beforeRefreshCounts);
     await expect(applyDiscoverySnapshot(store, previousSnapshot)).rejects.toThrow('SNAPSHOT_ROLLBACK');
+    const acceptedStatus = await caller.admin.upstream.releases();
+    expect(acceptedStatus.snapshotStatus).toBe('ok');
+    expect(acceptedStatus.checkedAt?.toISOString()).toBe(nextCheckedAt);
+    // Newer but cumulative history is invalid; the status query rejects
+    // without modifying the DB or hiding the last accepted date/releases.
+    const rejectedAt = new Date(now.getTime() + 2).toISOString();
+    const truncated = Buffer.from(
+      JSON.stringify({
+        ...freshDocument,
+        checkedAt: rejectedAt,
+        weeks: [{ ...freshDocument.weeks[0], checkedAt: rejectedAt, items: [] }],
+      }),
+    );
+    await writeFile(qa.snapshot, truncated);
+    const rejected = await caller.admin.upstream.releases();
+    expect(rejected.snapshotStatus).toBe('error');
+    expect(rejected.checkedAt).toEqual(acceptedStatus.checkedAt);
+    expect(rejected.releases).toEqual(acceptedStatus.releases);
+    await expect(applyDiscoverySnapshot(store, parseDiscoverySnapshot(truncated, now))).rejects.toThrow(
+      'WEEK_TRUNCATED',
+    );
+    await writeFile(qa.snapshot, previousBytes);
+    expect((await caller.admin.upstream.releases()).snapshotStatus).toBe('error');
+    await writeFile(qa.snapshot, freshBytes);
+    await chmod(qa.snapshot, 0o666);
+    expect((await caller.admin.upstream.releases()).snapshotStatus).toBe('error');
+    await chmod(qa.snapshot, 0o640);
+    expect((await caller.admin.upstream.releases()).snapshotStatus).toBe('ok');
+    expect(await counts()).toEqual(beforeRefreshCounts);
+    expect((await store.upstreamCollectorState.findUniqueOrThrow({ where: { id: 1 } })).snapshotHash).toBe(
+      freshSnapshot.snapshotHash,
+    );
+    vi.stubEnv('BILLOK_UPSTREAM_SNAPSHOT_UID', undefined);
+    console.log('FLOW_SNAPSHOT_STATUS_READ_ONLY=PASS');
+
     const freshRequest = await caller.admin.upstream.request({ releaseId: day });
     expect(freshRequest.billokSha).toBe(qa.build);
     expect(freshRequest.upstreamShas).toEqual([sha]);

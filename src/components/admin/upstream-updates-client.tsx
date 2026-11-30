@@ -387,13 +387,18 @@ export function UpstreamUpdatesClient() {
               ? 'Последняя успешная проверка: ' + time(releases.data.checkedAt)
               : 'Успешная проверка ещё не получена.'}
           </p>
-          {releases.data.snapshotStatus !== 'ok' && (
-            <p role="status" className="text-sm">
-              {releases.data.snapshotStatus === 'error'
-                ? 'Снимок недоступен или просрочен. Сохранены предыдущие данные.'
-                : 'Канал сборщика ещё не подключён или ожидает проверки.'}
-            </p>
-          )}
+          <p role="status" data-testid="upstream-snapshot-status" className="text-sm break-words">
+            {
+              {
+                not_configured: 'Канал сборщика не подключён.',
+                waiting: 'Канал сборщика подключён. Ожидается подтверждение актуального снимка.',
+                ok: 'Канал сборщика работает. Актуальный снимок подтверждён.',
+                error: releases.data.checkedAt
+                  ? 'Снимок недоступен, отклонён или просрочен. Последний успешный результат сохранён.'
+                  : 'Снимок недоступен, отклонён или просрочен. Успешная проверка ещё не получена.',
+              }[releases.data.snapshotStatus]
+            }
+          </p>
           {releases.data.releases.map((row) => (
             <section key={row.id} className="min-w-0 rounded-xl border p-3">
               <button

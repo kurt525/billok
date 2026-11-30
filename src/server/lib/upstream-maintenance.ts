@@ -5,7 +5,8 @@ import { sendBillokTransactionalEmail } from './transactional-email';
 import { requireOwner } from './owner-access';
 import { readBillokWebAuthnRelyingParty } from './webauthn-relying-party';
 import { logger } from './logger';
-import { readDiscoverySnapshot, moscowWeek } from './upstream-snapshot';
+import { readDiscoverySnapshot } from './upstream-snapshot';
+import { snapshotUid } from './upstream-snapshot-status';
 import {
   applyDiscoverySnapshot,
   enqueueUpstreamNotice,
@@ -87,17 +88,13 @@ export async function expireUpstreamExchange(db: PrismaClient, now = new Date())
 }
 let timer: ReturnType<typeof setInterval> | undefined;
 let running = false;
-let snapshotStatus: 'not_configured' | 'waiting' | 'ok' | 'error' = 'not_configured';
-export function getUpstreamSnapshotStatus() {
-  return snapshotStatus;
-}
-
 // No automatic crypto processing. Only the separately provisioned read-only
 // discovery mount is polled. The collector does not receive database secrets.
 export function startUpstreamMaintenance(db: PrismaClient, env: Env = process.env) {
   if (timer) return;
   const uid = env.BILLOK_UPSTREAM_SNAPSHOT_UID;
-  snapshotStatus = uid === undefined ? 'not_configured' : 'waiting';
+  // Local state is only for log deduplication, never the API status.
+  let snapshotWarning = false;
   async function tick() {
     if (running) return;
     running = true;
@@ -107,20 +104,12 @@ export function startUpstreamMaintenance(db: PrismaClient, env: Env = process.en
       await cleanupConsumedInbox(db).catch(() => logger.warn('upstream.inbox_cleanup_failed'));
       if (uid !== undefined) {
         try {
-          if (!/^\d{1,10}$/u.test(uid)) throw new Error('SNAPSHOT_UID');
-          const snapshot = await readDiscoverySnapshot(Number(uid));
+          const snapshot = await readDiscoverySnapshot(snapshotUid(uid));
           await applyDiscoverySnapshot(db, snapshot);
-          // The collector retains its last good snapshot on network failure.
-          // Do not display a stale snapshot as a current successful check.
-          const now = new Date();
-          const expected = new Date(moscowWeek(now) + 'T05:00:00Z');
-          snapshotStatus =
-            now.getTime() >= expected.getTime() + 30 * 60_000 && new Date(snapshot.checkedAt) < expected
-              ? 'error'
-              : 'ok';
+          snapshotWarning = false;
         } catch {
-          if (snapshotStatus !== 'error') logger.warn('upstream.snapshot_rejected');
-          snapshotStatus = 'error';
+          if (!snapshotWarning) logger.warn('upstream.snapshot_rejected');
+          snapshotWarning = true;
         }
       }
       await enqueueUpstreamNotice(db);
