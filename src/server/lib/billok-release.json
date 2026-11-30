@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "1.4.2",
-  "taskId": "TASK-BILLOK-016",
-  "taskTitle": "Синхронизация сборщика и инструкция доставки",
-  "pullRequest": 49
+  "version": "1.4.3",
+  "taskId": "TASK-BILLOK-014",
+  "taskTitle": "Корректный статус канала сборщика ShareTab",
+  "pullRequest": 51
 }

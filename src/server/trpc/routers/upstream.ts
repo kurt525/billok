@@ -5,7 +5,6 @@ import { AppError } from '@/server/lib/app-error';
 import { isAnalysisReleaseId } from '@/server/lib/upstream-analysis-contract';
 import { DECISIONS } from '@/server/lib/upstream-review-decisions';
 import { getBuildInfo } from '@/server/lib/build-info';
-import { getUpstreamSnapshotStatus } from '@/server/lib/upstream-maintenance';
 import { listIncomingPackages } from '@/server/lib/upstream-inbox';
 import {
   issueUpstreamRequest,
@@ -62,8 +61,7 @@ const revision = z.number().int().min(0).max(2147483646);
 
 export const upstreamRouter = createTRPCRouter({
   releases: adminProcedure.query(async ({ ctx }) => ({
-    ...(await listUpstreamReleases(ctx.db, ctx.user.id)),
-    snapshotStatus: getUpstreamSnapshotStatus(),
+    ...(await listUpstreamReleases(ctx.db, ctx.user.id, getBuildInfo().commitSha)),
     cryptoAvailable: cryptoEnabled(),
   })),
   release: adminProcedure.input(release).query(async ({ ctx, input }) =>

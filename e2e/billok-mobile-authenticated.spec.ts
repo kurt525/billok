@@ -2939,6 +2939,11 @@ test('TASK-BILLOK-013: раздел обновлений доступен тол
   await page.getByTestId('owner-updates-nav').click();
   await expect(page.getByTestId('owner-updates-page')).toBeVisible();
   await expect(page.getByTestId('upstream-crypto-keys')).toContainText('Криптографические службы пока не подключены.');
+  const status = page.getByTestId('upstream-snapshot-status');
+  const actualReleases = await trpcResult(await trpcQuery(page.request, 'admin.upstream.releases', undefined));
+  expect(actualReleases.snapshotStatus).toBe('not_configured');
+  await expect(status).toHaveText('Канал сборщика не подключён.');
+
   expect(await trpcResult(await trpcQuery(page.request, 'admin.upstream.keys', undefined))).toMatchObject({
     enabled: false,
     server: null,
@@ -2956,12 +2961,54 @@ test('TASK-BILLOK-013: раздел обновлений доступен тол
   await expect(page.locator('input[type="file"]')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Выгрузить решения (.gpg)', exact: true })).toBeDisabled();
   expect((await trpcQuery(page.request, 'admin.upstream.export', { releaseId: 'initial' })).status()).toBe(404);
+  let shownStatus: 'not_configured' | 'waiting' | 'ok' | 'error' = 'not_configured';
+  const display = {
+    not_configured: 'Канал сборщика не подключён.',
+    waiting: 'Канал сборщика подключён. Ожидается подтверждение актуального снимка.',
+    ok: 'Канал сборщика работает. Актуальный снимок подтверждён.',
+    error: 'Снимок недоступен, отклонён или просрочен. Последний успешный результат сохранён.',
+  };
+  // Only presentation responses are varied. Actual server authorization
+  // and status logic are tested separately against the real snapshot/DB.
+  const routeReleases = async (route: import('@playwright/test').Route) => {
+    const names = new URL(route.request().url()).pathname.split('/').at(-1)?.split(',') ?? [];
+    if (!names.includes('admin.upstream.releases')) return route.continue();
+    const response = await route.fetch();
+    const json = await response.json();
+    const rows = Array.isArray(json) ? json : [json];
+    const row = rows[names.indexOf('admin.upstream.releases')];
+    if (row?.result?.data?.json) {
+      row.result.data.json.snapshotStatus = shownStatus;
+      if (shownStatus === 'error') {
+        row.result.data.json.checkedAt = '2026-11-30T10:00:00.000Z';
+        row.result.data.meta = {
+          ...row.result.data.meta,
+          values: { ...row.result.data.meta?.values, checkedAt: ['Date'] },
+        };
+      }
+    }
+    await route.fulfill({ response, json });
+  };
+  await page.route('**/api/trpc/**', routeReleases);
   for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
     await page.setViewportSize({ width, height: 300 });
     await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
     await auditMobileViewport(page, width, 'Обновления');
     await auditMobileTarget(historical, width, 'Исторический выпуск');
   }
+  for (const variant of ['waiting', 'ok', 'error'] as const) {
+    shownStatus = variant;
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(status).toHaveText(display[variant]);
+    if (variant === 'error')
+      await expect(page.getByText('Последняя успешная проверка:', { exact: false })).toBeVisible();
+    for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
+      await page.setViewportSize({ width, height: 300 });
+      await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+      await auditMobileViewport(page, width, 'Статус сборщика: ' + variant);
+    }
+  }
+  await page.unroute('**/api/trpc/**', routeReleases);
   await page.context().clearCookies();
   await signInAsSeedAdmin(page);
   await page.goto('/admin/updates', { waitUntil: 'domcontentloaded' });
@@ -2969,6 +3016,7 @@ test('TASK-BILLOK-013: раздел обновлений доступен тол
   expect((await trpcQuery(page.request, 'admin.upstream.keys', undefined)).ok()).toBe(false);
   await expect(page.getByText('/var/lib/billok-import/incoming/', { exact: true })).toHaveCount(0);
   expect((await trpcQuery(page.request, 'admin.upstream.inbox', undefined)).ok()).toBe(false);
+  expect((await trpcQuery(page.request, 'admin.upstream.releases', undefined)).ok()).toBe(false);
 });
 
 // Genuine authorized voting against a separate disposable QA release.
