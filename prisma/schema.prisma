@@ -67,6 +67,9 @@ enum OwnerPasskeyActionType {
   OWNER_SETTING_UPDATE
   IMPERSONATE
   ADMIN_EXPORT
+  UPSTREAM_IMPORT
+  UPSTREAM_KEY_CHANGE
+  UPSTREAM_EXPORT
 }
 
 // One-time proof bridging a verified WebAuthn assertion to an Auth.js JWT
@@ -654,4 +657,230 @@ model GuestSplit {
   @@index([expiresAt])
   // Receipt cleanup checks whether any guest split references a receipt.
   @@index([receiptId])
+}
+
+// TASK-BILLOK-013. Separate operator data; no financial or authentication
+// records are repurposed as import storage. All mutations are server-owned.
+enum UpstreamDecisionValue {
+  pending
+  accepted
+  rejected
+  deferred
+}
+
+enum UpstreamImplementationState {
+  not_started
+  task_created
+  in_progress
+  deployed
+}
+
+model UpstreamRelease {
+  id          String                    @id @db.VarChar(10)
+  startDate   String                    @db.VarChar(10)
+  endDate     String                    @db.VarChar(10)
+  checkedAt   DateTime?
+  revision    Int                       @default(0)
+  createdAt   DateTime                  @default(now())
+  discoveries UpstreamDiscovery[]
+  cards       UpstreamCard[]
+  requests    UpstreamAnalysisRequest[]
+}
+
+model UpstreamDiscovery {
+  sha             String          @id @db.VarChar(40)
+  releaseId       String          @db.VarChar(10)
+  upstreamSubject String          @db.VarChar(1000)
+  upstreamPr      Int?
+  committedAt     DateTime?
+  discoveredAt    DateTime
+  late            Boolean         @default(false)
+  cardId          String?         @db.VarChar(64)
+  noticeId        String?         @db.VarChar(64)
+  release         UpstreamRelease @relation(fields: [releaseId], references: [id], onDelete: Restrict)
+  card            UpstreamCard?   @relation(fields: [cardId], references: [id], onDelete: Restrict)
+  notice          UpstreamNotice? @relation(fields: [noticeId], references: [id], onDelete: Restrict)
+
+  @@index([releaseId, sha])
+  @@index([cardId])
+  @@index([noticeId])
+}
+
+model UpstreamCard {
+  id                  String                      @id @db.VarChar(64)
+  releaseId           String                      @db.VarChar(10)
+  analysisRevision    Int
+  implementationState UpstreamImplementationState @default(not_started)
+  linkedTask          String?                     @db.VarChar(40)
+  linkedPullRequest   Int?
+  adoptedSha          String?                     @db.VarChar(40)
+  release             UpstreamRelease             @relation(fields: [releaseId], references: [id], onDelete: Restrict)
+  discoveries         UpstreamDiscovery[]
+  analyses            UpstreamAnalysisRevision[]
+  decision            UpstreamDecision?
+
+  @@index([releaseId])
+}
+
+model UpstreamAnalysisRevision {
+  cardId                 String                  @db.VarChar(64)
+  revision               Int
+  billokSha              String                  @db.VarChar(40)
+  fileHash               String                  @db.VarChar(64)
+  requestId              String                  @db.VarChar(32)
+  titleRu                String                  @db.VarChar(180)
+  descriptionRu          String
+  billokStateRu          String
+  evidenceRu             String
+  benefitRu              String
+  risksRu                String
+  componentsRu           String
+  migrationRu            String
+  recommendation         String                  @db.VarChar(16)
+  recommendationReasonRu String
+  createdAt              DateTime                @default(now())
+  card                   UpstreamCard            @relation(fields: [cardId], references: [id], onDelete: Restrict)
+  request                UpstreamAnalysisRequest @relation(fields: [requestId], references: [id], onDelete: Restrict)
+
+  @@id([cardId, revision])
+  @@index([requestId])
+}
+
+model UpstreamDecision {
+  cardId   String                  @id @db.VarChar(64)
+  revision Int                     @default(0)
+  value    UpstreamDecisionValue   @default(pending)
+  comment  String                  @default("-")
+  card     UpstreamCard            @relation(fields: [cardId], references: [id], onDelete: Restrict)
+  history  UpstreamDecisionEvent[]
+}
+
+model UpstreamDecisionEvent {
+  cardId           String                @db.VarChar(64)
+  revision         Int
+  previous         UpstreamDecisionValue
+  value            UpstreamDecisionValue
+  previousComment  String
+  comment          String
+  ownerId          String
+  analysisRevision Int
+  changedAt        DateTime
+  decision         UpstreamDecision      @relation(fields: [cardId], references: [cardId], onDelete: Restrict)
+
+  @@id([cardId, revision])
+}
+
+model UpstreamAnalysisRequest {
+  id              String                     @id @db.VarChar(32)
+  ownerId         String
+  releaseId       String                     @db.VarChar(10)
+  releaseRevision Int
+  billokSha       String                     @db.VarChar(40)
+  upstreamShas    String[]
+  expiresAt       DateTime
+  consumedAt      DateTime?
+  importedHash    String?                    @db.VarChar(64)
+  importedContainerHash String? @unique @db.VarChar(64)
+  serverGeneration String? @db.VarChar(40)
+  createdAt       DateTime                   @default(now())
+  release         UpstreamRelease            @relation(fields: [releaseId], references: [id], onDelete: Restrict)
+  analyses        UpstreamAnalysisRevision[]
+
+  @@index([ownerId, expiresAt])
+}
+
+model UpstreamNotice {
+  id            String              @id @db.VarChar(64)
+  ownerId       String
+  subject       String              @db.VarChar(180)
+  text          String
+  attempts      Int                 @default(0)
+  nextAttemptAt DateTime            @default(now())
+  leaseId       String?
+  leaseUntil    DateTime?
+  deliveredAt   DateTime?
+  createdAt     DateTime            @default(now())
+  discoveries   UpstreamDiscovery[]
+
+  @@index([deliveredAt, nextAttemptAt])
+}
+
+model UpstreamCollectorState {
+  id           Int      @id
+  checkedAt    DateTime
+  snapshotHash String   @db.VarChar(64)
+  billokSha    String   @db.VarChar(40)
+  upstreamSha  String   @db.VarChar(40)
+}
+
+// Only public OpenPGP material is kept in PostgreSQL. Private subkeys stay
+// in the separately provisioned crypto workers.
+model UpstreamCryptoKey {
+  fingerprint           String    @id @db.VarChar(40)
+  ownerId               String
+  publicArmor           String
+  signingFingerprint    String    @db.VarChar(40)
+  encryptionFingerprint String    @db.VarChar(40)
+  expiresAt             DateTime?
+  status                String    @db.VarChar(16)
+  createdAt             DateTime  @default(now())
+  changedAt             DateTime  @updatedAt
+
+  @@index([ownerId, status])
+}
+
+model UpstreamCryptoState {
+  id                Int     @id
+  ownerId           String
+  revision          Int     @default(0)
+  activeFingerprint String? @db.VarChar(40)
+}
+
+// Short-lived, exact-session staged operations. The payload is internal,
+// bounded, and never an arbitrary browser-supplied action or file path.
+model UpstreamCryptoOperation {
+  id              String   @id @db.VarChar(32)
+  ownerId         String
+  sessionHash     String   @db.VarChar(64)
+  kind            String   @db.VarChar(16)
+  targetId        String?  @unique @db.VarChar(64)
+  keyRevision     Int
+  serverGeneration String? @db.VarChar(40)
+  releaseId       String?  @db.VarChar(10)
+  releaseRevision Int?
+  metadata        Json
+  payload         Bytes?
+  expiresAt       DateTime
+  createdAt       DateTime @default(now())
+
+  @@index([ownerId, expiresAt])
+}
+
+model UpstreamCryptoKeyEvent {
+  revision Int @id
+  ownerId String
+  fingerprint String @db.VarChar(40)
+  event String @db.VarChar(16)
+  keyData Json
+  changedAt DateTime @default(now())
+  @@index([ownerId, fingerprint])
+}
+
+
+model UpstreamCryptoExchangeEvent {
+  id String @id @db.VarChar(32)
+  ownerId String
+  kind String @db.VarChar(16)
+  releaseId String @db.VarChar(10)
+  releaseRevision Int
+  keyRevision Int
+  requestId String? @db.VarChar(32)
+  fileHash String @db.VarChar(64)
+  containerHash String @db.VarChar(64)
+  signerPrimaryFingerprint String @db.VarChar(40)
+  signerFingerprint String @db.VarChar(40)
+  recipientPrimaryFingerprint String @db.VarChar(40)
+  recipientFingerprint String @db.VarChar(40)
+  createdAt DateTime @default(now())
+  @@index([ownerId, createdAt])
 }

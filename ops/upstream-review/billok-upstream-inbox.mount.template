@@ -1,0 +1,10 @@
+[Unit]
+Description=BillOK: временная квота входящего обмена
+[Mount]
+What=tmpfs
+Where=/var/lib/billok-import
+Type=tmpfs
+Options=rw,nosuid,nodev,noexec,noswap,size=320M,nr_inodes=84,mode=0700,uid=0,gid=0
+
+[Install]
+WantedBy=local-fs.target

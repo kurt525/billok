@@ -3,6 +3,7 @@ import type { Session } from 'next-auth';
 import { auth } from '@/server/auth';
 import { recordOwnerSecurityEvent } from '@/server/lib/security-event-audit';
 import { db } from '@/server/db';
+import { validateUpstreamApprovalTarget } from '@/server/lib/upstream-crypto-operations';
 import { requireOwner } from '@/server/lib/owner-access';
 import { allowOwnerWebAuthnRequest } from '@/server/lib/owner-webauthn-burst';
 import { newWebAuthnBindingSecret } from '@/server/lib/webauthn-registration';
@@ -35,6 +36,13 @@ async function performAuditedOwnerPost(request: Request, session: Session | null
     if (!isOwnerPasskeyAction(data.action)) return denied();
     if (data.targetId !== undefined && data.targetId !== null && typeof data.targetId !== 'string') return denied();
     const sessionHash = ownerSessionFingerprint(request.headers);
+    if (
+      (data.action === 'UPSTREAM_IMPORT' ||
+        data.action === 'UPSTREAM_EXPORT' ||
+        data.action === 'UPSTREAM_KEY_CHANGE') &&
+      !(await validateUpstreamApprovalTarget(db, { ownerId: session.user.id, sessionHash }, data.action, data.targetId))
+    )
+      return denied();
     const bindingSecret = newWebAuthnBindingSecret();
     const options = await beginOwnerPasskeyActionApproval({
       db,

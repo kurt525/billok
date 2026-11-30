@@ -1,0 +1,19 @@
+[Unit]
+Description=BillOK: подготовка пустого хранилища Inspect
+Requires=run-billokcryptovault.mount
+After=run-billokcryptovault.mount
+BindsTo=run-billokcryptovault.mount
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+RemainAfterExit=yes
+ExecStart=/usr/bin/install -d -o billok-crypto-inspect -g billok-crypto-clients -m 0700 /run/billokcryptovault/inspect
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateNetwork=true
+ReadWritePaths=/run/billokcryptovault
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER

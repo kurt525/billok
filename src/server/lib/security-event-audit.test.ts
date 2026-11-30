@@ -62,6 +62,33 @@ describe('6.12.9: immutable-role security event details and owner alert delivery
     expect(securityTargetFromInput(null)).toBeNull();
   });
 
+  it('records only the domain-separated hash of the permitted upstream target, never the proof or payload', () => {
+    const operationId = 'a'.repeat(32),
+      containerId = 'b'.repeat(64),
+      fingerprint = 'c'.repeat(40);
+    const input = {
+      operationId,
+      containerId,
+      fingerprint,
+      approvalToken: 'secret',
+      expectedHash: 'd'.repeat(64),
+      armor: 'private',
+      signature: 'raw',
+      targetId: 'e'.repeat(64),
+    };
+    expect(securityTargetFromInput(input, 'admin.upstream.confirmImport')).toBe(securityTargetFingerprint(operationId));
+    expect(securityTargetFromInput(input, 'admin.upstream.prepareImport')).toBe(securityTargetFingerprint(containerId));
+    expect(securityTargetFromInput(input, 'admin.upstream.prepareRevocation')).toBe(
+      securityTargetFingerprint(fingerprint),
+    );
+    expect(securityTargetFromInput(input, 'admin.upstream.prepareKey')).toBeNull();
+    expect(
+      securityTargetFromInput({ ...input, operationId: 'x'.repeat(43) }, 'admin.upstream.confirmImport'),
+    ).toBeNull();
+    expect(securityTargetFromInput({ ...input, containerId: 'bad' }, 'admin.upstream.prepareImport')).toBeNull();
+    expect(securityTargetFromInput(input, 'admin.upstream.unrecognized')).toBeNull();
+  });
+
   it('records every denied attempt but sends only one alert per 15-minute bucket', async () => {
     const db = database();
     let claimed = false;

@@ -11,6 +11,7 @@ import { assertDisposableQaDatabase } from '../scripts/qa-fixture-database';
 import { hashEmailVerificationToken } from '../src/server/lib/email-verification-token';
 import { SYSTEM_INVITE_TTL_MS } from '../src/server/lib/system-invite-lifetime';
 import { ACTUAL_RECEIPTS_PASSKEY_RESERVE } from './qa-passkey-reserve';
+import { decisionCardId } from '../src/server/lib/upstream-review-decisions';
 
 async function main() {
   const url = assertDisposableQaDatabase(process.env);
@@ -151,6 +152,67 @@ async function main() {
         await db.ownerBootstrap.update({
           where: { id: 1 },
           data: { completedAt: new Date() },
+        });
+        // A separate historic synthetic release for genuine browser voting.
+        // Never modify the initial 54 upstream discoveries or enable crypto
+        // in the normal Mobile Chromium CI application.
+        const releaseId = '2000-01-01';
+        const upstreamSha = 'f'.repeat(40);
+        const cardId = decisionCardId(releaseId, [upstreamSha]);
+        const requestId = 'e'.repeat(32);
+        const at = new Date();
+        await db.$transaction(async (tx) => {
+          await tx.upstreamRelease.create({
+            data: { id: releaseId, startDate: releaseId, endDate: '2000-01-07', checkedAt: at, revision: 1 },
+          });
+          await tx.upstreamAnalysisRequest.create({
+            data: {
+              id: requestId,
+              ownerId: user.id,
+              releaseId,
+              releaseRevision: 0,
+              billokSha: 'a'.repeat(40),
+              upstreamShas: [upstreamSha],
+              expiresAt: at,
+              consumedAt: at,
+              importedHash: 'a'.repeat(64),
+            },
+          });
+          await tx.upstreamCard.create({
+            data: {
+              id: cardId,
+              releaseId,
+              analysisRevision: 1,
+              decision: { create: {} },
+              analyses: {
+                create: {
+                  revision: 1,
+                  billokSha: 'a'.repeat(40),
+                  fileHash: 'a'.repeat(64),
+                  requestId,
+                  titleRu: 'Проверка голосования QA',
+                  descriptionRu: 'Отдельная тестовая карточка мобильного интерфейса.',
+                  billokStateRu: 'Тестовое состояние',
+                  evidenceRu: '-',
+                  benefitRu: '-',
+                  risksRu: '-',
+                  componentsRu: '-',
+                  migrationRu: '-',
+                  recommendation: 'candidate',
+                  recommendationReasonRu: 'Тестовое обоснование',
+                },
+              },
+            },
+          });
+          await tx.upstreamDiscovery.create({
+            data: {
+              sha: upstreamSha,
+              releaseId,
+              cardId,
+              upstreamSubject: 'Synthetic mobile UI fixture',
+              discoveredAt: at,
+            },
+          });
         });
         await db.passkeyRecoveryRequest.create({
           data: {

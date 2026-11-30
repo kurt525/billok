@@ -1,0 +1,43 @@
+[Unit]
+Description=BillOK: изолированная криптографическая служба (%i)
+After=local-fs.target
+
+[Service]
+Type=simple
+User=billok-crypto-%i
+Group=billok-crypto-clients
+StateDirectory=billok-crypto-%i
+StateDirectoryMode=0700
+RuntimeDirectory=billok-crypto-%i
+RuntimeDirectoryMode=0750
+UMask=0077
+EnvironmentFile=/etc/billok-crypto/%i.env
+ExecStart=/opt/billok-crypto/node /opt/billok-crypto/worker.cjs %i
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateNetwork=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+InaccessiblePaths=-/opt/billok -/etc/billok -/var/lib/billok-deploy -/var/lib/billok-import -/var/lib/sentinelx -/var/backups/billok -/run/docker.sock
+MemoryMax=384M
+CPUQuota=100%
+TasksMax=32
+LimitNOFILE=128
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

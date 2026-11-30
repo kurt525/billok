@@ -1,0 +1,27 @@
+[Unit]
+Description=BillOK: проверка обновлений ShareTab только на чтение
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=billok-upstream-review
+Group=billok-upstream-review
+StateDirectory=billok-upstream-review
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -I /opt/billok-upstream-review/upstream_review.py --public --ledger /opt/billok-upstream-review/upstream-review.json --state-dir /var/lib/billok-upstream-review
+TimeoutStartSec=10min
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+InaccessiblePaths=-/etc/billok -/opt/billok -/var/lib/billok-deploy -/var/lib/sentinelx -/var/backups/billok -/run/docker.sock
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryMax=128M

@@ -75,6 +75,24 @@ class ContainerIsolationTests(unittest.TestCase):
         mounts={m["target"]:m["source"] for m in app["volumes"]}
         self.assertEqual(mounts["/app/uploads"], "uploads")
         self.assertNotIn("/var/lib/postgresql/data", mounts)
+    def test_upstream_overlay_only_mounts_readonly_exchange(self):
+        env = dict(os.environ, BILLOK_UPSTREAM_SNAPSHOT_UID="995",
+                   BILLOK_UPSTREAM_SNAPSHOT_GID="984", BILLOK_UPSTREAM_CRYPTO_GID="983",
+                   BILLOK_UPSTREAM_INBOX_GID="982")
+        c = json.loads(subprocess.run(["docker", "compose", "-f", str(ROOT/"docker/docker-compose.yml"),
+            "-f", str(ROOT/"docker/docker-compose.upstream.yml"), "config", "--format", "json"],
+            env=env, capture_output=True, text=True, check=True, timeout=15).stdout)
+        app = c["services"]["billok"]
+        self.assertEqual(app["environment"]["BILLOK_UPSTREAM_GROUPS"], "984,983,982")
+        self.assertEqual(app["environment"]["BILLOK_UPSTREAM_INBOX_UID"], "0")
+        mounts = [m for m in app["volumes"] if m["target"].startswith("/run/") and m["target"] != "/run/billok-secrets"]
+        self.assertEqual(len(mounts), 7)
+        self.assertTrue(all(m["read_only"] and m["bind"]["create_host_path"] is False for m in mounts))
+        self.assertNotIn("/run/billokcryptovault", [m["source"] for m in mounts])
+        self.assertEqual(app["ports"][0]["host_ip"], "127.0.0.1")
+        entry = (ROOT/"docker/entrypoint.sh").read_text()
+        self.assertIn('--groups="$BILLOK_UPSTREAM_GROUPS" --no-new-privs', entry)
+
     def test_runtime_cannot_create_embedded_pg(self):
         df=(ROOT/"docker/Dockerfile").read_text()
         entry=(ROOT/"docker/entrypoint.sh").read_text()
@@ -142,6 +160,26 @@ class ContainerIsolationTests(unittest.TestCase):
         with patch.object(module, "docker", return_value=response):
             with self.assertRaisesRegex(ValueError, "not a labeled BillOK"):
                 module.inspect_container("other-project")
+
+    def test_backup_toc_rejects_transient_payload_not_schema(self):
+        module.verify_dump_toc("; Archive created by PostgreSQL\n"
+                               "215; 1259 100 TABLE public UpstreamCryptoOperation billok_prod\n"
+                               "3210; 0 101 TABLE DATA public UpstreamDecisionEvent billok_prod\n")
+        for table in ("UpstreamCryptoOperation", '"UpstreamCryptoOperation"'):
+            with self.assertRaisesRegex(ValueError, "transient"):
+                module.verify_dump_toc("3211; 0 102 TABLE DATA public " + table + " billok_prod\n")
+
+    def test_backup_toc_reads_exact_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "database.dump"
+            dump.write_bytes(b"fixture")
+            with patch.object(module, "docker", return_value=subprocess.CompletedProcess(
+                [], 0, "3211; 0 102 TABLE DATA public UpstreamCryptoOperation billok_prod\n", ""
+            )) as call:
+                with self.assertRaisesRegex(ValueError, "transient"):
+                    module.check_dump_toc("billok_pg_prod", dump)
+                self.assertEqual(call.call_args.args,
+                                 ("exec", "-i", "billok_pg_prod", "pg_restore", "--list"))
 
     def test_backup_never_restores_to_existing_data(self):
         source = SCRIPT.read_text(encoding="utf-8")

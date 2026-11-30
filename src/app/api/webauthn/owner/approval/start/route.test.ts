@@ -8,6 +8,9 @@ const { authMock, beginMock, rateMock, sessionFingerprintMock } = vi.hoisted(() 
 }));
 vi.mock('@/server/auth', () => ({ auth: authMock }));
 vi.mock('@/server/db', () => ({ db: {} }));
+vi.mock('@/server/lib/upstream-crypto-operations', () => ({
+  validateUpstreamApprovalTarget: vi.fn().mockResolvedValue(false),
+}));
 vi.mock('@/server/lib/owner-access', () => ({ requireOwner: vi.fn().mockResolvedValue('owner') }));
 vi.mock('@/server/lib/owner-passkey-action-approval', () => ({
   beginOwnerPasskeyActionApproval: beginMock,
@@ -26,6 +29,9 @@ vi.mock('@/server/lib/owner-passkey-action-approval', () => ({
       'OWNER_SETTING_UPDATE',
       'IMPERSONATE',
       'ADMIN_EXPORT',
+      'UPSTREAM_IMPORT',
+      'UPSTREAM_KEY_CHANGE',
+      'UPSTREAM_EXPORT',
     ].includes(value as string),
   OWNER_APPROVAL_BINDING_COOKIE: 'billok-owner-approval',
 }));
@@ -39,6 +45,7 @@ vi.mock('@/server/lib/webauthn-relying-party', () => ({
 vi.mock('@/server/lib/rate-limit', () => ({ checkRateLimit: rateMock }));
 import { requireOwner } from '@/server/lib/owner-access';
 import { POST } from './route';
+import { validateUpstreamApprovalTarget } from '@/server/lib/upstream-crypto-operations';
 
 const createRequest = (body: unknown, cookie = 'authjs.session-token=owner-session') =>
   new Request('https://billok.ru/api/webauthn/owner/approval/start', {
@@ -121,5 +128,27 @@ describe('Issue #1 6.10.2.2: approval/start requires logged-in owner', () => {
     rateMock.mockReturnValueOnce({ allowed: false });
     expect((await POST(createRequest({ action: 'ADD' }))).status).toBe(429);
     expect(beginMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('TASK-BILLOK-013: неподключённый криптоимпорт закрыт', () => {
+  it('не выдаёт доказательство для импорта до проверенного предпросмотра', async () => {
+    const response = await POST(createRequest({ action: 'UPSTREAM_IMPORT', targetId: 'a'.repeat(64) }));
+    expect(response.status).toBe(403);
+    expect(beginMock).not.toHaveBeenCalled();
+  });
+  it('проверяет точную подготовленную операцию и раздельное действие перед выдачей challenge', async () => {
+    vi.mocked(validateUpstreamApprovalTarget).mockResolvedValueOnce(true);
+    const targetId = 'b'.repeat(64);
+    expect((await POST(createRequest({ action: 'UPSTREAM_EXPORT', targetId }))).status).toBe(200);
+    expect(validateUpstreamApprovalTarget).toHaveBeenCalledWith(
+      expect.anything(),
+      { ownerId: 'owner', sessionHash: 'a'.repeat(64) },
+      'UPSTREAM_EXPORT',
+      targetId,
+    );
+    expect(beginMock).toHaveBeenCalledWith(expect.objectContaining({ action: 'UPSTREAM_EXPORT', targetId }));
+    vi.mocked(validateUpstreamApprovalTarget).mockResolvedValueOnce(false);
+    expect((await POST(createRequest({ action: 'UPSTREAM_KEY_CHANGE', targetId }))).status).toBe(403);
   });
 });

@@ -6,6 +6,7 @@ import {
 } from '@simplewebauthn/server';
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
 import { AppError } from './app-error';
+import { checkStagedUpstreamApproval, isUpstreamApproval } from './upstream-approval-policy';
 import { isAllowedRegistrationEmailDomain } from './registration-email-domain';
 import { hashWebAuthnBinding } from './webauthn-registration';
 import { readBillokWebAuthnRelyingParty, WEBAUTHN_CHALLENGE_TTL_MS } from './webauthn-relying-party';
@@ -30,6 +31,9 @@ export const OWNER_APPROVED_ACTIONS = [
   'OWNER_SETTING_UPDATE',
   'IMPERSONATE',
   'ADMIN_EXPORT',
+  'UPSTREAM_IMPORT',
+  'UPSTREAM_KEY_CHANGE',
+  'UPSTREAM_EXPORT',
 ] as const;
 export type OwnerPasskeyAction = (typeof OWNER_APPROVED_ACTIONS)[number];
 type Env = Readonly<Record<string, string | undefined>>;
@@ -290,6 +294,18 @@ export async function finishOwnerPasskeyActionApproval(input: {
     const targetId = isCredentialAction(challenge.ownerActionType!)
       ? challenge.targetCredentialRowId
       : challenge.ownerActionTargetId;
+    if (isUpstreamApproval(challenge.ownerActionType)) {
+      await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(132026013)`;
+      if (
+        !(await checkStagedUpstreamApproval(
+          tx,
+          { ownerId: input.userId, sessionHash: input.sessionHash },
+          challenge.ownerActionType!,
+          targetId,
+        ))
+      )
+        throw new AppError('FORBIDDEN');
+    }
     const signers = allowedSigners(keys, challenge.ownerActionType!, targetId ?? null);
     if (!signers.some((key) => key.id === signer.id)) throw new AppError('FORBIDDEN');
     const current = await tx.passkeyCredential.findUnique({ where: { id: signer.id } });

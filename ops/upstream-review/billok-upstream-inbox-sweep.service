@@ -1,0 +1,25 @@
+[Unit]
+Description=BillOK: очистка просроченных временных контейнеров
+Requires=billok-upstream-inbox-init.service
+After=billok-upstream-inbox-init.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /opt/billok-crypto/upstream_inbox_cleanup.py sweep
+User=root
+Group=root
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateNetwork=true
+PrivateDevices=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/billok-import
+InaccessiblePaths=-/opt/billok -/etc/billok -/etc/billok-crypto -/run/billokcryptovault -/var/lib/billok-deploy -/var/lib/sentinelx -/var/backups/billok -/run/docker.sock
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+MemoryMax=48M
+MemorySwapMax=0
+LimitCORE=0
+CoredumpFilter=0
+TasksMax=8
+TimeoutStartSec=15s

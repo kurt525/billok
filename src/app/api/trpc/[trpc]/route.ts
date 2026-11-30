@@ -44,6 +44,9 @@ const handler = async (req: Request) => {
     req: checked,
     router: appRouter,
     createContext: () => createTRPCContext({ req: checked }),
+    responseMeta: ({ paths }) => ({
+      headers: paths?.some((path) => path.startsWith('admin.upstream.')) ? { 'Cache-Control': 'no-store' } : {},
+    }),
   });
 };
 

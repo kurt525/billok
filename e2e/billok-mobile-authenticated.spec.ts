@@ -2928,3 +2928,268 @@ test('TASK-BILLOK-012 real Passkey email change and mobile profile in 32 combina
     await stale.close();
   }
 });
+
+test('TASK-BILLOK-013: раздел обновлений доступен только владельцу и не выходит за мобильный экран', async ({
+  page,
+}) => {
+  test.setTimeout(180_000);
+  await signInAsOwnerAdmin(page);
+  await page.goto('/admin', { waitUntil: 'domcontentloaded' });
+  await expect(page.getByTestId('owner-updates-nav')).toBeVisible();
+  await page.getByTestId('owner-updates-nav').click();
+  await expect(page.getByTestId('owner-updates-page')).toBeVisible();
+  await expect(page.getByTestId('upstream-crypto-keys')).toContainText('Криптографические службы пока не подключены.');
+  expect(await trpcResult(await trpcQuery(page.request, 'admin.upstream.keys', undefined))).toMatchObject({
+    enabled: false,
+    server: null,
+    keys: [],
+  });
+  expect((await trpcMutation(page.request, 'admin.upstream.prepareExport', { releaseId: 'initial' })).ok()).toBe(false);
+  expect((await trpcMutation(page.request, 'admin.upstream.prepareKey', { armor: 'YWJj' })).ok()).toBe(false);
+  const historical = page.getByRole('button', { name: 'Первичный исторический выпуск' });
+  await expect(historical).toBeVisible({ timeout: 90000 });
+  await historical.click();
+  await expect(page.getByText('Ожидают анализа: 54. Анализ готов: 0.')).toBeVisible();
+  await expect(
+    page.getByText('Импорт заблокирован до проверки совместимости OpenPGP.', { exact: false }),
+  ).toBeVisible();
+  await expect(page.locator('input[type="file"]')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Выгрузить решения (.gpg)', exact: true })).toBeDisabled();
+  expect((await trpcQuery(page.request, 'admin.upstream.export', { releaseId: 'initial' })).status()).toBe(404);
+  for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
+    await page.setViewportSize({ width, height: 300 });
+    await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+    await auditMobileViewport(page, width, 'Обновления');
+    await auditMobileTarget(historical, width, 'Исторический выпуск');
+  }
+  await page.context().clearCookies();
+  await signInAsSeedAdmin(page);
+  await page.goto('/admin/updates', { waitUntil: 'domcontentloaded' });
+  await expect(page.getByTestId('owner-updates-page')).toHaveCount(0);
+  expect((await trpcQuery(page.request, 'admin.upstream.keys', undefined)).ok()).toBe(false);
+});
+
+// Genuine authorized voting against a separate disposable QA release.
+// Only the enabled crypto service presentation is exercised with local
+// response fixtures. No fake Passkey or cryptographic confirmation, and
+// no production flag, worker, key or filesystem path is changed.
+test('TASK-BILLOK-013: голосование и экраны защищённого обмена на восьми мобильных ширинах', async ({ page }) => {
+  test.setTimeout(180_000);
+  await signInAsOwnerAdmin(page);
+  const releaseId = '2000-01-01';
+  const actual = await trpcResult(await trpcQuery(page.request, 'admin.upstream.release', { releaseId }));
+  expect(actual.cards).toHaveLength(1);
+  const first = actual.cards[0];
+  const baseRevision = first.decision.revision as number;
+  const cardId = first.id as string;
+  const key = (primary: string, signer: string, recipient: string) => ({
+    fingerprint: primary.repeat(40),
+    signingFingerprint: signer.repeat(40),
+    encryptionFingerprint: recipient.repeat(40),
+    publicArmor: 'QA presentation only',
+    expiresAt: null,
+    revoked: false,
+  });
+  const ownerKey = key('b', 'c', 'd'),
+    serverKey = key('e', 'f', 'a');
+  const containerId = 'b'.repeat(64),
+    expectedHash = 'c'.repeat(64),
+    containerName = 'qa-' + 'a'.repeat(77) + '.gpg';
+  const operationId = 'd'.repeat(32),
+    targetId = 'e'.repeat(64);
+  let latestDecision = first.decision;
+  let previews = 0,
+    exports = 0,
+    cancels = 0;
+  await page.route('**/api/trpc/**', async (route) => {
+    const url = new URL(route.request().url());
+    const procedures = url.pathname.split('/api/trpc/')[1]?.split(',') ?? [];
+    const get = route.request().method() === 'GET';
+    if (get && procedures.some((name) => name === 'admin.upstream.keys' || name === 'admin.upstream.inbox')) {
+      // Keep the real authorization and all other responses in the batch.
+      const response = await route.fetch();
+      const original = await response.json();
+      const entries = Array.isArray(original) ? original : [original];
+      for (const [i, name] of procedures.entries()) {
+        if (name === 'admin.upstream.keys') {
+          expect(entries[i]?.result?.data).toBeDefined();
+          entries[i].result.data = {
+            json: {
+              enabled: true,
+              server: serverKey,
+              revision: 1,
+              activeFingerprint: ownerKey.fingerprint,
+              keys: [{ key: ownerKey, status: 'active', changedAt: new Date().toISOString(), expired: false }],
+            },
+          };
+        }
+        if (name === 'admin.upstream.inbox') {
+          expect(entries[i]?.result?.data).toBeDefined();
+          entries[i].result.data = {
+            json: { status: 'ok', items: [{ id: containerId, label: containerName, bytes: 1024 }] },
+          };
+        }
+      }
+      await route.fulfill({ response, json: Array.isArray(original) ? entries : entries[0] });
+      return;
+    }
+    const method = procedures[0];
+    if (
+      !get &&
+      procedures.length === 1 &&
+      ['admin.upstream.prepareImport', 'admin.upstream.prepareExport', 'admin.upstream.cancelCrypto'].includes(
+        method ?? '',
+      )
+    ) {
+      const raw = route.request().postDataJSON();
+      const input = raw['0']?.json ?? raw.json;
+      let value: unknown;
+      if (method === 'admin.upstream.prepareImport') {
+        expect(input).toEqual({ releaseId, containerId, expectedHash });
+        previews++;
+        value = {
+          operationId,
+          targetId,
+          binding: {
+            fileHash: expectedHash,
+            containerHash: 'f'.repeat(64),
+            signerPrimaryFingerprint: ownerKey.fingerprint,
+          },
+          verifiedHash: expectedHash,
+          items: [
+            {
+              analysis: { ...first.analysis, titleRu: 'Проверенный анализ QA' },
+              previous: {
+                analysis: first.analysis,
+                analysisRevision: 1,
+                decision: latestDecision.decision,
+                decisionRevision: latestDecision.revision,
+              },
+            },
+          ],
+        };
+      } else if (method === 'admin.upstream.prepareExport') {
+        expect(input).toEqual({ releaseId });
+        exports++;
+        value = {
+          operationId,
+          targetId,
+          fileHash: expectedHash,
+          recipient: ownerKey.encryptionFingerprint,
+          releaseId,
+          releaseRevision: 1,
+        };
+      } else {
+        expect(input).toEqual({ operationId });
+        cancels++;
+        value = { cancelled: true };
+      }
+      const result = { result: { data: { json: value } } };
+      await route.fulfill({ status: 200, json: url.searchParams.get('batch') === '1' ? [result] : result });
+      return;
+    }
+    // Never simulate a successful protected write or passkey proof.
+    expect(
+      procedures.some((name) =>
+        ['admin.upstream.confirmImport', 'admin.upstream.confirmExport', 'admin.upstream.confirmKey'].includes(name),
+      ),
+    ).toBe(false);
+    await route.continue();
+  });
+  await page.goto('/admin/updates', { waitUntil: 'domcontentloaded' });
+  const section = page.getByTestId('owner-updates-page');
+  const keys = page.getByTestId('upstream-crypto-keys');
+  await expect(keys.getByText('Ключ BillOK', { exact: true })).toBeVisible();
+  const week = section.getByRole('button', { name: '01.01.2000 — 07.01.2000', exact: true });
+  await week.click();
+  const card = section.getByTestId('upstream-analysis-card');
+  await expect(card).toHaveCount(1);
+  const exportButton = section.getByRole('button', { name: 'Выгрузить решения (.gpg)', exact: true });
+  await expect(exportButton).toBeEnabled();
+  const votes = ['accepted', 'rejected', 'deferred', 'pending'] as const;
+  const runLabel = 'Мобильная проверка ' + Date.now();
+  const screenWidths = [320, 360, 393, 412, 430, 480, 600, 720];
+  for (const [i, width] of screenWidths.entries()) {
+    await page.setViewportSize({ width, height: 300 });
+    await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+    await auditMobileViewport(page, width, 'Обновления: включённое представление');
+    await auditMobileTarget(keys.getByRole('button', { name: 'Скачать открытый ключ BillOK' }), width, 'Открытый ключ');
+    const edit = card.getByRole('button', { name: 'Изменить решение' });
+    await auditMobileTarget(edit, width, 'Изменить решение');
+    await edit.click();
+    const vote = votes[i % votes.length]!;
+    const comment = runLabel + ' · ' + width + ' CSS px';
+    await card.getByLabel('Новое решение').selectOption(vote);
+    await card.getByLabel('Комментарий', { exact: true }).fill(comment);
+    const save = card.getByRole('button', { name: 'Подтвердить решение' });
+    await auditMobileViewport(page, width, 'Редактирование решения');
+    await auditMobileTarget(save, width, 'Подтвердить решение');
+    await save.click();
+    // A controlled textarea also exposes its defaultValue as text.
+    // Wait for the newly committed card revision, not the edit buffer.
+    const committedRevision = baseRevision + i + 1;
+    await expect(card).toHaveAttribute('data-decision-revision', String(committedRevision));
+    await expect(card.getByLabel('Комментарий', { exact: true })).toHaveCount(0);
+    await expect(card.getByTestId('upstream-saved-comment')).toHaveText(comment);
+    await expect
+      .poll(async () => {
+        const current = await trpcResult(await trpcQuery(page.request, 'admin.upstream.release', { releaseId }));
+        latestDecision = current.cards[0].decision;
+        return latestDecision;
+      })
+      .toMatchObject({ decision: vote, comment, revision: baseRevision + i + 1 });
+    const historyResponse = await trpcResult(await trpcQuery(page.request, 'admin.upstream.history', { cardId }));
+    expect(historyResponse.items[0]).toMatchObject({ revision: committedRevision, value: vote, comment });
+    const historyButton = card.getByRole('button', { name: 'История решений' });
+    await expect(historyButton).toHaveAttribute('aria-expanded', 'false');
+    await historyButton.click();
+    await expect(historyButton).toHaveAttribute('aria-expanded', 'true');
+    const historyPanel = card.getByTestId('upstream-decision-history');
+    const event = historyPanel
+      .getByTestId('upstream-history-event')
+      .and(historyPanel.locator('[data-revision="' + committedRevision + '"]'));
+    await expect(event.getByText('Комментарий:', { exact: false })).toContainText(comment);
+    await auditMobileViewport(page, width, 'История голосования');
+    await historyButton.click();
+    await expect(historyPanel).toHaveCount(0);
+    // The enabled crypto presentation covers long filenames and hashes.
+    await section.getByLabel('Входящий контейнер .gpg').selectOption(containerId);
+    await section.getByLabel('SHA-256 исходного анализа из доверенного диалога').fill(expectedHash);
+    const check = section.getByRole('button', { name: 'Проверить контейнер', exact: true });
+    await auditMobileTarget(check, width, 'Проверка контейнера');
+    await check.click();
+    await expect(section.getByText('Проверенный анализ: 1 карточек')).toBeVisible();
+    await section.getByText('Проверенный анализ QA', { exact: true }).click();
+    await auditMobileViewport(page, width, 'Предпросмотр импорта');
+    await auditMobileTarget(
+      section.getByRole('button', { name: 'Импортировать с подтверждением Passkey' }),
+      width,
+      'Подтверждение импорта',
+    );
+    // Clicking only starts the asynchronous cancellation. The panel closes
+    // after the response; require each cancellation before starting another operation.
+    const cancelOperation = section.getByRole('button', { name: 'Отменить операцию', exact: true });
+    await cancelOperation.click();
+    await expect(cancelOperation).toHaveCount(0);
+    expect(cancels).toBe(2 * i + 1);
+    await expect(exportButton).toBeEnabled();
+    await auditMobileTarget(exportButton, width, 'Выгрузка решений');
+    await exportButton.click();
+    await expect(section.getByText('Подготовлен снимок решений')).toBeVisible();
+    await auditMobileViewport(page, width, 'Предпросмотр экспорта');
+    await auditMobileTarget(
+      section.getByRole('button', { name: 'Подписать и выгрузить с Passkey' }),
+      width,
+      'Подтверждение экспорта',
+    );
+    await cancelOperation.click();
+    await expect(cancelOperation).toHaveCount(0);
+    expect(cancels).toBe(2 * i + 2);
+    await expect(exportButton).toBeEnabled();
+  }
+  expect({ previews, exports, cancels }).toEqual({ previews: 8, exports: 8, cancels: 16 });
+  const history = await trpcResult(await trpcQuery(page.request, 'admin.upstream.history', { cardId }));
+  expect(history.items.slice(0, 8).map((item: { revision: number }) => item.revision)).toEqual(
+    Array.from({ length: 8 }, (_, i) => baseRevision + 8 - i),
+  );
+});

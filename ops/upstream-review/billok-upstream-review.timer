@@ -1,0 +1,11 @@
+[Unit]
+Description=Еженедельная проверка ShareTab для BillOK (суббота, 08:00 МСК)
+
+[Timer]
+OnCalendar=Sat *-*-* 05:00:00 UTC
+Persistent=true
+AccuracySec=1min
+Unit=billok-upstream-review.service
+
+[Install]
+WantedBy=timers.target

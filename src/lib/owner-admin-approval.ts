@@ -4,7 +4,8 @@ import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/brow
 export type OwnerUserAction = 'USER_SUSPEND' | 'USER_UNSUSPEND' | 'USER_DELETE';
 export type OwnerInviteAction = 'SYSTEM_INVITE_CREATE' | 'SYSTEM_INVITE_REVOKE';
 export type OwnerSettingAction = 'REGISTRATION_MODE_UPDATE' | 'OWNER_SETTING_UPDATE';
-export type OwnerSensitiveAdminAction = 'IMPERSONATE' | 'ADMIN_EXPORT';
+export type OwnerSensitiveAdminAction =
+  'IMPERSONATE' | 'ADMIN_EXPORT' | 'UPSTREAM_KEY_CHANGE' | 'UPSTREAM_IMPORT' | 'UPSTREAM_EXPORT';
 export type OwnerPrivilegedAction =
   OwnerUserAction | OwnerInviteAction | OwnerSettingAction | OwnerSensitiveAdminAction;
 

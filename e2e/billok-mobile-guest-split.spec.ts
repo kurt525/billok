@@ -1173,7 +1173,34 @@ test('Issue 2.14 / 2.20.3: guest unknown and known original portions, real mobil
     await ensureReceiptTab(alicePage, 'items');
     await alicePage.getByTestId('dish-parts-open-0').click();
     await expect(aliceInput).toHaveValue('3', { timeout: 15_000 });
-    for (const width of [320, 360, 430, 480, 600, 720]) {
+    const otherInput = alicePage.getByTestId('dish-parts-input-0-1');
+    await expect(otherInput).toHaveValue('5');
+    await aliceInput.fill('2');
+    const remoteUpdate = await trpcMutation(second.request, 'guest.setMyItemParts', {
+      token,
+      personId: boris.personId,
+      personToken: boris.personToken,
+      itemIndex: 0,
+      parts: 6,
+    });
+    expect(remoteUpdate.ok(), await remoteUpdate.text()).toBe(true);
+    await expect(otherInput).toHaveValue('6', { timeout: 15_000 });
+    await expect(aliceInput).toHaveValue('2');
+    // Untouched field reflects the concurrent write; it is not included
+    // in the local save. Restore the remote value for the existing flow.
+    const remoteRestore = await trpcMutation(second.request, 'guest.setMyItemParts', {
+      token,
+      personId: boris.personId,
+      personToken: boris.personToken,
+      itemIndex: 0,
+      parts: 5,
+    });
+    expect(remoteRestore.ok(), await remoteRestore.text()).toBe(true);
+    await expect(otherInput).toHaveValue('5', { timeout: 15_000 });
+    await expect(aliceInput).toHaveValue('2');
+    await aliceInput.fill('3');
+    await expect(alicePage.getByTestId('dish-parts-save-0')).toBeDisabled();
+    for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
       await alicePage.setViewportSize({ width, height: 520 });
       await aliceInput.scrollIntoViewIfNeeded();
       const bounds = await aliceInput.boundingBox();

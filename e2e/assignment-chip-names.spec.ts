@@ -17,6 +17,7 @@ async function signIn(page: Page) {
 // sticky header or fixed claim-actions. This helper scrolls only; the
 // following touch/click is still subject to normal pointer hit-testing.
 async function revealMobileTouchTarget(control: Locator) {
+  await expect(control).toBeVisible();
   const bounds = await control.evaluate((node) => {
     const element = node as HTMLElement;
     const headerBottom = document.querySelector('header')?.getBoundingClientRect().bottom ?? 0;
