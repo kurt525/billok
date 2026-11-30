@@ -110,7 +110,9 @@ export async function readIncomingContainer(id: string, dir = INBOX_PATH, policy
     )
       throw new Error('INBOX_CHANGED');
     const bytes = buffer.subarray(0, offset);
-    return { bytes, containerHash: createHash('sha256').update(bytes).digest('hex') };
+    const identity = { name: selected.label, dev: before.dev, ino: before.ino, size: before.size };
+    if (![identity.dev, identity.ino, identity.size].every(Number.isSafeInteger)) throw new Error('INBOX_IDENTITY');
+    return { bytes, containerHash: createHash('sha256').update(bytes).digest('hex'), identity };
   } finally {
     await fd.close();
   }

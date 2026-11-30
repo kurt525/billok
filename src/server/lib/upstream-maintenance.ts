@@ -13,6 +13,7 @@ import {
   lockUpdates,
 } from './upstream-storage';
 import { readActiveGeneration } from './upstream-generation';
+import { cleanupConsumedInbox } from './upstream-inbox-cleanup';
 
 const LEASE_MS = 5 * 60_000;
 type Env = Record<string, string | undefined>;
@@ -103,6 +104,7 @@ export function startUpstreamMaintenance(db: PrismaClient, env: Env = process.en
     try {
       await initializeUpstreamStorage(db);
       await expireUpstreamExchange(db);
+      await cleanupConsumedInbox(db).catch(() => logger.warn('upstream.inbox_cleanup_failed'));
       if (uid !== undefined) {
         try {
           if (!/^\d{1,10}$/u.test(uid)) throw new Error('SNAPSHOT_UID');

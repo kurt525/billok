@@ -3,7 +3,7 @@
 import { expect, it, vi } from 'vitest';
 import { createHash, generateKeyPairSync, randomBytes, sign as signBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -76,7 +76,8 @@ import { cryptoSocket } from '../src/server/lib/upstream-crypto-protocol';
 import { inspectPublicKey } from '../src/server/lib/upstream-key-material';
 import { signEncryptEnvelope, decryptVerifiedEnvelope } from '../src/server/lib/upstream-openpgp';
 import { encodeUpstreamEnvelope } from '../src/server/lib/upstream-envelope';
-import { listIncomingPackages } from '../src/server/lib/upstream-inbox';
+import { listIncomingPackages, readIncomingContainer } from '../src/server/lib/upstream-inbox';
+import { cleanupConsumedInbox } from '../src/server/lib/upstream-inbox-cleanup';
 import {
   applyDiscoverySnapshot,
   issueUpstreamRequest,
@@ -123,7 +124,8 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
   const root = await mkdtemp(join(tmpdir(), 'billok-qa-flow-'));
   const homes = ['owner', 'server', 'sign', 'decrypt', 'inspect'].map((v) => join(root, v));
   const [ownerHome, serverHome, signHome, decryptHome, inspectHome] = homes as [string, string, string, string, string];
-  qa.incoming = join(root, 'incoming');
+  const inboxRoot = join(root, 'inbox');
+  qa.incoming = join(inboxRoot, 'incoming');
   qa.sockets = join(root, 'ipc');
   qa.lease = join(root, 'exchange.lock');
   await writeFile(qa.lease, '', { mode: 0o644 });
@@ -156,7 +158,11 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
   let db: PrismaClient | undefined;
   let running = false;
   try {
-    for (const dir of [...homes, qa.incoming, socketDir, qa.sockets]) await mkdir(dir, { mode: 0o700 });
+    await mkdir(inboxRoot, { mode: 0o700 });
+    for (const dir of [...homes, qa.incoming, join(inboxRoot, 'quarantine'), socketDir, qa.sockets])
+      await mkdir(dir, { mode: 0o700 });
+    await chmod(qa.incoming, 0o2750);
+    await writeFile(join(inboxRoot, 'cleanup.lock'), '', { mode: 0o600 });
     await pg.initialise();
     await pg.start();
     running = true;
@@ -589,6 +595,38 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       messageKey: 'upstreamAlreadyImported',
     });
     console.log('FLOW_IMPORT_IMMUTABLE_REPLAY=PASS');
+    vi.stubEnv('BILLOK_UPSTREAM_INBOX_CLEANUP_ENABLED', '1');
+    const cleanupIo = {
+      list: () => listIncomingPackages(qa.incoming, { directoryUid: process.getuid!(), fileUid: process.getuid!() }),
+      read: readIncomingContainer,
+      remove: async (identity: Awaited<ReturnType<typeof readIncomingContainer>>['identity'], hash: string) => {
+        const answer = execFileSync(
+          'python3',
+          [
+            '-B',
+            '-c',
+            'import json,os,sys; from pathlib import Path; sys.path.insert(0,"scripts/ops"); from upstream_inbox_cleanup import Inbox,parse_request; print("OK" if Inbox(Path(sys.argv[1]),os.getuid()).cleanup(parse_request(sys.stdin.read())) else "SKIP")',
+            inboxRoot,
+          ],
+          { input: JSON.stringify({ ...identity, hash }), timeout: 5000 },
+        )
+          .toString()
+          .trim();
+        return answer === 'OK';
+      },
+    };
+    // Same filename with different bytes must not be deleted even though
+    // this request was accepted earlier. Replay of exact bytes is removed.
+    await writeFile(p.file, Buffer.from('new unaccepted content'));
+    await cleanupConsumedInbox(store, p.id, cleanupIo);
+    expect((await readFile(p.file)).toString()).toBe('new unaccepted content');
+    await writeFile(p.file, p.cipher);
+    await cleanupConsumedInbox(store, p.id, cleanupIo);
+    await expect(readFile(p.file)).rejects.toMatchObject({ code: 'ENOENT' });
+    await cleanupConsumedInbox(store, p.id, cleanupIo);
+    expect(await store.upstreamCryptoExchangeEvent.count({ where: { kind: 'import' } })).toBe(1);
+    vi.stubEnv('BILLOK_UPSTREAM_INBOX_CLEANUP_ENABLED', '0');
+    console.log('FLOW_COMMITTED_INBOX_CLEANUP=PASS');
     const cardId = decisionCardId(day, [sha]);
     await updateUpstreamDecision(store, owner.id, {
       cardId,

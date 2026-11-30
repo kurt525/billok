@@ -1,0 +1,55 @@
+# Подключать только после приёмки host mount/служб и миграций.
+# Не включается базовым docker-compose.yml.
+services:
+  billok:
+    environment:
+      BILLOK_UPSTREAM_SNAPSHOT_UID: ${BILLOK_UPSTREAM_SNAPSHOT_UID:?required}
+      BILLOK_UPSTREAM_CRYPTO_ENABLED: "1"
+      BILLOK_UPSTREAM_INBOX_ENABLED: "1"
+      BILLOK_UPSTREAM_INBOX_CLEANUP_ENABLED: "1"
+      BILLOK_UPSTREAM_INBOX_DIR_UID: "0"
+      BILLOK_UPSTREAM_INBOX_UID: "0"
+      BILLOK_UPSTREAM_GROUPS: "${BILLOK_UPSTREAM_SNAPSHOT_GID:?required},${BILLOK_UPSTREAM_CRYPTO_GID:?required},${BILLOK_UPSTREAM_INBOX_GID:?required}"
+    volumes:
+      - type: bind
+        source: /var/lib/billok-upstream-exchange
+        target: /run/billok-upstream
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /var/lib/billok-crypto-control
+        target: /run/billok-upstream-generation
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/billok-crypto-inspect
+        target: /run/billok-crypto-inspect
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/billok-crypto-sign
+        target: /run/billok-crypto-sign
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/billok-crypto-decrypt
+        target: /run/billok-crypto-decrypt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /var/lib/billok-import/incoming
+        target: /run/billok-import/incoming
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/billok-inbox-cleanup
+        target: /run/billok-inbox-cleanup
+        read_only: true
+        bind:
+          create_host_path: false

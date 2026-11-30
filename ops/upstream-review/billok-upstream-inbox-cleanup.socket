@@ -1,0 +1,15 @@
+[Unit]
+Description=BillOK: локальный сокет очистки принятого контейнера
+Requires=billok-upstream-inbox-init.service
+After=billok-upstream-inbox-init.service
+BindsTo=var-lib-billok\x2dimport.mount
+[Socket]
+ListenStream=/run/billok-inbox-cleanup/cleanup.sock
+SocketUser=root
+SocketGroup=billok-import-read
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+MaxConnections=4
+[Install]
+WantedBy=sockets.target

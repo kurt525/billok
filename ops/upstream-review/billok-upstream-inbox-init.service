@@ -1,0 +1,22 @@
+[Unit]
+DefaultDependencies=no
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+Description=BillOK: инициализация входящей очереди
+Requires=var-lib-billok\x2dimport.mount
+After=var-lib-billok\x2dimport.mount
+BindsTo=var-lib-billok\x2dimport.mount
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+ExecStart=/usr/bin/install -d -o root -g billok-import-read -m 2750 /var/lib/billok-import/incoming
+ExecStart=/usr/bin/install -d -o root -g root -m 0700 /var/lib/billok-import/quarantine
+ExecStart=/usr/bin/touch /var/lib/billok-import/cleanup.lock
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/billok-import
+
+[Install]
+WantedBy=sysinit.target

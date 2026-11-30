@@ -75,6 +75,24 @@ class ContainerIsolationTests(unittest.TestCase):
         mounts={m["target"]:m["source"] for m in app["volumes"]}
         self.assertEqual(mounts["/app/uploads"], "uploads")
         self.assertNotIn("/var/lib/postgresql/data", mounts)
+    def test_upstream_overlay_only_mounts_readonly_exchange(self):
+        env = dict(os.environ, BILLOK_UPSTREAM_SNAPSHOT_UID="995",
+                   BILLOK_UPSTREAM_SNAPSHOT_GID="984", BILLOK_UPSTREAM_CRYPTO_GID="983",
+                   BILLOK_UPSTREAM_INBOX_GID="982")
+        c = json.loads(subprocess.run(["docker", "compose", "-f", str(ROOT/"docker/docker-compose.yml"),
+            "-f", str(ROOT/"docker/docker-compose.upstream.yml"), "config", "--format", "json"],
+            env=env, capture_output=True, text=True, check=True, timeout=15).stdout)
+        app = c["services"]["billok"]
+        self.assertEqual(app["environment"]["BILLOK_UPSTREAM_GROUPS"], "984,983,982")
+        self.assertEqual(app["environment"]["BILLOK_UPSTREAM_INBOX_UID"], "0")
+        mounts = [m for m in app["volumes"] if m["target"].startswith("/run/") and m["target"] != "/run/billok-secrets"]
+        self.assertEqual(len(mounts), 7)
+        self.assertTrue(all(m["read_only"] and m["bind"]["create_host_path"] is False for m in mounts))
+        self.assertNotIn("/run/billokcryptovault", [m["source"] for m in mounts])
+        self.assertEqual(app["ports"][0]["host_ip"], "127.0.0.1")
+        entry = (ROOT/"docker/entrypoint.sh").read_text()
+        self.assertIn('--groups="$BILLOK_UPSTREAM_GROUPS" --no-new-privs', entry)
+
     def test_runtime_cannot_create_embedded_pg(self):
         df=(ROOT/"docker/Dockerfile").read_text()
         entry=(ROOT/"docker/entrypoint.sh").read_text()

@@ -8,6 +8,8 @@ import { callCryptoWorker, cryptoEnabled } from './upstream-crypto-client';
 import { publicKeySchema, CRYPTO_KEY_MAX, CRYPTO_PAYLOAD_MAX } from './upstream-crypto-protocol';
 import { encodeUpstreamEnvelope, EXPORT_MAX_BYTES } from './upstream-envelope';
 import { readIncomingContainer } from './upstream-inbox';
+import { cleanupConsumedInbox } from './upstream-inbox-cleanup';
+import { logger } from './logger';
 import { validateAnalysisFile, ANALYSIS_MAX_BYTES, isAnalysisReleaseId } from './upstream-analysis-contract';
 import {
   commitVerifiedUpstreamAnalysisInTransaction,
@@ -61,6 +63,7 @@ const importMetadata = z.strictObject({
   binding: bindingSchema,
   serverKey: publicKeySchema,
   ownerKey: publicKeySchema,
+  inboxId: digest,
 });
 const exportMetadata = z.strictObject({ fileHash: digest, serverKey: publicKeySchema, ownerKey: publicKeySchema });
 function reject(condition: unknown): asserts condition {
@@ -567,7 +570,7 @@ export async function prepareAnalysisImport(
         actor,
         'import',
         current.revision,
-        { binding, serverKey: server, ownerKey: key },
+        { binding, serverKey: server, ownerKey: key, inboxId: containerId },
         container.bytes,
         { id: releaseId, revision: request.releaseRevision },
         false,
@@ -601,7 +604,7 @@ export async function prepareAnalysisImport(
 }
 export async function confirmAnalysisImport(db: PrismaClient, actor: Actor, id: string, token: string) {
   enabled();
-  return withGenerationLease(() =>
+  const completed = await withGenerationLease(() =>
     db.$transaction(async (tx) => {
       await lockUpdatesOwner(tx, actor.ownerId);
       const op = await findOperation(tx, actor, id, 'import');
@@ -664,9 +667,11 @@ export async function confirmAnalysisImport(db: PrismaClient, actor: Actor, id: 
 
       await tx.upstreamCryptoOperation.delete({ where: { id } });
       reject(keyMatchesGeneration(server, await requireActiveGeneration()));
-      return result;
+      return { result, inboxId: meta.inboxId };
     }, options),
   );
+  await cleanupConsumedInbox(db, completed.inboxId).catch(() => logger.warn('upstream.inbox_cleanup_failed'));
+  return completed.result;
 }
 export async function prepareDecisionExport(db: PrismaClient, actor: Actor, releaseId: string) {
   enabled();
