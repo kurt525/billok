@@ -15,8 +15,8 @@ export function isAnalysisReleaseId(value: string) {
   const date = new Date(value + 'T00:00:00Z');
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value && date.getUTCDay() === 6;
 }
-export const RECOMMENDATIONS = ['implemented', 'excluded', 'candidate', 'analyze'] as const;
-export type Recommendation = (typeof RECOMMENDATIONS)[number];
+export { RECOMMENDATIONS, type Recommendation } from '@/lib/upstream-recommendations';
+import { RECOMMENDATIONS, type Recommendation } from '@/lib/upstream-recommendations';
 
 export class AnalysisImportError extends Error {
   constructor(public readonly code: 'SIZE' | 'HASH' | 'FORMAT' | 'REQUEST' | 'REVISION' | 'SHA_SET') {

@@ -144,7 +144,7 @@ async function main() {
       recommendation: 'candidate',
       recommendationReasonRu: 'Проверка',
     };
-    async function packageFor(req: typeof request, titleRu: string) {
+    async function packageFor(req: typeof request, titleRu: string, recommendation = 'candidate') {
       const current = await db.upstreamRelease.findUniqueOrThrow({ where: { id: day } });
       const json = encode({
         schemaVersion: 1,
@@ -152,7 +152,7 @@ async function main() {
         requestId: req.requestId,
         releaseId: day,
         billokSha,
-        items: [{ ...card, titleRu }],
+        items: [{ ...card, titleRu, recommendation }],
       });
       const hash = digest(json);
       const binding = {
@@ -235,12 +235,47 @@ async function main() {
     assert.equal(await db.upstreamAnalysisRevision.count(), 2);
     assert.deepEqual(await db.upstreamDecision.findUniqueOrThrow({ where: { cardId } }), saved);
     assert.equal(await db.upstreamDecisionEvent.count(), 1);
+    stage = 'recommendation_race';
+    const excludedRequest = await issueUpstreamRequest(db, owner.id, day, billokSha);
+    const excluded = await packageFor(excludedRequest, 'Неприменимо', 'excluded');
+    const race = await Promise.allSettled([
+      commitVerifiedUpstreamAnalysis(db, excluded),
+      updateUpstreamDecision(db, owner.id, {
+        ...decision,
+        expectedRevision: 1,
+        expectedAnalysisRevision: 2,
+        decision: 'deferred',
+        comment: 'Одновременный голос',
+      }),
+    ]);
+    assert.equal(race.filter((row) => row.status === 'fulfilled').length, 1);
+    // If the vote won, its release revision invalidates the concurrent import.
+    // Retry via a new request and keep the actually committed vote.
+    if (race[0]?.status === 'rejected') {
+      const retryRequest = await issueUpstreamRequest(db, owner.id, day, billokSha);
+      await commitVerifiedUpstreamAnalysis(db, await packageFor(retryRequest, 'Неприменимо', 'excluded'));
+    }
+    const afterRace = await db.upstreamDecision.findUniqueOrThrow({ where: { cardId } });
+    assert.equal(await db.upstreamAnalysisRevision.count(), 3);
+    const historyCount = await db.upstreamDecisionEvent.count();
+    await assert.rejects(
+      updateUpstreamDecision(db, owner.id, {
+        ...decision,
+        expectedRevision: afterRace.revision,
+        expectedAnalysisRevision: 3,
+        decision: 'accepted',
+        comment: 'Запрещённый голос',
+      }),
+    );
+    assert.deepEqual(await db.upstreamDecision.findUniqueOrThrow({ where: { cardId } }), afterRace);
+    assert.equal(await db.upstreamDecisionEvent.count(), historyCount);
     stage = 'export';
     const exported = await exportUpstreamRelease(db, owner.id, day);
     const parsed = JSON.parse(exported);
-    assert.equal(parsed.items[0].decision, saved.value);
-    assert.equal(parsed.items[0].analysisRevision, 2);
-    assert.equal(parsed.items[0].decisionRevision, 1);
+    assert.equal(parsed.items[0].decision, afterRace.value);
+    assert.equal(parsed.items[0].analysisRevision, 3);
+    assert.equal(parsed.items[0].recommendation, 'excluded');
+    assert.equal(parsed.items[0].decisionRevision, afterRace.revision);
     assert.ok(!exported.includes(owner.id));
     assert.ok(!exported.includes(owner.email));
     await assert.rejects(exportUpstreamRelease(db, ordinary.id, day));

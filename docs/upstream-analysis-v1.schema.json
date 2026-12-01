@@ -105,7 +105,7 @@
           },
           "recommendation": {
             "type": "string",
-            "enum": ["implemented", "excluded", "candidate", "analyze"]
+            "enum": ["implemented", "excluded", "candidate", "analyze", "recommend_adopt"]
           },
           "recommendationReasonRu": {
             "type": "string",

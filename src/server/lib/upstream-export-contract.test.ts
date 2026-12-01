@@ -34,6 +34,34 @@ describe('контракт снимка для подписывающей слу
   it('принимает только снимок текущего формата с корректным идентификатором группы', () => {
     expect(validateDecisionSnapshot(encode(snapshot())).items[0]?.cardId).toBe(decisionCardId('initial', [sha]));
   });
+  it('экспортирует все пять рекомендаций и прежний голос информационной карточки', () => {
+    const valid = snapshot();
+    const recommendations = ['recommend_adopt', 'candidate', 'analyze', 'excluded', 'implemented'] as const;
+    const items = recommendations.map((recommendation, i) => {
+      const upstreamShas = [String(i + 1).repeat(40)];
+      return {
+        ...valid.items[0],
+        upstreamShas,
+        cardId: decisionCardId('initial', upstreamShas),
+        recommendation,
+        ...(i === 3
+          ? {
+              decision: 'accepted',
+              decisionRevision: 1,
+              comment: 'Прежнее решение',
+              decisionChangedAt: now.toISOString(),
+            }
+          : {}),
+      };
+    });
+    const parsed = validateDecisionSnapshot(encode({ ...valid, items }));
+    expect(parsed.items).toMatchObject(items);
+    expect(parsed.items[0]?.decision).toBe('pending');
+    expect(parsed.items[3]?.decision).toBe('accepted');
+    expect(() =>
+      validateDecisionSnapshot(encode({ ...valid, items: [{ ...items[0], recommendation: 'auto_accept' }] })),
+    ).toThrow();
+  });
   it('отказывает при неизвестных полях, повторе ключа, подмене группы, ревизии или периода', () => {
     const valid = snapshot();
     expect(() => validateDecisionSnapshot(encode({ ...valid, command: 'test' }))).toThrow();
