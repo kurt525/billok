@@ -139,11 +139,9 @@ export const upstreamRouter = createTRPCRouter({
       confirmKeyChange(ctx.db, await cryptoActor(ctx), input.operationId, input.approvalToken),
     ),
   prepareImport: adminProcedure
-    .input(
-      z.strictObject({ releaseId: z.string().refine(isAnalysisReleaseId), containerId: cardId, expectedHash: cardId }),
-    )
+    .input(z.strictObject({ releaseId: z.string().refine(isAnalysisReleaseId), containerId: cardId }))
     .mutation(async ({ ctx, input }) =>
-      prepareAnalysisImport(ctx.db, await cryptoActor(ctx), input.releaseId, input.containerId, input.expectedHash),
+      prepareAnalysisImport(ctx.db, await cryptoActor(ctx), input.releaseId, input.containerId),
     ),
   confirmImport: adminProcedure
     .input(confirmation)

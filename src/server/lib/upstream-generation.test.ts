@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   GENERATION_SECONDS,
   parseGeneration,
+  parseBootObservation,
   sameGeneration,
   keyMatchesGeneration,
   type ActiveGeneration,
@@ -50,6 +51,31 @@ describe('активное поколение BillOK', () => {
     expect(() =>
       parseGeneration(encode(state), '22222222-2222-2222-2222-222222222222', state.activatedAt * 1000, 1000),
     ).toThrow();
+  });
+  it('различает первое наблюдение, восстановление после reboot и последующую ротацию', () => {
+    const record = (restored: boolean, value = state) =>
+      Buffer.from(JSON.stringify({ restored, state: JSON.parse(encode(value).toString()) }) + '\n');
+    expect(parseBootObservation(record(false), state)).toBeNull();
+    expect(parseBootObservation(record(true), state)).toEqual(state);
+    const later = {
+      ...state,
+      generation: '4'.repeat(40),
+      activatedAt: state.activatedAt + 1,
+      expiresAt: state.expiresAt + 1,
+      activatedBootMs: 2000,
+      expiresBootMs: state.expiresBootMs + 1000,
+    };
+    expect(parseBootObservation(record(true), later)).toEqual(state);
+    expect(parseBootObservation(record(true), { ...state, bootId: '22222222-2222-2222-2222-222222222222' })).toBeNull();
+    expect(parseBootObservation(record(true, later), state)).toBeNull();
+    expect(parseBootObservation(record(true, { ...state, expiresAt: state.expiresAt + 1 }), state)).toBeNull();
+    expect(
+      parseBootObservation(
+        Buffer.from(record(true).toString().replace('"restored":true', '"restored":false,"restored":true')),
+        state,
+      ),
+    ).toBeNull();
+    expect(parseBootObservation(Buffer.alloc(4097), state)).toBeNull();
   });
   it('не смешивает состояние и ключи разных поколений', () => {
     const key = {

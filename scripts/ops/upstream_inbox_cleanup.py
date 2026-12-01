@@ -18,9 +18,13 @@ MAX_BYTES = 4 * 1024 * 1024
 MAX_FILES = 80
 PART_TTL = 86400
 FILE_TTL = 7 * 86400
-NAME = re.compile(r"[a-zA-Z0-9_-]{1,80}\.gpg(?:\.part)?")
+NAME = re.compile(r"[A-Za-zÀ-ÖØ-öø-ʯЀ-ҁҊ-ԯᲀ-ᲈᴀ-ᴥᴫᵢ-ᵥᵫ-ᵷᵹ-ᶚḀ-ỿₐ-ₜↄⱠ-ⱼⱾ-ⱿꙀ-ꙮꙿ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꟊꟐ-ꟑꟓꟕ-ꟙꟵ-ꟷꟺ-ꟿꬰ-ꭚꭠ-ꭤꭦ-ꭨﬀ-ﬆ𝼀-𝼞𝼥-𝼪𞁑-𞁪0-9_ ()-][A-Za-zÀ-ÖØ-öø-ʯЀ-ҁҊ-ԯᲀ-ᲈᴀ-ᴥᴫᵢ-ᵥᵫ-ᵷᵹ-ᶚḀ-ỿₐ-ₜↄⱠ-ⱼⱾ-ⱿꙀ-ꙮꙿ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꟊꟐ-ꟑꟓꟕ-ꟙꟵ-ꟷꟺ-ꟿꬰ-ꭚꭠ-ꭤꭦ-ꭨﬀ-ﬆ𝼀-𝼞𝼥-𝼪𞁑-𞁪0-9_. ()-]*\.gpg(?:\.part)?")
 HASH = re.compile(r"[a-f0-9]{64}")
-QNAME = re.compile(r"[a-f0-9]{32}--([a-zA-Z0-9_-]{1,80}\.gpg(?:\.part)?)")
+QNAME = re.compile(r"[a-f0-9]{32}--(.+)")
+
+def valid_name(name):
+    return (isinstance(name, str) and not name.startswith(" ") and NAME.fullmatch(name) is not None
+            and len(os.fsencode(name)) <= 200)
 LIBC = ctypes.CDLL(None, use_errno=True)
 
 
@@ -73,7 +77,7 @@ class Inbox:
                 os.close(fd)
 
     def remove(self, incoming, quarantine, device, name, request=None, now=None):
-        if not NAME.fullmatch(name):
+        if not valid_name(name):
             return False
         try:
             flags = os.O_RDONLY if request is not None else os.O_PATH
@@ -150,7 +154,7 @@ class Inbox:
             # assuming that a file in quarantine was approved for deletion.
             for q in sorted(os.listdir(quarantine))[:MAX_FILES]:
                 match = QNAME.fullmatch(q)
-                if not match:
+                if not match or not valid_name(match[1]):
                     continue
                 try:
                     info = os.stat(q, dir_fd=quarantine, follow_symlinks=False)
@@ -179,7 +183,7 @@ def parse_request(data):
     obj = json.loads(data, object_pairs_hook=pairs)
     if not isinstance(obj, dict) or set(obj) != {"name", "hash", "dev", "ino", "size"}:
         raise ValueError("REQUEST")
-    if not isinstance(obj["name"], str) or not NAME.fullmatch(obj["name"]) or not obj["name"].endswith(".gpg"):
+    if not valid_name(obj["name"]) or not obj["name"].endswith(".gpg"):
         raise ValueError("NAME")
     if not isinstance(obj["hash"], str) or not HASH.fullmatch(obj["hash"]):
         raise ValueError("HASH")

@@ -5,7 +5,12 @@ import { join } from 'node:path';
 export const INBOX_PATH = '/run/billok-import/incoming';
 export const MAX_INBOX_FILES = 80;
 export const MAX_CONTAINER_BYTES = 4 * 1024 * 1024;
-const NAME = /^[a-zA-Z0-9_-]{1,80}\.gpg$/u;
+const NAME =
+  /^[A-Za-zÀ-ÖØ-öø-ʯЀ-ҁҊ-ԯᲀ-ᲈᴀ-ᴥᴫᵢ-ᵥᵫ-ᵷᵹ-ᶚḀ-ỿₐ-ₜↄⱠ-ⱼⱾ-ⱿꙀ-ꙮꙿ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꟊꟐ-ꟑꟓꟕ-ꟙꟵ-ꟷꟺ-ꟿꬰ-ꭚꭠ-ꭤꭦ-ꭨﬀ-ﬆ𝼀-𝼞𝼥-𝼪𞁑-𞁪0-9_ ()-][A-Za-zÀ-ÖØ-öø-ʯЀ-ҁҊ-ԯᲀ-ᲈᴀ-ᴥᴫᵢ-ᵥᵫ-ᵷᵹ-ᶚḀ-ỿₐ-ₜↄⱠ-ⱼⱾ-ⱿꙀ-ꙮꙿ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꟊꟐ-ꟑꟓꟕ-ꟙꟵ-ꟷꟺ-ꟿꬰ-ꭚꭠ-ꭤꭦ-ꭨﬀ-ﬆ𝼀-𝼞𝼥-𝼪𞁑-𞁪0-9_. ()-]*\.gpg(?![\s\S])/u;
+export function isIncomingContainerName(name: string) {
+  // 200 bytes including extension; delivery instructions also bound temporary .part names.
+  return Buffer.byteLength(name, 'utf8') <= 200 && NAME.test(name) && !name.startsWith(' ');
+}
 const identifier = (name: string) =>
   createHash('sha256')
     .update('billok-inbox-gpg:' + name)
@@ -38,20 +43,30 @@ async function scan(dir: string, policy: InboxPolicy) {
   )
     throw new Error('INBOX_DIRECTORY');
   const rows: (InboxPackage & { dev: number; ino: number; ctimeMs: number; mtimeMs: number })[] = [];
-  const entries = await opendir(dir);
+  // Latin-1 round trip preserves every raw directory-entry byte, including
+  // invalid UTF-8. Never resolve a lossy replacement-character filename.
+  const entries = await opendir(dir, { encoding: 'latin1' });
   let count = 0;
   let total = 0;
   for await (const entry of entries) {
     if (++count > MAX_INBOX_FILES) throw new Error('INBOX_COUNT');
-    const stat = await lstat(join(dir, entry.name));
+    const raw = Buffer.from(entry.name, 'latin1');
+    const stat = await lstat(Buffer.concat([Buffer.from(dir + '/'), raw]));
     if (!stat.isFile() || stat.nlink !== 1) continue;
     total += stat.size;
     if (total > MAX_INBOX_FILES * MAX_CONTAINER_BYTES) throw new Error('INBOX_CAPACITY');
-    if (!NAME.test(entry.name) || !safeFile(stat, policy.fileUid) || stat.size < 1 || stat.size > MAX_CONTAINER_BYTES)
+    const name = raw.toString('utf8');
+    if (
+      !Buffer.from(name, 'utf8').equals(raw) ||
+      !isIncomingContainerName(name) ||
+      !safeFile(stat, policy.fileUid) ||
+      stat.size < 1 ||
+      stat.size > MAX_CONTAINER_BYTES
+    )
       continue;
     rows.push({
-      id: identifier(entry.name),
-      label: entry.name,
+      id: identifier(name),
+      label: name,
       bytes: stat.size,
       dev: stat.dev,
       ino: stat.ino,

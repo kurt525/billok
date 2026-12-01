@@ -131,15 +131,32 @@ export function CryptoKeysPanel({ data, refresh }: { data: Outputs['keys'] | und
             >
               Скачать открытый ключ BillOK
             </Button>
+            {data.bootRestoredAt && (
+              <p role="status" className="text-sm break-words">
+                <strong>Обмен восстановлен после загрузки VPS:</strong>{' '}
+                {new Date(data.bootRestoredAt * 1000).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' })} МСК.
+              </p>
+            )}
             <p className="text-sm">
-              После каждой ротации скачайте новый открытый ключ BillOK и сверьте полный отпечаток по независимому
-              доверенному каналу.
+              После каждой ротации или загрузки VPS скачайте действующий открытый ключ BillOK, независимо сверьте полные
+              отпечатки в Kleopatra и заново сформируйте незавершённые запросы и контейнеры. Повторная регистрация
+              действующего личного ключа и Passkey не требуется.
             </p>
           </>
         ) : (
           <p role="status" className="text-sm">
-            <strong>Обмен заблокирован:</strong> серверный ключ не активен или службы недоступны. После ротации создайте
-            новый запрос и зашифруйте файл действующим ключом.
+            <strong>Обмен заблокирован:</strong>{' '}
+            {data.generation?.status === 'blocked'
+              ? {
+                  initial: 'Ожидается создание комплекта.',
+                  rotating: 'Подготавливается новый комплект.',
+                  disabled: 'Обмен аварийно отключён.',
+                  failed: 'Создание или проверка комплекта не удались. Ожидается повторная попытка.',
+                  invalid_state: 'Публичное состояние поколения недействительно. Ожидается восстановление.',
+                  expired: 'Срок действия комплекта истёк.',
+                }[data.generation.reason]
+              : 'Действующий комплект или криптографические службы недоступны.'}{' '}
+            После восстановления создайте новый запрос и зашифруйте файл действующим ключом.
           </p>
         )}
       </div>
@@ -382,15 +399,18 @@ function DeliveryInstructions({ serverInboxPath }: { serverInboxPath: string }) 
       <ol className="list-decimal space-y-1 pl-5 break-words">
         <li>
           Используйте существующее SFTP-подключение к VPS. Передайте один подписанный и зашифрованный бинарный контейнер
-          (не более 4 МиБ), например под именем <code className="break-all">analysis.gpg.part</code>.
+          (не более 4 МиБ) с выбранным безопасным именем, например{' '}
+          <code className="break-all">Анализ 01.12.2026.json.gpg.part</code>. Полное имя вместе с суффиксом — до 200
+          байт UTF-8.
         </li>
         <li>
-          После завершения передачи установите права <code>0640</code> и переименуйте файл в{' '}
-          <code className="break-all">analysis.gpg</code> без перезаписи существующего файла.
+          После завершения передачи установите права <code>0640</code> и удалите только конечный суффикс{' '}
+          <code>.part</code>, без перезаписи существующего файла. Разрешены кириллица, латиница, цифры, пробелы, точки,
+          дефисы, подчёркивания и круглые скобки; скрытые имена запрещены.
         </li>
         <li>
-          Обновите список входящих контейнеров, выберите готовый файл, укажите SHA-256 исходного анализа и после
-          проверки подтвердите импорт через Passkey.
+          Обновите список входящих контейнеров, выберите готовый файл и нажмите «Проверить контейнер». SHA-256
+          проверяется автоматически. После проверки подтвердите импорт через Passkey.
         </li>
       </ol>
       <p>
@@ -425,7 +445,6 @@ export function ProtectedExchange({
     confirmExport = trpc.admin.upstream.confirmExport.useMutation();
   const cancel = trpc.admin.upstream.cancelCrypto.useMutation();
   const [selected, setSelected] = useState('');
-  const [expected, setExpected] = useState('');
   const [preview, setPreview] = useState<Outputs['prepareImport'] | null>(null);
   const [exportPreview, setExportPreview] = useState<Outputs['prepareExport'] | null>(null);
   const previewHeading = useRef<HTMLHeadingElement>(null);
@@ -498,34 +517,13 @@ export function ProtectedExchange({
               </option>
             ))}
           </select>
-          <label className="block text-sm font-semibold" htmlFor={'upstream-hash-' + releaseId}>
-            SHA-256 исходного анализа из доверенного диалога
-          </label>
-          <input
-            id={'upstream-hash-' + releaseId}
-            className={field}
-            value={expected}
-            maxLength={64}
-            onChange={(e) => setExpected(e.target.value.toLowerCase())}
-            disabled={busy || !ready}
-            autoComplete="off"
-            spellCheck={false}
-          />
           <Button
             className={actionButton}
             variant="outline"
-            disabled={
-              !ready ||
-              busy ||
-              inboxRefreshing ||
-              !inbox.some((item) => item.id === selected) ||
-              !/^[a-f0-9]{64}$/u.test(expected)
-            }
+            disabled={!ready || busy || inboxRefreshing || !inbox.some((item) => item.id === selected)}
             onClick={() =>
               void run(async () => {
-                setPreview(
-                  await prepareImport.mutateAsync({ releaseId, containerId: selected, expectedHash: expected }),
-                );
+                setPreview(await prepareImport.mutateAsync({ releaseId, containerId: selected }));
               })
             }
           >
@@ -622,7 +620,6 @@ export function ProtectedExchange({
                 await confirmImport.mutateAsync({ operationId: preview.operationId, approvalToken });
                 setPreview(null);
                 setSelected('');
-                setExpected('');
                 setSuccess('Проверенный анализ импортирован.');
                 refresh();
               })

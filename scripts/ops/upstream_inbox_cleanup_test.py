@@ -42,12 +42,12 @@ class Tests(unittest.TestCase):
         self.assertEqual(p.read_bytes(), b"NEW")
 
     def test_race_at_rename(self):
-        p, r = self.packet()
+        p, r = self.packet("Анализ (1).json.gpg")
         original = c.move
         def race(src, name, dst, target):
-            if name == "test.gpg":
+            if name == "Анализ (1).json.gpg":
                 p.rename(self.incoming / "saved.gpg")
-                self.packet(data=b"replacement")
+                self.packet("Анализ (1).json.gpg", data=b"replacement")
             return original(src, name, dst, target)
         with patch.object(c, "move", side_effect=race):
             self.assertFalse(self.box.cleanup(r))
@@ -63,6 +63,27 @@ class Tests(unittest.TestCase):
         p.symlink_to(self.root / "cleanup.lock")
         self.assertFalse(self.box.cleanup(r))
         self.assertFalse(self.box.cleanup(dict(r, name="../cleanup.lock")))
+
+    def test_unicode_names_and_byte_limit(self):
+        for name in ("Анализ 01.12.2026 (первый).json.gpg", "Étude-Ї_Ё.gpg",
+                     "a"*196 + ".gpg", "я"*98 + ".gpg"):
+            self.assertTrue(c.valid_name(name))
+            p, request = self.packet(name)
+            self.assertTrue(self.box.cleanup(request))
+            self.assertFalse(p.exists())
+        for name in (".hidden.gpg", " .hidden.gpg", "a.gpg\n", "a\t.gpg",
+                     "a\u202e.gpg", "я"*99 + ".gpg", "a"*197 + ".gpg",
+                     "a📁.gpg", "x.GPG", "../test.gpg", "a/b.gpg", "a\\b.gpg",
+                     "a\x00.gpg", "x\udcff.gpg"):
+            self.assertFalse(c.valid_name(name))
+        p, _ = self.packet("Анализ.json.gpg.part")
+        q = self.root / "quarantine" / ("a"*32 + "--" + p.name)
+        p.rename(q)
+        self.assertEqual(self.box.sweep(now=q.stat().st_ctime + 10), 0)
+        self.assertTrue(p.exists())
+        self.assertFalse(q.exists())
+        self.assertEqual(self.box.sweep(now=p.stat().st_ctime + c.PART_TTL + 1), 1)
+        self.assertFalse(p.exists())
 
     def test_expiry_and_crash_recovery(self):
         p, r = self.packet()

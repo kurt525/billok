@@ -21,6 +21,7 @@ const qa = vi.hoisted(() => ({
   sockets: '',
   lease: '',
   snapshot: '',
+  bootObservation: '',
   generation: null as import('../src/server/lib/upstream-generation').ActiveGeneration | null,
   workers: {} as Record<CryptoRole, (input: unknown) => Promise<WorkerResponse>>,
 }));
@@ -49,6 +50,10 @@ vi.mock('../src/server/lib/upstream-generation', async (original) => {
     ...real,
     readGenerationState: async () => qa.generation,
     readActiveGeneration: async () => qa.generation,
+    readBootObservation: async (current: import('../src/server/lib/upstream-generation').ActiveGeneration) => {
+      const bytes = await readFile(qa.bootObservation).catch(() => null);
+      return bytes ? real.parseBootObservation(bytes, current) : null;
+    },
     requireActiveGeneration: async () => {
       if (!qa.generation) throw new Error('CRYPTO_GENERATION_UNAVAILABLE');
       return qa.generation;
@@ -92,7 +97,11 @@ import {
   updateUpstreamDecision,
 } from '../src/server/lib/upstream-storage';
 import { parseDiscoverySnapshot, addDays, moscowWeek } from '../src/server/lib/upstream-snapshot';
-import { expireUpstreamExchange } from '../src/server/lib/upstream-maintenance';
+import {
+  expireUpstreamExchange,
+  enqueueBootRecoveryNotice,
+  deliverUpstreamNotice,
+} from '../src/server/lib/upstream-maintenance';
 import {
   prepareKeyRegistration,
   confirmKeyChange,
@@ -136,6 +145,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
   qa.sockets = join(root, 'ipc');
   qa.lease = join(root, 'exchange.lock');
   qa.snapshot = join(root, 'snapshot.json');
+  qa.bootObservation = join(root, 'boot-recovery.json');
   await writeFile(qa.lease, '', { mode: 0o644 });
   const servers: Server[] = [];
   const socketDir = join(root, 'pgsock');
@@ -411,6 +421,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       activatedBootMs: 0,
       expiresBootMs: (expires - activated) * 1000,
     };
+    expect(await enqueueBootRecoveryNotice(store)).toBeNull();
     const register = async () => {
       const reg = await prepareKeyRegistration(store, actor, b64(ownerArmor));
       const plaintext = gpg(ownerHome, ['--decrypt'], Buffer.from(reg.challenge, 'base64'));
@@ -629,12 +640,12 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       ).find((row) => row.label === name + '.gpg')!.id;
       return { id, file, bytes, cipher, sha: hash(bytes), requestId: req.requestId };
     }
-    const p = await packet('first', 'Первичный анализ');
+    const p = await packet('Анализ 01.12.2026 (первый).json', 'Первичный анализ');
     const beforeRejected = await store.upstreamAnalysisRequest.count({ where: { consumedAt: { not: null } } });
     const badInput = { releaseId: day, containerId: p.id, expectedHash: '0'.repeat(64) };
     await expect(caller.admin.upstream.prepareImport(badInput)).rejects.toThrow();
     await expect(
-      ordinaryCaller.admin.upstream.prepareImport({ ...badInput, expectedHash: p.sha }),
+      ordinaryCaller.admin.upstream.prepareImport({ releaseId: day, containerId: p.id }),
     ).rejects.toMatchObject({ code: 'FORBIDDEN' });
     const denied = await store.securityEvent.findMany({
       where: { action: 'admin.upstream.prepareImport', outcome: 'DENIED' },
@@ -664,14 +675,50 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
         ),
         { mode: 0o600 },
       );
-      await expect(prepareAnalysisImport(store, actor, day, p.id, hash(bad))).rejects.toThrow();
+      await expect(prepareAnalysisImport(store, actor, day, p.id)).rejects.toThrow();
+      expect(await store.upstreamCryptoOperation.count()).toBe(0);
+      expect(await store.upstreamAnalysisRequest.count({ where: { consumedAt: { not: null } } })).toBe(beforeRejected);
+    }
+    // A trusted owner signature is not sufficient if the signed envelope
+    // itself has an absent or incorrect checksum. Build these negative
+    // fixtures with raw GnuPG, bypassing only the *test sender* codec.
+    const envelopeText = encodeUpstreamEnvelope(p.bytes, 'analysis').toString();
+    for (const invalid of [
+      envelopeText.replace('"sha256":"' + p.sha + '"', '"sha256":"' + '0'.repeat(64) + '"'),
+      envelopeText.replace('"sha256":"' + p.sha + '",', ''),
+    ]) {
+      expect(invalid).not.toBe(envelopeText);
+      const cipher = gpg(
+        ownerHome,
+        [
+          '--trust-model',
+          'always',
+          '--local-user',
+          own.signingFingerprint + '!',
+          '--recipient',
+          srv.encryptionFingerprint + '!',
+          '--cipher-algo',
+          'AES256',
+          '--digest-algo',
+          'SHA256',
+          '--compress-algo',
+          'none',
+          '--sign',
+          '--encrypt',
+          '--output',
+          '-',
+        ],
+        Buffer.from(invalid),
+      );
+      await writeFile(p.file, cipher, { mode: 0o600 });
+      await expect(prepareAnalysisImport(store, actor, day, p.id)).rejects.toThrow();
       expect(await store.upstreamCryptoOperation.count()).toBe(0);
       expect(await store.upstreamAnalysisRequest.count({ where: { consumedAt: { not: null } } })).toBe(beforeRejected);
     }
     await writeFile(p.file, p.cipher, { mode: 0o600 });
-    console.log('FLOW_INVALID_SIGNED_ANALYSIS=PASS');
+    console.log('FLOW_INVALID_SIGNED_ANALYSIS_AND_CHECKSUM=PASS');
 
-    const preview = await prepareAnalysisImport(store, actor, day, p.id, p.sha);
+    const preview = await caller.admin.upstream.prepareImport({ releaseId: day, containerId: p.id });
     expect(preview.verifiedHash).toBe(p.sha);
     expect(
       await validateUpstreamApprovalTarget(
@@ -728,7 +775,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     expect(attempts.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
     expect(await store.upstreamCryptoExchangeEvent.count({ where: { kind: 'import' } })).toBe(1);
     await writeFile(p.file, p.cipher);
-    await expect(prepareAnalysisImport(store, actor, day, p.id, p.sha)).rejects.toMatchObject({
+    await expect(prepareAnalysisImport(store, actor, day, p.id)).rejects.toMatchObject({
       messageKey: 'upstreamAlreadyImported',
     });
     console.log('FLOW_IMPORT_IMMUTABLE_REPLAY=PASS');
@@ -801,7 +848,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     await expect(confirmDecisionExport(store, actor, stale.operationId, staleToken)).rejects.toThrow();
     await cancelCryptoOperation(store, actor, stale.operationId);
     const p2 = await packet('second', 'Обновлённый анализ');
-    const preview2 = await prepareAnalysisImport(store, actor, day, p2.id, p2.sha);
+    const preview2 = await prepareAnalysisImport(store, actor, day, p2.id);
     expect(preview2.items[0]?.previous?.decision).toBe('deferred');
     await confirmAnalysisImport(
       store,
@@ -919,6 +966,19 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     const oldPacket = await packet('old-generation', 'Старый запрос');
     const oldExport = await prepareDecisionExport(store, actor, day);
     const oldProof = await approve('UPSTREAM_EXPORT', oldExport.targetId);
+    // Drain the pre-existing weekly notice through the actual queue with
+    // test-only SMTP transport, never an external mailbox or credentials.
+    const smtpEnv = {
+      ...env,
+      EMAIL_SERVER_HOST: 'mail.hosting.reg.ru',
+      EMAIL_SERVER_PORT: '465',
+      EMAIL_SERVER_USER: 'noreply@billok.ru',
+      EMAIL_SERVER_PASSWORD: 'qa-only',
+    };
+    const mail = vi.fn().mockResolvedValue(undefined);
+    expect(await deliverUpstreamNotice(store, smtpEnv, new Date(Date.now() + 1000), mail)).toBe(true);
+    expect(await store.upstreamNotice.count({ where: { deliveredAt: null } })).toBe(0);
+    mail.mockClear();
     const permanentHistory = await store.upstreamDecisionEvent.count();
     const importedCount = await store.upstreamAnalysisRequest.count({ where: { consumedAt: { not: null } } });
     qa.generation = null;
@@ -968,7 +1028,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       end = Date.parse(next.expiresAt!) / 1000;
     qa.generation = {
       schemaVersion: 1,
-      bootId: '11111111-1111-1111-1111-111111111111',
+      bootId: '22222222-2222-2222-2222-222222222222',
       status: 'active',
       reason: 'ready',
       generation: next.fingerprint,
@@ -979,8 +1039,61 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       activatedBootMs: 1000,
       expiresBootMs: 1000 + (end - start) * 1000,
     };
+    const bootRecord = Buffer.from(
+      JSON.stringify({
+        restored: true,
+        state: Object.fromEntries(Object.entries(qa.generation).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
+      }) + '\n',
+    );
+    await writeFile(qa.bootObservation, bootRecord, { mode: 0o644 });
+    const goodDecrypt = qa.workers.decrypt;
+    const beforeNotices = await store.upstreamNotice.count();
+    qa.workers.decrypt = async () => {
+      throw new Error('QA_ROLE_OFFLINE');
+    };
+    await expect(enqueueBootRecoveryNotice(store)).rejects.toThrow();
+    expect(await store.upstreamNotice.count()).toBe(beforeNotices);
+    expect((await listCryptoKeys(store, owner.id)).bootRestoredAt).toBeNull();
+    qa.workers.decrypt = goodDecrypt;
+    const bootKeyPanel = await listCryptoKeys(store, owner.id);
+    expect(bootKeyPanel.server?.fingerprint).toBe(next.fingerprint);
+    expect(bootKeyPanel.bootRestoredAt).toBe(start);
+    const noticeAttempts = await Promise.allSettled([
+      enqueueBootRecoveryNotice(store),
+      enqueueBootRecoveryNotice(store),
+    ]);
+    const ids = noticeAttempts.flatMap((result) =>
+      result.status === 'fulfilled' && result.value ? [result.value] : [],
+    );
+    expect(ids).toHaveLength(1);
+    const bootNoticeId = ids[0]!;
+    expect(await enqueueBootRecoveryNotice(store)).toBeNull();
+    expect(await store.upstreamNotice.count()).toBe(beforeNotices + 1);
+    const initialNotice = await store.upstreamNotice.findUniqueOrThrow({ where: { id: bootNoticeId } });
+    expect(initialNotice.ownerId).toBe(owner.id);
+    expect(initialNotice.deliveredAt).toBeNull();
+    expect(initialNotice.text).toContain('После перезагрузки VPS');
+    mail.mockRejectedValueOnce(new Error('QA_SMTP_OFFLINE'));
+    expect(await deliverUpstreamNotice(store, smtpEnv, new Date(Date.now() + 1000), mail)).toBe(false);
+    const retryNotice = await store.upstreamNotice.findUniqueOrThrow({ where: { id: bootNoticeId } });
+    expect(retryNotice.attempts).toBe(1);
+    expect(retryNotice.deliveredAt).toBeNull();
+    expect(retryNotice.leaseId).toBeNull();
+    expect(await enqueueBootRecoveryNotice(store)).toBeNull();
     expect((await listCryptoKeys(store, owner.id)).server?.fingerprint).toBe(next.fingerprint);
-    await expect(prepareAnalysisImport(store, actor, day, oldPacket.id, oldPacket.sha)).rejects.toThrow();
+    expect(await deliverUpstreamNotice(store, smtpEnv, new Date(retryNotice.nextAttemptAt.getTime() + 1), mail)).toBe(
+      true,
+    );
+    expect(mail).toHaveBeenCalledTimes(2);
+    expect(mail.mock.calls[1]?.[0]).toMatchObject({
+      to: owner.email,
+      message: { subject: initialNotice.subject, text: initialNotice.text },
+    });
+    expect((await store.upstreamNotice.findUniqueOrThrow({ where: { id: bootNoticeId } })).deliveredAt).not.toBeNull();
+    expect(await enqueueBootRecoveryNotice(store)).toBeNull();
+    expect(await store.upstreamNotice.count()).toBe(beforeNotices + 1);
+    console.log('FLOW_BOOT_NOTICE_IDEMPOTENT_RETRY=PASS');
+    await expect(prepareAnalysisImport(store, actor, day, oldPacket.id)).rejects.toThrow();
     // Even re-encryption of the old request under the NEW public key
     // must not revive an expired request from the previous generation.
     await writeFile(
@@ -994,9 +1107,9 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       ),
       { mode: 0o600 },
     );
-    await expect(prepareAnalysisImport(store, actor, day, oldPacket.id, oldPacket.sha)).rejects.toThrow();
+    await expect(prepareAnalysisImport(store, actor, day, oldPacket.id)).rejects.toThrow();
     const freshPacket = await packet('new-generation', 'Новый анализ', next);
-    const freshPreview = await prepareAnalysisImport(store, actor, day, freshPacket.id, freshPacket.sha);
+    const freshPreview = await prepareAnalysisImport(store, actor, day, freshPacket.id);
     await confirmAnalysisImport(
       store,
       actor,
