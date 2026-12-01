@@ -600,7 +600,12 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       primaryFingerprint: key.fingerprint,
       keyFingerprint: kind === 'sign' ? key.signingFingerprint : key.encryptionFingerprint,
     });
-    async function packet(name: string, title: string, receiver = srv) {
+    async function packet(
+      name: string,
+      title: string,
+      receiver = srv,
+      recommendation: 'candidate' | 'recommend_adopt' | 'excluded' | 'implemented' = 'candidate',
+    ) {
       const req = await issueUpstreamRequest(store, owner.id, day, qa.build, new Date(), qa.generation!);
       const bytes = Buffer.from(
         JSON.stringify({
@@ -620,7 +625,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
               risksRu: '-',
               componentsRu: '-',
               migrationRu: '-',
-              recommendation: 'candidate',
+              recommendation,
               recommendationReasonRu: 'Проверка',
             },
           ],
@@ -847,7 +852,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     });
     await expect(confirmDecisionExport(store, actor, stale.operationId, staleToken)).rejects.toThrow();
     await cancelCryptoOperation(store, actor, stale.operationId);
-    const p2 = await packet('second', 'Обновлённый анализ');
+    const p2 = await packet('second', 'Обновлённый анализ', srv, 'recommend_adopt');
     const preview2 = await prepareAnalysisImport(store, actor, day, p2.id);
     expect(preview2.items[0]?.previous?.decision).toBe('deferred');
     await confirmAnalysisImport(
@@ -902,6 +907,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       decision: 'deferred',
       decisionRevision: 2,
       analysisRevision: 2,
+      recommendation: 'recommend_adopt',
     });
     await expect(confirmDecisionExport(store, actor, output.operationId, exportToken)).rejects.toThrow();
     console.log('FLOW_VOTE_REIMPORT_EXPORT=PASS');
@@ -1141,6 +1147,100 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     expect(await store.upstreamCryptoOperation.count()).toBe(0);
     console.log('FLOW_REAL_ROTATION_CLEANUP_REIMPORT_REEXPORT=PASS');
 
+    // TASK-BILLOK-017: real import, transactional vote rejection and protected
+    // export after both information-only classifications. No automatic task,
+    // fabricated vote, destructive reclassification or revision reset.
+    await updateUpstreamDecision(store, owner.id, {
+      cardId,
+      expectedRevision: 5,
+      expectedAnalysisRevision: 3,
+      decision: 'accepted',
+      comment: 'Историческое решение',
+      acknowledgeLinkedTask: false,
+    });
+    await store.upstreamCard.update({
+      where: { id: cardId },
+      data: {
+        implementationState: 'task_created',
+        linkedTask: 'TASK-BILLOK-999',
+        linkedPullRequest: 999,
+      },
+    });
+    const historicalDecision = await store.upstreamDecision.findUniqueOrThrow({ where: { cardId } });
+    const historicalEvents = await store.upstreamDecisionEvent.count();
+    let analysisRevision = 3;
+    for (const recommendation of ['excluded', 'implemented', 'recommend_adopt'] as const) {
+      const packetFile = await packet('review-' + recommendation, 'Уточнённая рекомендация', next, recommendation);
+      const reviewPreview = await prepareAnalysisImport(store, actor, day, packetFile.id);
+      expect(reviewPreview.items[0]?.previous?.decision).toBe('accepted');
+      await confirmAnalysisImport(
+        store,
+        actor,
+        reviewPreview.operationId,
+        await approve('UPSTREAM_IMPORT', reviewPreview.targetId),
+      );
+      analysisRevision++;
+      const review = await caller.admin.upstream.release({ releaseId: day });
+      expect(review.cards).toHaveLength(1);
+      expect(review.cards[0]).toMatchObject({
+        analysisRevision,
+        analysis: { recommendation },
+        decision: { decision: 'accepted', revision: 6, comment: 'Историческое решение' },
+        implementationState: 'task_created',
+        linkedTask: 'TASK-BILLOK-999',
+        linkedPullRequest: 999,
+      });
+      if (recommendation !== 'recommend_adopt') {
+        await expect(
+          caller.admin.upstream.decision({
+            cardId,
+            expectedRevision: 6,
+            expectedAnalysisRevision: analysisRevision,
+            decision: 'rejected',
+            comment: 'Новый голос запрещён',
+            acknowledgeLinkedTask: true,
+          }),
+        ).rejects.toMatchObject({ code: 'CONFLICT' });
+      }
+      expect(await store.upstreamDecision.findUniqueOrThrow({ where: { cardId } })).toEqual(historicalDecision);
+      expect(await store.upstreamDecisionEvent.count()).toBe(historicalEvents);
+      const prepared = await prepareDecisionExport(store, actor, day);
+      const exported = await confirmDecisionExport(
+        store,
+        actor,
+        prepared.operationId,
+        await approve('UPSTREAM_EXPORT', prepared.targetId),
+      );
+      const plain = await decryptVerifiedEnvelope(
+        ownerHome,
+        Buffer.from(exported.data, 'base64'),
+        identity(next, 'sign'),
+        identity(own, 'decrypt'),
+        'decisions',
+      );
+      expect(JSON.parse(plain.payload.toString()).items[0]).toMatchObject({
+        recommendation,
+        analysisRevision,
+        decision: 'accepted',
+        decisionRevision: 6,
+        comment: 'Историческое решение',
+        linkedTask: 'TASK-BILLOK-999',
+        linkedPullRequest: 999,
+      });
+    }
+    // A caller with a stale revision must not vote after an analysis change.
+    await expect(
+      caller.admin.upstream.decision({
+        cardId,
+        expectedRevision: 6,
+        expectedAnalysisRevision: 3,
+        decision: 'rejected',
+        comment: 'Старая вкладка',
+        acknowledgeLinkedTask: true,
+      }),
+    ).rejects.toMatchObject({ code: 'CONFLICT' });
+    console.log('FLOW_RECOMMENDATION_RECLASSIFY_EXPORT=PASS');
+
     const pending = await prepareDecisionExport(store, actor, day);
     const pendingToken = await approve('UPSTREAM_EXPORT', pending.targetId);
     const disable = await prepareKeyDisable(store, actor);
@@ -1154,7 +1254,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     expect((await listCryptoKeys(store, owner.id)).keys[0]?.status).toBe('revoked');
     await expect(prepareKeyRegistration(store, actor, b64(ownerArmor))).rejects.toThrow();
     await expect(prepareDecisionExport(store, actor, day)).rejects.toThrow();
-    expect(await store.upstreamCryptoExchangeEvent.count()).toBe(8);
+    expect(await store.upstreamCryptoExchangeEvent.count()).toBe(14);
     expect((await store.passkeyCredential.findUniqueOrThrow({ where: { id: credential.id } })).signCount).toBe(
       BigInt(counter),
     );

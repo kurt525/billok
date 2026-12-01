@@ -129,6 +129,13 @@ describe('недельные решения владельца', () => {
       decision: change(initialDecision(), decision),
     }));
     expect(decisionTotals(rows)).toEqual({ pending: 1, accepted: 1, rejected: 1, deferred: 1 });
+    expect(
+      decisionTotals([
+        ...rows,
+        { ...row, analysis: { ...row.analysis, recommendation: 'excluded' } },
+        { ...row, analysis: { ...row.analysis, recommendation: 'implemented' }, decision: change() },
+      ]),
+    ).toEqual({ pending: 1, accepted: 1, rejected: 1, deferred: 1 });
     const first = exportDecisions(release, rows, context.now);
     expect(JSON.parse(first).items.map((item: { decision: string }) => item.decision)).toEqual(statuses);
     expect(first).not.toContain(context.ownerId);

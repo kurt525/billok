@@ -3320,3 +3320,144 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
     Array.from({ length: 8 }, (_, i) => baseRevision + 8 - i),
   );
 });
+
+// The authorized endpoint provides the base QA row. Only the presentation
+// fixture is expanded; transaction/cryptography are tested with real DB/GnuPG.
+test('TASK-BILLOK-017: пять рекомендаций, фильтры, контраст и история на восьми ширинах', async ({ page }) => {
+  test.setTimeout(180_000);
+  await signInAsOwnerAdmin(page);
+  const releaseId = '2000-01-01';
+  const base = await trpcResult(await trpcQuery(page.request, 'admin.upstream.release', { releaseId }));
+  expect(base.cards).toHaveLength(1);
+  const categories = ['recommend_adopt', 'candidate', 'analyze', 'excluded', 'implemented'] as const;
+  const labels = [
+    'Рекомендую принять',
+    'Возможное внедрение',
+    'Требуется дополнительный анализ',
+    'Неприменимо',
+    'Уже реализовано',
+  ];
+  const colors = ['green', 'blue', 'amber', 'slate', 'zinc'];
+  const cards = categories.map((recommendation, i) => ({
+    ...base.cards[0],
+    id: String(i + 1).repeat(64),
+    analysisRevision: 2,
+    previousRecommendation: i === 1 ? 'implemented' : i === 3 ? 'candidate' : null,
+    decisionAnalysisRevision: i === 1 || i === 3 ? 1 : null,
+    decision: {
+      decision: i === 1 || i === 3 ? 'accepted' : 'pending',
+      revision: i === 1 || i === 3 ? 1 : 0,
+      comment: i === 3 ? 'Исторический комментарий' : '-',
+      history: [],
+    },
+    analysis: {
+      ...base.cards[0].analysis,
+      recommendation,
+      upstreamShas: [String(i + 1).repeat(40)],
+      titleRu: 'Проверка рекомендации ' + labels[i],
+      recommendationReasonRu: 'Обоснование рекомендации для BillOK',
+      evidenceRu: 'Доказательство наличия или неприменимости',
+    },
+  }));
+  await page.addInitScript(() => localStorage.setItem('theme', 'system'));
+  await page.route('**/api/trpc/**', async (route) => {
+    const names = new URL(route.request().url()).pathname.split('/api/trpc/')[1]?.split(',') ?? [];
+    if (route.request().method() !== 'GET' || !names.includes('admin.upstream.release')) return route.continue();
+    const response = await route.fetch();
+    const json = await response.json();
+    const entries = Array.isArray(json) ? json : [json];
+    const row = entries[names.indexOf('admin.upstream.release')];
+    expect(row?.result?.data?.json?.releaseId).toBe(releaseId);
+    row.result.data.json.cards = cards;
+    await route.fulfill({ response, json });
+  });
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.goto('/admin/updates', { waitUntil: 'domcontentloaded' });
+  const panel = page.getByTestId('owner-updates-page');
+  await panel.getByRole('button', { name: '01.01.2000 — 07.01.2000', exact: true }).click();
+  const filter = panel.locator('#filter-' + releaseId);
+  const rows = panel.getByTestId('upstream-analysis-card');
+  const indicators = panel.getByTestId('upstream-recommendation');
+  await expect(filter).toHaveValue('reviewable');
+  await expect(rows).toHaveCount(3);
+  await expect(panel.getByTestId('upstream-review-summary')).toContainText('Анализ готов: 5.');
+  await expect(panel.getByTestId('upstream-review-summary')).toContainText('Неприменимо: 1. Уже реализовано: 1.');
+  await expect(panel.getByTestId('upstream-review-summary')).toContainText('Потенциально новые: 3. На решение: 2.');
+  await expect(panel.getByTestId('upstream-decision-summary')).toContainText('Принято: 1');
+  await expect(rows.first().getByTestId('upstream-owner-decision')).toHaveText('Решение владельца: Решение не принято');
+  await expect(rows.nth(1).getByTestId('upstream-recommendation-change')).toContainText(
+    'Имеется ранее принятое решение',
+  );
+  await filter.selectOption('pending');
+  await expect(rows).toHaveCount(2);
+  await expect(rows.getByRole('button', { name: 'Изменить решение' })).toHaveCount(2);
+  await filter.selectOption('excluded');
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toContainText('Решение владельца не требуется');
+  await expect(rows).toContainText('Прежнее решение владельца: Принять');
+  await expect(rows.getByTestId('upstream-saved-comment')).toHaveText('Исторический комментарий');
+  await expect(rows).toContainText('Доказательство наличия или неприменимости');
+  await expect(rows.getByRole('button', { name: 'Изменить решение' })).toHaveCount(0);
+  await expect(rows.getByRole('button', { name: 'История решений' })).toBeVisible();
+  await filter.selectOption('implemented');
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toContainText('Решение владельца не требуется');
+  await expect(rows.getByTestId('upstream-owner-decision')).toHaveCount(0);
+  await expect(rows.getByRole('button', { name: 'Изменить решение' })).toHaveCount(0);
+  await filter.selectOption('all');
+  await expect(rows).toHaveCount(5);
+  await expect(rows.getByRole('button', { name: 'Изменить решение' })).toHaveCount(3);
+  for (const [i, recommendation] of categories.entries()) {
+    const indicator = indicators.nth(i);
+    await expect(indicator).toHaveAttribute('data-recommendation', recommendation);
+    await expect(indicator).toContainText(labels[i]!);
+    await expect(indicator).toContainText('Рекомендация ChatGPT');
+    await expect(indicator).toHaveClass(new RegExp('bg-' + colors[i] + '-100'));
+    await expect(indicator).toHaveCSS('font-weight', '600');
+  }
+  await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+  for (const theme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme: theme });
+    await expect(page.locator('html')).toHaveClass(new RegExp('(?:^|\\s)' + theme + '(?:\\s|$)'));
+    for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
+      await page.setViewportSize({ width, height: 300 });
+      await auditMobileViewport(page, width, 'Рекомендации ' + theme);
+      const measured = await indicators.evaluateAll((elements) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 1;
+        const ctx = canvas.getContext('2d')!;
+        const luminance = (color: string) => {
+          ctx.clearRect(0, 0, 1, 1);
+          ctx.fillStyle = color;
+          ctx.fillRect(0, 0, 1, 1);
+          const rgb = Array.from(ctx.getImageData(0, 0, 1, 1).data)
+            .slice(0, 3)
+            .map((value) => {
+              const v = value / 255;
+              return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+            });
+          return 0.2126 * rgb[0]! + 0.7152 * rgb[1]! + 0.0722 * rgb[2]!;
+        };
+        return elements.map((element) => {
+          const style = getComputedStyle(element);
+          const fg = luminance(style.color);
+          const bg = luminance(style.backgroundColor);
+          const rect = element.getBoundingClientRect();
+          const title = element.previousElementSibling!.getBoundingClientRect();
+          const description = element.nextElementSibling!.getBoundingClientRect();
+          return {
+            contrast: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05),
+            ordered: title.bottom <= rect.top && rect.bottom <= description.top,
+            fits: element.scrollWidth <= element.clientWidth + 1 && rect.left >= -1 && rect.right <= innerWidth + 1,
+          };
+        });
+      });
+      expect(measured).toHaveLength(5);
+      for (const item of measured) {
+        expect(item.contrast).toBeGreaterThanOrEqual(4.5);
+        expect(item.ordered).toBe(true);
+        expect(item.fits).toBe(true);
+      }
+    }
+  }
+});

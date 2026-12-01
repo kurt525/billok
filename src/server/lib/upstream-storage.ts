@@ -3,6 +3,7 @@ import { redeemUpstreamImportApproval, type VerifiedImportBinding } from './upst
 import type { Prisma, PrismaClient } from '@/generated/prisma/client';
 import initialLedger from './upstream-initial-ledger.json';
 import { AppError } from './app-error';
+import { isVotableRecommendation } from '@/lib/upstream-recommendations';
 import { requireOwner } from './owner-access';
 import {
   createAnalysisRequest,
@@ -300,7 +301,7 @@ export async function readRelease(tx: Store, releaseId: string) {
         orderBy: { id: 'asc' },
         include: {
           discoveries: { orderBy: { sha: 'asc' } },
-          analyses: { orderBy: { revision: 'desc' }, take: 1 },
+          analyses: { orderBy: { revision: 'desc' }, take: 2 },
           decision: { include: { history: { orderBy: { revision: 'desc' }, take: 1 } } },
         },
       },
@@ -356,7 +357,15 @@ export async function readRelease(tx: Store, releaseId: string) {
       linkedTask: card.linkedTask ?? '-',
       linkedPullRequest: card.linkedPullRequest,
     };
-    return { id: card.id, ...exportCard };
+    const previous = card.analyses[1];
+    if (previous && !RECOMMENDATIONS.includes(previous.recommendation as AnalysisCard['recommendation']))
+      throw new Error('INVALID_STORED_ANALYSIS');
+    return {
+      id: card.id,
+      ...exportCard,
+      previousRecommendation: previous ? (previous.recommendation as AnalysisCard['recommendation']) : null,
+      decisionAnalysisRevision: decision.history[0]?.analysisRevision ?? null,
+    };
   });
   return {
     releaseId: release.id,
@@ -387,8 +396,15 @@ export async function updateUpstreamDecision(
 ) {
   return db.$transaction(async (tx) => {
     await lockUpdatesOwner(tx, ownerId);
-    const card = await tx.upstreamCard.findUnique({ where: { id: input.cardId }, include: { decision: true } });
+    const card = await tx.upstreamCard.findUnique({
+      where: { id: input.cardId },
+      include: { decision: true, analyses: { orderBy: { revision: 'desc' }, take: 1 } },
+    });
     if (!card?.decision || card.analysisRevision !== input.expectedAnalysisRevision) throw new AppError('CONFLICT');
+    const analysis = card.analyses[0];
+    // Check under the same advisory lock as import, before any vote/history write.
+    if (!analysis || analysis.revision !== card.analysisRevision || !isVotableRecommendation(analysis.recommendation))
+      throw new AppError('CONFLICT');
     const current: DecisionRecord = {
       revision: card.decision.revision,
       decision: card.decision.value,

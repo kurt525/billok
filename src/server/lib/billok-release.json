@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "1.5.0",
-  "taskId": "TASK-BILLOK-018",
-  "taskTitle": "Восстановление криптообмена и упрощение импорта анализа ShareTab",
-  "pullRequest": 53
+  "version": "1.6.0",
+  "taskId": "TASK-BILLOK-017",
+  "taskTitle": "Цветовые рекомендации ChatGPT и отбор новых изменений для голосования",
+  "pullRequest": 54
 }

@@ -5,6 +5,14 @@ import { trpc } from '@/lib/trpc';
 import { Link } from '@/i18n/navigation';
 import { Button } from '@/components/ui/button';
 import { CryptoKeysPanel, ProtectedExchange } from './upstream-crypto-client';
+import { RecommendationIndicator } from './upstream-recommendation';
+import {
+  filterReviewCards,
+  isVotableRecommendation,
+  recommendationLabels,
+  reviewSummary,
+  type ReviewFilter,
+} from '@/lib/upstream-recommendations';
 import type { inferRouterOutputs } from '@trpc/server';
 import type { AppRouter } from '@/server/trpc/router';
 
@@ -16,12 +24,6 @@ const decisions: Record<Decision, string> = {
   accepted: 'Принять',
   rejected: 'Отклонить',
   deferred: 'Отложить',
-};
-const recommendations: Record<Card['analysis']['recommendation'], string> = {
-  implemented: 'Уже реализовано',
-  excluded: 'Неприменимо',
-  candidate: 'Кандидат',
-  analyze: 'Требуется анализ',
 };
 const date = (value: string) => (value === '-' ? value : value.split('-').reverse().join('.'));
 const time = (value: Date | string) => new Date(value).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' }) + ' МСК';
@@ -69,6 +71,8 @@ function DecisionCard({ card, refresh }: { card: Card; refresh: () => Promise<un
   });
   const linked = card.implementationState !== 'not_started';
   const analysis = card.analysis;
+  const votable = isVotableRecommendation(analysis.recommendation);
+  const changedRecommendation = card.previousRecommendation && card.previousRecommendation !== analysis.recommendation;
   return (
     <article
       className="min-w-0 space-y-3 rounded-xl border p-3 break-words"
@@ -76,8 +80,39 @@ function DecisionCard({ card, refresh }: { card: Card; refresh: () => Promise<un
       data-decision-revision={card.decision.revision}
     >
       <h3 className="font-semibold">{analysis.titleRu}</h3>
-      <p className="text-sm">{recommendations[analysis.recommendation]}</p>
+      <RecommendationIndicator recommendation={analysis.recommendation} />
       <p className="whitespace-pre-wrap">{analysis.descriptionRu}</p>
+      {!votable && (
+        <div className="min-w-0 space-y-1 text-sm">
+          <p className="font-semibold">Решение владельца не требуется</p>
+          <p className="whitespace-pre-wrap">{analysis.recommendationReasonRu}</p>
+          <p className="whitespace-pre-wrap">{analysis.evidenceRu}</p>
+          <p className="break-all">Ревизия BillOK: {card.billokSha}</p>
+          {analysis.upstreamShas.map((sha) => (
+            <ExternalCommit key={sha} sha={sha} />
+          ))}
+          {card.upstreamPullRequests.map((pr) => (
+            <a
+              key={pr}
+              className="block text-primary underline"
+              href={'https://github.com/sw-carlos-cristobal/sharetab/pull/' + pr}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              ShareTab PR №{pr}
+            </a>
+          ))}
+        </div>
+      )}
+      {changedRecommendation && (
+        <p data-testid="upstream-recommendation-change" className="text-sm">
+          Рекомендация изменена: {recommendationLabels[card.previousRecommendation!]} →{' '}
+          {recommendationLabels[analysis.recommendation]}. Прежнее решение и история сохранены.
+          {votable &&
+            card.decision.decision !== 'pending' &&
+            ' Имеется ранее принятое решение; новый голос автоматически не выставлен.'}
+        </p>
+      )}
       <details className="min-w-0">
         <summary className="cursor-pointer">Подробный анализ</summary>
         {(
@@ -101,7 +136,14 @@ function DecisionCard({ card, refresh }: { card: Card; refresh: () => Promise<un
           <ExternalCommit key={sha} sha={sha} />
         ))}
       </details>
-      <p className="font-medium">{decisions[card.decision.decision]}</p>
+      {(votable || card.decision.revision > 0) && (
+        <p data-testid="upstream-owner-decision" className="font-medium">
+          {!votable || (card.decisionAnalysisRevision !== null && card.decisionAnalysisRevision < card.analysisRevision)
+            ? 'Прежнее решение владельца: '
+            : 'Решение владельца: '}
+          {decisions[card.decision.decision]}
+        </p>
+      )}
       {card.decision.comment !== '-' && (
         <p data-testid="upstream-saved-comment" className="whitespace-pre-wrap text-sm">
           {card.decision.comment}
@@ -122,84 +164,85 @@ function DecisionCard({ card, refresh }: { card: Card; refresh: () => Promise<un
           PR №{card.linkedPullRequest}
         </a>
       )}
-      {editing ? (
-        <div className="min-w-0 space-y-2">
-          <label className="block text-sm" htmlFor={'decision-' + card.id}>
-            Новое решение
-          </label>
-          <select
-            id={'decision-' + card.id}
-            className="w-full min-w-0 rounded-md border bg-background p-2"
-            value={decision}
-            onChange={(e) => setDecision(e.target.value as Decision)}
-          >
-            {Object.entries(decisions).map(([key, text]) => (
-              <option key={key} value={key}>
-                {text}
-              </option>
-            ))}
-          </select>
-          <label className="block text-sm" htmlFor={'comment-' + card.id}>
-            Комментарий
-          </label>
-          <textarea
-            id={'comment-' + card.id}
-            className="w-full min-w-0 rounded-md border bg-background p-2"
-            rows={3}
-            maxLength={2000}
-            value={comment}
-            onChange={(e) => setComment(e.target.value)}
-          />
-          {linked && decision !== card.decision.decision && (
-            <label className="flex items-start gap-2 text-sm">
-              <input
-                type="checkbox"
-                className="mt-1 shrink-0"
-                checked={ack}
-                onChange={(e) => setAck(e.target.checked)}
-              />
-              Понимаю, что связанная задача не будет отменена автоматически
+      {votable &&
+        (editing ? (
+          <div className="min-w-0 space-y-2">
+            <label className="block text-sm" htmlFor={'decision-' + card.id}>
+              Новое решение
             </label>
-          )}
+            <select
+              id={'decision-' + card.id}
+              className="w-full min-w-0 rounded-md border bg-background p-2"
+              value={decision}
+              onChange={(e) => setDecision(e.target.value as Decision)}
+            >
+              {Object.entries(decisions).map(([key, text]) => (
+                <option key={key} value={key}>
+                  {text}
+                </option>
+              ))}
+            </select>
+            <label className="block text-sm" htmlFor={'comment-' + card.id}>
+              Комментарий
+            </label>
+            <textarea
+              id={'comment-' + card.id}
+              className="w-full min-w-0 rounded-md border bg-background p-2"
+              rows={3}
+              maxLength={2000}
+              value={comment}
+              onChange={(e) => setComment(e.target.value)}
+            />
+            {linked && decision !== card.decision.decision && (
+              <label className="flex items-start gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  className="mt-1 shrink-0"
+                  checked={ack}
+                  onChange={(e) => setAck(e.target.checked)}
+                />
+                Понимаю, что связанная задача не будет отменена автоматически
+              </label>
+            )}
+            <Button
+              className="w-full min-h-11 whitespace-normal"
+              disabled={save.isPending || (linked && decision !== card.decision.decision && !ack)}
+              onClick={() =>
+                save.mutate({
+                  cardId: card.id,
+                  expectedRevision: card.decision.revision,
+                  expectedAnalysisRevision: card.analysisRevision,
+                  decision,
+                  comment,
+                  acknowledgeLinkedTask: ack,
+                })
+              }
+            >
+              Подтвердить решение
+            </Button>
+            <Button variant="outline" className="w-full min-h-11" onClick={() => setEditing(false)}>
+              Отмена
+            </Button>
+            {save.isError && (
+              <p role="alert" className="text-sm text-destructive">
+                Не удалось сохранить решение. Обновите данные и повторите.
+              </p>
+            )}
+          </div>
+        ) : (
           <Button
+            variant="outline"
             className="w-full min-h-11 whitespace-normal"
-            disabled={save.isPending || (linked && decision !== card.decision.decision && !ack)}
-            onClick={() =>
-              save.mutate({
-                cardId: card.id,
-                expectedRevision: card.decision.revision,
-                expectedAnalysisRevision: card.analysisRevision,
-                decision,
-                comment,
-                acknowledgeLinkedTask: ack,
-              })
-            }
+            onClick={() => {
+              setDecision(card.decision.decision);
+              setComment(card.decision.comment === '-' ? '' : card.decision.comment);
+              setAck(false);
+              setEditing(true);
+            }}
           >
-            Подтвердить решение
+            Изменить решение
           </Button>
-          <Button variant="outline" className="w-full min-h-11" onClick={() => setEditing(false)}>
-            Отмена
-          </Button>
-          {save.isError && (
-            <p role="alert" className="text-sm text-destructive">
-              Не удалось сохранить решение. Обновите данные и повторите.
-            </p>
-          )}
-        </div>
-      ) : (
-        <Button
-          variant="outline"
-          className="w-full min-h-11 whitespace-normal"
-          onClick={() => {
-            setDecision(card.decision.decision);
-            setComment(card.decision.comment === '-' ? '' : card.decision.comment);
-            setAck(false);
-            setEditing(true);
-          }}
-        >
-          Изменить решение
-        </Button>
-      )}
+        ))}
       <Button
         variant="ghost"
         className="w-full min-h-11"
@@ -267,21 +310,24 @@ function ReleasePanel({
   serverDirectory: string | null;
 }) {
   const query = trpc.admin.upstream.release.useQuery({ releaseId: id }, { retry: false });
-  const [filter, setFilter] = useState<'all' | 'awaiting' | Decision>('all');
+  const [filter, setFilter] = useState<ReviewFilter>('reviewable');
   const request = trpc.admin.upstream.request.useMutation({
     onSuccess: (value) => download('billok-request-' + id + '.json', JSON.stringify(value, null, 2) + '\n'),
   });
   if (query.isPending) return <p>Загрузка выпуска…</p>;
   if (query.isError) return <p role="alert">Не удалось загрузить выпуск.</p>;
   const data = query.data;
-  const cards = data.cards.filter((card) => filter === 'all' || card.decision.decision === filter);
-  const count = (value: Decision) => data.cards.filter((card) => card.decision.decision === value).length;
+  const cards = filterReviewCards(data.cards, filter);
+  const summary = reviewSummary(data.cards);
+  const count = (value: Decision) => summary.decisions[value];
   return (
     <div className="min-w-0 space-y-3 pt-3">
-      <p className="text-sm">
-        Ожидают анализа: {data.pending.length}. Анализ готов: {data.cards.length}.
+      <p className="text-sm" data-testid="upstream-review-summary">
+        Ожидают анализа: {data.pending.length}. Анализ готов: {summary.analyzed}. Неприменимо:{' '}
+        {summary.recommendations.excluded}. Уже реализовано: {summary.recommendations.implemented}. Потенциально новые:{' '}
+        {summary.reviewable}. На решение: {count('pending')}.
       </p>
-      <p className="text-sm">
+      <p className="text-sm" data-testid="upstream-decision-summary">
         Принято: {count('accepted')}; отклонено: {count('rejected')}; отложено: {count('deferred')}; без решения:{' '}
         {count('pending')}.
       </p>
@@ -325,13 +371,19 @@ function ReleasePanel({
         value={filter}
         onChange={(e) => setFilter(e.target.value as typeof filter)}
       >
+        <option value="reviewable">Потенциально новые изменения</option>
+        <option value="pending">Без решения / На решение</option>
+        <option value="excluded">Неприменимо</option>
+        <option value="implemented">Уже реализовано</option>
         <option value="all">Все изменения</option>
         <option value="awaiting">Ожидают анализа</option>
-        {Object.entries(decisions).map(([key, text]) => (
-          <option key={key} value={key}>
-            {text}
-          </option>
-        ))}
+        {Object.entries(decisions)
+          .filter(([key]) => key !== 'pending')
+          .map(([key, text]) => (
+            <option key={key} value={key}>
+              {text}
+            </option>
+          ))}
       </select>
       {(filter === 'all' || filter === 'awaiting') &&
         data.pending.map((row) => (
@@ -348,6 +400,9 @@ function ReleasePanel({
           refresh={() => query.refetch()}
         />
       ))}
+      {!cards.length && (filter === 'reviewable' || filter === 'pending') && data.cards.length > 0 && (
+        <p>Нет карточек в выбранной категории.</p>
+      )}
       {!data.pending.length && !data.cards.length && (
         <p>{data.checkedAt ? 'Новых изменений нет.' : 'Проверка недели ещё не завершена.'}</p>
       )}

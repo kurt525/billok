@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   ANALYSIS_MAX_BYTES,
+  RECOMMENDATIONS,
   AnalysisImportError,
   createAnalysisRequest,
   validateAnalysisFile,
@@ -49,12 +50,19 @@ describe('строгий контракт анализа ShareTab', () => {
       validateAnalysisFile(Buffer.concat([valid, Buffer.from(' ')]), hash(valid), request, revision, now),
     ).toThrow('HASH');
   });
+  it.each(RECOMMENDATIONS)('принимает допустимую рекомендацию %s без изменения остальных полей', (recommendation) => {
+    expect(validate(encode({ ...document, items: [{ ...card, recommendation }] })).items[0]).toEqual({
+      ...card,
+      recommendation,
+    });
+  });
   it('проверяет эталонный файл и соответствие порядку опубликованной схемы', () => {
     const bytes = readFileSync('docs/upstream-analysis-v1.example.json');
     const example = JSON.parse(bytes.toString('utf8'));
     const schema = JSON.parse(readFileSync('docs/upstream-analysis-v1.schema.json', 'utf8'));
     expect(Object.keys(example)).toEqual(schema.required);
     expect(Object.keys(example.items[0])).toEqual(schema.properties.items.items.required);
+    expect(schema.properties.items.items.properties.recommendation.enum).toEqual([...RECOMMENDATIONS]);
     const fixtureRequest = { ...createAnalysisRequest('initial', revision, [sha], now), requestId: example.requestId };
     expect(validateAnalysisFile(bytes, hash(bytes), fixtureRequest, revision, now).items).toEqual(example.items);
     expect(() => createAnalysisRequest('2026-12-04', revision, [sha], now)).toThrow('REQUEST');

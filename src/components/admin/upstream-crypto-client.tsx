@@ -1,4 +1,7 @@
 'use client';
+
+import { RecommendationIndicator } from './upstream-recommendation';
+import { recommendationLabels } from '@/lib/upstream-recommendations';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { trpc } from '@/lib/trpc';
 import { Button } from '@/components/ui/button';
@@ -577,7 +580,13 @@ export function ProtectedExchange({
                   {sha}
                 </p>
               ))}
+              <RecommendationIndicator recommendation={analysis.recommendation} />
               <p className="whitespace-pre-wrap">{analysis.descriptionRu}</p>
+              {previous && previous.analysis.recommendation !== analysis.recommendation && (
+                <p className="text-sm">
+                  Прежняя рекомендация: {recommendationLabels[previous.analysis.recommendation]}
+                </p>
+              )}
               {previous && (
                 <p className="text-sm whitespace-pre-wrap">
                   Предыдущая версия: {previous.analysis.titleRu} — {previous.analysis.descriptionRu}
@@ -591,7 +600,6 @@ export function ProtectedExchange({
                   ['Риски', 'risksRu'],
                   ['Компоненты', 'componentsRu'],
                   ['Миграции', 'migrationRu'],
-                  ['Рекомендация', 'recommendation'],
                   ['Обоснование', 'recommendationReasonRu'],
                 ] as const
               ).map(([label, field]) => (

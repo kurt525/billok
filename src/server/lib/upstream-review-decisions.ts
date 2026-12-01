@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { reviewSummary } from '@/lib/upstream-recommendations';
 import { isAnalysisReleaseId, type AnalysisCard } from './upstream-analysis-contract';
 
 // Pure domain operations. The caller must enforce owner access and execute
@@ -127,10 +128,8 @@ export type ExportCard = Readonly<{
   billokSha: string;
 }>;
 
-export function decisionTotals(cards: readonly Pick<ExportCard, 'decision'>[]) {
-  const totals: Record<Decision, number> = { pending: 0, accepted: 0, rejected: 0, deferred: 0 };
-  for (const card of cards) totals[card.decision.decision]++;
-  return totals;
+export function decisionTotals(cards: readonly Pick<ExportCard, 'analysis' | 'decision'>[]) {
+  return reviewSummary(cards).decisions;
 }
 
 /** Export a snapshot, never a command or a source of authorization. Explicit
