@@ -24,6 +24,7 @@ import { checkStagedUpstreamApproval } from './upstream-approval-policy';
 import { withGenerationLease } from './upstream-generation-lease';
 import {
   readGenerationState,
+  readBootObservation,
   requireActiveGeneration,
   sameGeneration,
   keyMatchesGeneration,
@@ -94,7 +95,7 @@ function bytes64(value: string, limit: number) {
   reject(result.length > 0 && result.length <= limit && result.toString('base64') === value);
   return result;
 }
-async function inspectServer() {
+export async function inspectServer() {
   const generation = await requireActiveGeneration();
   const [a, b] = await Promise.all([
     callCryptoWorker('sign', { action: 'serverPublic' }),
@@ -254,7 +255,15 @@ export async function validateUpstreamApprovalTarget(
 export async function listCryptoKeys(db: PrismaClient, ownerId: string) {
   await requireOwner(db, ownerId);
   if (!cryptoEnabled())
-    return { enabled: false, server: null, generation: null, keys: [], revision: 0, activeFingerprint: null };
+    return {
+      enabled: false,
+      server: null,
+      generation: null,
+      bootRestoredAt: null,
+      keys: [],
+      revision: 0,
+      activeFingerprint: null,
+    };
   const data = await db.$transaction(async (tx) => {
     await lockUpdatesOwner(tx, ownerId);
     const current = await state(tx, ownerId);
@@ -276,6 +285,10 @@ export async function listCryptoKeys(db: PrismaClient, ownerId: string) {
     enabled: true,
     server: generation?.status === 'active' && server && keyMatchesGeneration(server, generation) ? server : null,
     generation,
+    bootRestoredAt:
+      generation?.status === 'active' && server && keyMatchesGeneration(server, generation)
+        ? ((await readBootObservation(generation))?.activatedAt ?? null)
+        : null,
     ...data,
   };
 }
@@ -505,15 +518,9 @@ async function verifiedAnalysis(
   }
   return { request, analysis, release };
 }
-export async function prepareAnalysisImport(
-  db: PrismaClient,
-  actor: Actor,
-  releaseId: string,
-  containerId: string,
-  expectedHash: string,
-) {
+export async function prepareAnalysisImport(db: PrismaClient, actor: Actor, releaseId: string, containerId: string) {
   enabled();
-  reject(process.env.BILLOK_UPSTREAM_INBOX_ENABLED === '1' && digest.safeParse(expectedHash).success);
+  reject(process.env.BILLOK_UPSTREAM_INBOX_ENABLED === '1');
   const container = await readIncomingContainer(containerId);
   return withGenerationLease(() =>
     db.$transaction(async (tx) => {
@@ -534,7 +541,9 @@ export async function prepareAnalysisImport(
       });
       reject(result.type === 'bytes');
       const bytes = bytes64(result.data, ANALYSIS_MAX_BYTES);
-      reject(hash(bytes) === expectedHash);
+      // Decrypt worker returns only exact bytes of a signature-verified envelope
+      // whose embedded SHA-256 has already been checked by the strict codec.
+      const expectedHash = hash(bytes);
       if (
         await tx.upstreamAnalysisRequest.findFirst({
           where: { ownerId: actor.ownerId, importedHash: expectedHash, consumedAt: { not: null } },

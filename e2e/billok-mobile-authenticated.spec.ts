@@ -3044,7 +3044,7 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
     serverKey = key('e', 'f', 'a');
   const containerId = 'b'.repeat(64),
     expectedHash = 'c'.repeat(64),
-    containerName = 'qa-' + 'a'.repeat(77) + '.gpg';
+    containerName = 'Анализ (выпуск 15) ' + 'я'.repeat(74) + '.json.gpg';
   const operationId = 'd'.repeat(32),
     targetId = 'e'.repeat(64);
   let latestDecision = first.decision;
@@ -3081,6 +3081,7 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
             json: {
               enabled: true,
               server: serverKey,
+              bootRestoredAt: 1796086159,
               revision: 1,
               activeFingerprint: ownerKey.fingerprint,
               keys: [{ key: ownerKey, status: 'active', changedAt: new Date().toISOString(), expired: false }],
@@ -3114,7 +3115,7 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
       const input = raw['0']?.json ?? raw.json;
       let value: unknown;
       if (method === 'admin.upstream.prepareImport') {
-        expect(input).toEqual({ releaseId, containerId, expectedHash });
+        expect(input).toEqual({ releaseId, containerId });
         previews++;
         value = {
           operationId,
@@ -3169,6 +3170,7 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
   const section = page.getByTestId('owner-updates-page');
   const keys = page.getByTestId('upstream-crypto-keys');
   await expect(keys.getByText('Ключ BillOK', { exact: true })).toBeVisible();
+  await expect(keys.getByText('Обмен восстановлен после загрузки VPS:', { exact: true })).toBeVisible();
   // Auth.js refreshes a live Passkey session when returning to the browser.
   // Request the same endpoint SessionProvider calls on visibilitychange.
   const beforeRefresh = (await page.context().cookies())
@@ -3198,7 +3200,7 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
   const refreshInbox = section.getByRole('button', { name: 'Обновить список входящих контейнеров' });
   await expect(instructions.getByTestId('upstream-server-inbox-path')).toHaveText('/var/lib/billok-import/incoming/');
   await expect(section.getByLabel('Входящий контейнер .gpg').locator('option')).toHaveCount(1);
-  await expect(instructions).toContainText('analysis.gpg.part');
+  await expect(instructions).toContainText('Анализ 01.12.2026.json.gpg.part');
   await expect(instructions).toContainText('0640');
   await expect(instructions).toContainText('4 МиБ');
   await expect(copyPath).toBeEnabled();
@@ -3231,6 +3233,7 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
   for (const [i, width] of screenWidths.entries()) {
     await page.setViewportSize({ width, height: 300 });
     await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+    await expect(keys.getByText('Обмен восстановлен после загрузки VPS:', { exact: true })).toBeVisible();
     await auditMobileViewport(page, width, 'Обновления: включённое представление');
     await auditMobileTarget(copyPath, width, 'Копирование пути SFTP');
     await copyPath.click();
@@ -3278,7 +3281,7 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
     await expect(historyPanel).toHaveCount(0);
     // The enabled crypto presentation covers long filenames and hashes.
     await section.getByLabel('Входящий контейнер .gpg').selectOption(containerId);
-    await section.getByLabel('SHA-256 исходного анализа из доверенного диалога').fill(expectedHash);
+    await expect(section.getByLabel('SHA-256 исходного анализа из доверенного диалога')).toHaveCount(0);
     const check = section.getByRole('button', { name: 'Проверить контейнер', exact: true });
     await auditMobileTarget(check, width, 'Проверка контейнера');
     await check.click();

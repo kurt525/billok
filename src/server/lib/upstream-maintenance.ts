@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { PrismaClient } from '@/generated/prisma/client';
 import { readRegistrationEmailConfig } from './auth-config';
 import { sendBillokTransactionalEmail } from './transactional-email';
@@ -12,8 +12,17 @@ import {
   enqueueUpstreamNotice,
   initializeUpstreamStorage,
   lockUpdates,
+  lockUpdatesOwner,
 } from './upstream-storage';
-import { readActiveGeneration } from './upstream-generation';
+import {
+  readActiveGeneration,
+  readBootObservation,
+  requireActiveGeneration,
+  sameGeneration,
+} from './upstream-generation';
+import { withGenerationLease } from './upstream-generation-lease';
+import { cryptoEnabled } from './upstream-crypto-client';
+import { inspectServer } from './upstream-crypto-operations';
 import { cleanupConsumedInbox } from './upstream-inbox-cleanup';
 
 const LEASE_MS = 5 * 60_000;
@@ -70,6 +79,53 @@ export async function deliverUpstreamNotice(
   }
 }
 
+export async function enqueueBootRecoveryNotice(db: PrismaClient, now = new Date()) {
+  if (!cryptoEnabled()) return null;
+  const owner = await db.ownerBootstrap.findUnique({ where: { id: 1 }, select: { userId: true } });
+  if (!owner) return null;
+  const current = await readActiveGeneration();
+  if (!current) return null;
+  const observed = await readBootObservation(current);
+  if (!observed) return null;
+  // Stable event ID across ticks, process restarts and later rotations.
+  const id = createHash('sha256')
+    .update(JSON.stringify(['billok-boot-recovery-v1', observed.bootId, observed.generation]))
+    .digest('hex');
+  if (await db.upstreamNotice.findUnique({ where: { id }, select: { id: true } })) return null;
+  return withGenerationLease(async () => {
+    const verified = await requireActiveGeneration();
+    if (!sameGeneration(current, verified)) return null;
+    await inspectServer();
+    return db.$transaction(
+      async (tx) => {
+        await lockUpdatesOwner(tx, owner.userId);
+        if (!sameGeneration(verified, await requireActiveGeneration())) return null;
+        if (await tx.upstreamNotice.findUnique({ where: { id }, select: { id: true } })) return null;
+        const again = await readBootObservation(verified);
+        if (!sameGeneration(observed, again)) return null;
+        await tx.upstreamNotice.create({
+          data: {
+            id,
+            ownerId: owner.userId,
+            nextAttemptAt: now,
+            subject: 'BillOK — защищённый обмен восстановлен',
+            text:
+              'После перезагрузки VPS BillOK автоматически создал новый комплект OpenPGP.\n' +
+              'Активация: ' +
+              new Date(observed.activatedAt * 1000).toISOString() +
+              ' (UTC).\n' +
+              'Откройте закрытую панель «Обновления → Криптографические ключи», скачайте действующий открытый сертификат и независимо сверьте полные отпечатки в Kleopatra. ' +
+              'Незавершённые запросы и контейнеры прежнего поколения нужно сформировать заново. Личный ключ владельца и Passkey сохраняются. ' +
+              'Это уведомление не подтверждает доверие к открытому ключу; используйте независимый доверенный канал.',
+          },
+        });
+        return id;
+      },
+      { timeout: 30000 },
+    );
+  });
+}
+
 export async function expireUpstreamExchange(db: PrismaClient, now = new Date()) {
   await db.$transaction(async (tx) => {
     await lockUpdates(tx);
@@ -113,6 +169,7 @@ export function startUpstreamMaintenance(db: PrismaClient, env: Env = process.en
         }
       }
       await enqueueUpstreamNotice(db);
+      await enqueueBootRecoveryNotice(db).catch(() => logger.warn('upstream.boot_notice_deferred'));
       await deliverUpstreamNotice(db, env);
     } catch {
       logger.warn('upstream.maintenance_failed');

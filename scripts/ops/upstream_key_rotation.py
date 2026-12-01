@@ -178,27 +178,44 @@ class RotationCoordinator:
         finally:
             os.close(fd)
 
-    def _read(self):
+    def _read_public(self, filename):
         try:
-            fd = os.open(self.control / "generation.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = os.open(self.control / filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
-            return blocked(self.boot, "initial")
+            return None
         try:
-            s = os.fstat(fd)
-            if (not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or s.st_uid != os.geteuid()
-                    or stat.S_IMODE(s.st_mode) != 0o644 or not 0 < s.st_size <= STATE_MAX):
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o644 or not 0 < info.st_size <= STATE_MAX):
                 raise RotationError("ROTATION_STATE")
             data = os.read(fd, STATE_MAX + 1)
-            if len(data) != s.st_size:
+            after = os.fstat(fd)
+            named = (self.control / filename).lstat()
+            if (len(data) != info.st_size or info.st_size != after.st_size
+                    or info.st_ctime_ns != after.st_ctime_ns or info.st_mtime_ns != after.st_mtime_ns
+                    or (named.st_dev, named.st_ino, named.st_ctime_ns) !=
+                       (after.st_dev, after.st_ino, after.st_ctime_ns)):
                 raise RotationError("ROTATION_STATE")
-            return _validate(json.loads(data, object_pairs_hook=_unique_pairs), self.boot)
+            value = json.loads(data, object_pairs_hook=_unique_pairs)
+            if not isinstance(value, dict):
+                raise RotationError("ROTATION_STATE")
+            return value
         except (ValueError, TypeError, UnicodeError):
             raise RotationError("ROTATION_STATE") from None
         finally:
             os.close(fd)
 
-    def _write(self, state):
-        _validate(state, self.boot)
+    def _read(self):
+        value = self._read_public("generation.json")
+        if value is None:
+            return blocked(self.boot, "initial")
+        try:
+            return _validate(value, self.boot)
+        except (ValueError, TypeError, KeyError):
+            raise RotationError("ROTATION_STATE") from None
+
+    def _write_public(self, filename, state):
         fd, name = tempfile.mkstemp(prefix=".generation-", dir=self.control)
         try:
             with os.fdopen(fd, "wb") as stream:
@@ -206,7 +223,7 @@ class RotationCoordinator:
                 stream.flush()
                 os.fchmod(stream.fileno(), 0o644)
                 os.fsync(stream.fileno())
-            os.replace(name, self.control / "generation.json")
+            os.replace(name, self.control / filename)
             directory = os.open(self.control, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(directory)
@@ -215,6 +232,44 @@ class RotationCoordinator:
         finally:
             if os.path.exists(name):
                 os.unlink(name)
+
+    def _write(self, state):
+        _validate(state, self.boot)
+        self._write_public("generation.json", state)
+
+    def _boot_observation(self):
+        # Public, independently persisted evidence of a previously verified
+        # active generation. Never authorizes access to a key.
+        try:
+            value = self._read_public("boot-recovery.json")
+            if value is None:
+                return None
+            if (not isinstance(value, dict) or set(value) != {"state", "restored"}
+                    or type(value["restored"]) is not bool):
+                raise RotationError("ROTATION_BOOT_OBSERVATION")
+            state = value["state"]
+            if not isinstance(state, dict) or not isinstance(state.get("bootId"), str) or not BOOT.fullmatch(state["bootId"]):
+                raise RotationError("ROTATION_BOOT_OBSERVATION")
+            _validate(state, state["bootId"])
+            if state["status"] != "active":
+                raise RotationError("ROTATION_BOOT_OBSERVATION")
+            return value
+        except (RotationError, OSError, TypeError, KeyError, ValueError):
+            return None
+
+    def _observe_verified_boot(self, state):
+        # Called only after readiness of both roles was verified, under the
+        # rotation lock and after publishing the active generation. Never
+        # treat the initial observation on upgrade as evidence of a reboot.
+        previous = self._boot_observation()
+        if previous is not None and previous["state"]["bootId"] == self.boot:
+            return
+        try:
+            self._write_public("boot-recovery.json", {"state": state, "restored": previous is not None})
+        except (OSError, RotationError):
+            # The next healthy tick retries metadata publication; failure of
+            # this optional notification record cannot disable healthy keys.
+            print("BILLOK_BOOT_OBSERVATION=RETRY", flush=True)
 
     def _revoke(self, reason):
         # Publish blocked BEFORE removing either role. Always attempt both
@@ -263,6 +318,7 @@ class RotationCoordinator:
                 if self._valid_time(current):
                     try:
                         if self.backend.verify(current):
+                            self._observe_verified_boot(current)
                             return "unchanged"
                     except Exception:
                         pass
@@ -290,7 +346,8 @@ class RotationCoordinator:
                 if not self._valid_time(state):
                     raise RotationError("ROTATION_EXPIRED")
                 self._write(state)
-                return "rotated"
             except Exception:
                 self._revoke("failed")
                 raise RotationError("ROTATION_FAILED") from None
+            self._observe_verified_boot(state)
+            return "rotated"

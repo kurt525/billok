@@ -2,7 +2,13 @@ import { chmod, link, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { listIncomingPackages, MAX_CONTAINER_BYTES, MAX_INBOX_FILES, readIncomingContainer } from './upstream-inbox';
+import {
+  isIncomingContainerName,
+  listIncomingPackages,
+  MAX_CONTAINER_BYTES,
+  MAX_INBOX_FILES,
+  readIncomingContainer,
+} from './upstream-inbox';
 import { upstreamImportApprovalTarget } from './upstream-import-approval';
 
 const policy = { directoryUid: process.getuid!(), fileUid: process.getuid!() };
@@ -33,6 +39,53 @@ describe('недоверенный входящий каталог OpenPGP', () 
       expect(await listIncomingPackages(dir, policy)).toEqual([]);
       await expect(readIncomingContainer(first.id, dir, policy)).rejects.toThrow('INBOX_CONTAINER');
       await expect(readIncomingContainer('../outside', dir, policy)).rejects.toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  it('принимает безопасные имена без нормализации, отклоняет скрытые, управляющие и слишком длинные', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'billok-inbox-names-'));
+    const valid = [
+      'Анализ 01.12.2026 (первый).json.gpg',
+      'Étude-Ї_Ё.gpg',
+      'a'.repeat(196) + '.gpg',
+      'я'.repeat(98) + '.gpg',
+    ];
+    const invalid = [
+      '.hidden.gpg',
+      ' .hidden.gpg',
+      'a.gpg.part',
+      'a.gpg\n',
+      'a\t.gpg',
+      'a\u202e.gpg',
+      'я'.repeat(99) + '.gpg',
+      'a'.repeat(197) + '.gpg',
+      'a📁.gpg',
+      'x.GPG',
+    ];
+    try {
+      for (const name of valid) {
+        expect(isIncomingContainerName(name)).toBe(true);
+        await writeFile(join(dir, name), name, { mode: 0o600 });
+      }
+      for (const name of invalid) {
+        expect(isIncomingContainerName(name)).toBe(false);
+        await writeFile(join(dir, name), 'invalid', { mode: 0o600 });
+      }
+      for (const name of ['../test.gpg', 'a/b.gpg', 'a\\b.gpg', 'a\u0000.gpg', 'x\ud800.gpg'])
+        expect(isIncomingContainerName(name)).toBe(false);
+      await writeFile(
+        Buffer.concat([Buffer.from(dir + '/'), Buffer.from([255]), Buffer.from('.gpg')]),
+        'invalid UTF-8',
+        { mode: 0o600 },
+      );
+      const items = await listIncomingPackages(dir, policy);
+      expect(items.map((item) => item.label).sort()).toEqual([...valid].sort());
+      for (const item of items) {
+        const file = await readIncomingContainer(item.id, dir, policy);
+        expect(file.identity.name).toBe(item.label);
+        expect(file.bytes.toString()).toBe(item.label);
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { PublicKeyInfo } from './upstream-key-material';
 
 const PATH = '/run/billok-upstream-generation/generation.json';
+const BOOT_OBSERVATION = '/run/billok-upstream-generation/boot-recovery.json';
 const MAX_BYTES = 4096;
 export const GENERATION_SECONDS = 907200;
 const fingerprint = z.string().regex(/^[a-f0-9]{40}$/u);
@@ -66,9 +67,9 @@ export function parseGeneration(bytes: Uint8Array, boot: string, utcMs: number, 
   return state;
 }
 
-export async function readGenerationState(): Promise<GenerationState | null> {
+async function readPublicGenerationFile(path: string): Promise<Buffer | null> {
   try {
-    const file = await open(PATH, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const before = await file.stat();
       if (
@@ -88,7 +89,7 @@ export async function readGenerationState(): Promise<GenerationState | null> {
         offset += part.bytesRead;
       }
       const after = await file.stat();
-      const named = await lstat(PATH);
+      const named = await lstat(path);
       if (
         offset !== before.size ||
         after.size !== before.size ||
@@ -101,8 +102,7 @@ export async function readGenerationState(): Promise<GenerationState | null> {
         named.ctimeMs !== before.ctimeMs
       )
         return null;
-      const boot = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim();
-      return parseGeneration(bytes.subarray(0, offset), boot, Date.now(), Math.floor(uptime() * 1000));
+      return bytes.subarray(0, offset);
     } finally {
       await file.close();
     }
@@ -110,6 +110,47 @@ export async function readGenerationState(): Promise<GenerationState | null> {
     return null;
   }
 }
+export async function readGenerationState(): Promise<GenerationState | null> {
+  try {
+    const bytes = await readPublicGenerationFile(PATH);
+    if (!bytes) return null;
+    const boot = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim();
+    return parseGeneration(bytes, boot, Date.now(), Math.floor(uptime() * 1000));
+  } catch {
+    return null;
+  }
+}
+
+// A notification is about a confirmed first activation in a new boot,
+// not about a routine rotation. The record never gates cryptographic access.
+export function parseBootObservation(bytes: Uint8Array, current: ActiveGeneration): ActiveGeneration | null {
+  if (!bytes.length || bytes.length > MAX_BYTES) return null;
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    const value = z.strictObject({ restored: z.literal(true), state: schema }).parse(JSON.parse(text));
+    if (value.state.status !== 'active') return null;
+    const sorted = Object.fromEntries(Object.entries(value.state).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+    if (text !== JSON.stringify({ restored: true, state: sorted }) + '\n') return null;
+    // The historical activation must be internally consistent and belong
+    // to the current boot. It may have since been replaced by routine rotation.
+    const observed = parseGeneration(
+      Buffer.from(JSON.stringify(sorted) + '\n'),
+      current.bootId,
+      value.state.activatedAt * 1000,
+      value.state.activatedBootMs,
+    );
+    if (observed.status !== 'active' || observed.activatedBootMs > current.activatedBootMs) return null;
+    if (observed.generation === current.generation && !sameGeneration(observed, current)) return null;
+    return observed;
+  } catch {
+    return null;
+  }
+}
+export async function readBootObservation(current: ActiveGeneration) {
+  const bytes = await readPublicGenerationFile(BOOT_OBSERVATION);
+  return bytes ? parseBootObservation(bytes, current) : null;
+}
+
 export async function readActiveGeneration(): Promise<ActiveGeneration | null> {
   const state = await readGenerationState();
   return state?.status === 'active' ? state : null;

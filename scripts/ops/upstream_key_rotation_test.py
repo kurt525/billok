@@ -164,6 +164,63 @@ class Tests(unittest.TestCase):
         self.assertIsNone(self.backend.active)
         self.assertEqual(other.tick(), "rotated")
 
+    def test_boot_observation_retries_and_no_duplicate_on_rotation(self):
+        self.c.tick()
+        record = self.control / "boot-recovery.json"
+        baseline = json.loads(record.read_text())
+        self.assertFalse(baseline["restored"])
+        self.assertEqual(baseline["state"], self.state())
+        self.assertEqual(self.c.tick(force=True), "rotated")
+        self.assertEqual(json.loads(record.read_text()), baseline)
+        self.assertEqual(self.c.tick(), "unchanged")
+        self.assertEqual(json.loads(record.read_text()), baseline)
+
+        # A reboot loses both role homes. Even a damaged generation file
+        # cannot resurrect the previous key or lose the independent boot evidence.
+        self.backend.active = None
+        (self.control / "generation.json").write_text("null")
+        self.mono = 100
+        other = RotationCoordinator(self.control, self.stage, self.backend,
+                                    clock=lambda: self.now,
+                                    boot_id=lambda: "22222222-2222-2222-2222-222222222222",
+                                    prepare=self.prepare, boot_clock=lambda: self.mono)
+        with self.assertRaises(RotationError):
+            other.tick()
+        self.assertEqual(self.state()["reason"], "invalid_state")
+        self.backend.failure = "verify"
+        with self.assertRaises(RotationError):
+            other.tick()
+        self.assertEqual(json.loads(record.read_text()), baseline)
+        self.assertIsNone(self.backend.active)
+        self.backend.failure = None
+        self.assertEqual(other.tick(), "rotated")
+        recovered = json.loads(record.read_text())
+        self.assertTrue(recovered["restored"])
+        self.assertEqual(recovered["state"], self.state())
+        self.assertEqual(other.tick(), "unchanged")
+        self.assertEqual(other.tick(force=True), "rotated")
+        self.assertEqual(json.loads(record.read_text()), recovered)
+        # Missing state in the same boot still requires a new key, but not a new event.
+        (self.control / "generation.json").unlink()
+        self.backend.active = None
+        self.assertEqual(other.tick(), "rotated")
+        self.assertEqual(json.loads(record.read_text()), recovered)
+
+    def test_boot_observation_write_failure_does_not_rotate_healthy_keys(self):
+        from unittest.mock import patch
+        original = self.c._write_public
+        def fail_observation(filename, state):
+            if filename == "boot-recovery.json":
+                raise OSError("QA")
+            return original(filename, state)
+        with patch.object(self.c, "_write_public", side_effect=fail_observation):
+            self.assertEqual(self.c.tick(), "rotated")
+            first = self.state()
+            self.assertEqual(self.c.tick(), "unchanged")
+            self.assertEqual(self.state(), first)
+        self.assertEqual(self.c.tick(), "unchanged")
+        self.assertEqual(json.loads((self.control / "boot-recovery.json").read_text())["state"], first)
+
     def test_corruption_and_clock_rollback(self):
         self.c.tick()
         first = self.state()
