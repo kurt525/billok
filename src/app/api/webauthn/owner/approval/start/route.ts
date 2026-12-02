@@ -4,6 +4,7 @@ import { auth } from '@/server/auth';
 import { recordOwnerSecurityEvent } from '@/server/lib/security-event-audit';
 import { db } from '@/server/db';
 import { validateUpstreamApprovalTarget } from '@/server/lib/upstream-crypto-operations';
+import { isUpstreamApproval } from '@/server/lib/upstream-approval-policy';
 import { upstreamSessionFingerprint } from '@/server/lib/upstream-session-binding';
 import { requireOwner } from '@/server/lib/owner-access';
 import { allowOwnerWebAuthnRequest } from '@/server/lib/owner-webauthn-burst';
@@ -36,15 +37,12 @@ async function performAuditedOwnerPost(request: Request, session: Session | null
     const data = JSON.parse(raw) as { action?: unknown; targetId?: unknown };
     if (!isOwnerPasskeyAction(data.action)) return denied();
     if (data.targetId !== undefined && data.targetId !== null && typeof data.targetId !== 'string') return denied();
-    const upstream =
-      data.action === 'UPSTREAM_IMPORT' || data.action === 'UPSTREAM_EXPORT' || data.action === 'UPSTREAM_KEY_CHANGE';
+    const upstream = isUpstreamApproval(data.action);
     const sessionHash = upstream
       ? await upstreamSessionFingerprint(db, request.headers, session.user.id)
       : ownerSessionFingerprint(request.headers);
     if (
-      (data.action === 'UPSTREAM_IMPORT' ||
-        data.action === 'UPSTREAM_EXPORT' ||
-        data.action === 'UPSTREAM_KEY_CHANGE') &&
+      upstream &&
       !(await validateUpstreamApprovalTarget(db, { ownerId: session.user.id, sessionHash }, data.action, data.targetId))
     )
       return denied();

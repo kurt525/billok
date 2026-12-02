@@ -2,6 +2,7 @@ import { redirect } from 'next/navigation';
 import { auth } from '@/server/auth';
 import { db } from '@/server/db';
 import { requireOwner } from '@/server/lib/owner-access';
+import { AppSessionGuard } from '@/components/layout/app-session-guard';
 import { MobileHeader } from '@/components/layout/mobile-header';
 import { AnnouncementBanner } from '@/components/layout/announcement-banner';
 import { ImpersonationBanner } from '@/components/layout/impersonation-banner';
@@ -28,6 +29,7 @@ export default async function AppLayout({
 
   return (
     <div className="min-h-dvh min-w-0">
+      <AppSessionGuard />
       <MobileHeader isAdmin={isAdmin} />
       <main className="@container min-w-0">
         <ImpersonationBanner />

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useRef, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useLocale, useTranslations } from 'next-intl';
 import { trpc } from '@/lib/trpc';
 import { formatCents, centsToDecimal, parseToCents, isValidMoneyInput, MAX_MONEY_CENTS } from '@/lib/money';
@@ -47,6 +47,7 @@ export function ItemAssignment({
       // Guest claims already poll. Group member tips need the same live
       // visibility across devices; never overwrite unsaved local assignments.
       refetchInterval: (query) => (query.state.data?.receipt.isManual ? 3_000 : false),
+      refetchOnMount: 'always',
     },
   );
   // Who tRPC acts as: the impersonated user while an admin impersonates, where
@@ -65,6 +66,8 @@ export function ItemAssignment({
   const [partsByItem, setPartsByItem] = useState<Record<string, Record<string, number>>>({});
   const [totalPartsDrafts, setTotalPartsDrafts] = useState<Record<string, string>>({});
   const [title, setTitle] = useState('');
+  const [initialTitle, setInitialTitle] = useState('');
+  const [formFilled, setFormFilled] = useState(false);
   const [paidById, setPaidById] = useState('');
   // This field is tied to the authenticated member, never the selected payer.
   const [personalTipDraft, setPersonalTipDraft] = useState<string | null>(null);
@@ -135,47 +138,30 @@ export function ItemAssignment({
     onError: (error) => toast.error(localizedTrpcError(error, tc('errors.generic'))),
   });
 
-  // Restore saved state (paidById, assignments) when receipt data loads.
-  // Runs on every data change but only sets state when server data has values
-  // and local state hasn't been set yet. This handles the case where the first
-  // render gets cached data (without paidById) and the refetch brings fresh data.
-  const hasRestoredRef = useRef(false);
+  // Wait for a successful fetch after mounting, not a cached pre-save
+  // snapshot. Restore exactly once so polling never clobbers local edits.
+  const hasFreshData = receiptData.isSuccess && receiptData.isFetchedAfterMount;
 
   /* eslint-disable react-hooks/set-state-in-effect -- init from async query data */
   useEffect(() => {
-    if (!receiptData.data || hasRestoredRef.current) return;
     const data = receiptData.data;
-
-    if (data.receipt.extractedData?.merchantName && !title) {
-      setTitle(data.receipt.extractedData.merchantName);
+    if (formFilled || !hasFreshData || !data?.receipt.extractedData) return;
+    const savedTitle = data.receipt.extractedData.merchantName ?? '';
+    setTitle(savedTitle);
+    setInitialTitle(savedTitle);
+    setPaidById(data.receipt.paidById ?? '');
+    const restored: Assignments = {};
+    const restoredParts: Record<string, Record<string, number>> = {};
+    for (const item of data.items) {
+      if (item.assignments.length > 0) {
+        restored[item.id] = new Set(item.assignments.map((a) => a.userId));
+        restoredParts[item.id] = Object.fromEntries(item.assignments.map((a) => [a.userId, a.shareOfItem || 1]));
+      }
     }
-
-    const hasSavedPaidBy = !!data.receipt.paidById;
-    const hasSavedAssignments = data.items.some(
-      (item: { assignments?: unknown[] }) => item.assignments && item.assignments.length > 0,
-    );
-
-    if (hasSavedPaidBy || hasSavedAssignments) {
-      if (hasSavedPaidBy) {
-        setPaidById(data.receipt.paidById!);
-      }
-      const restored: Assignments = {};
-      const restoredParts: Record<string, Record<string, number>> = {};
-      for (const item of data.items) {
-        if (item.assignments && item.assignments.length > 0) {
-          restored[item.id] = new Set(item.assignments.map((a: { userId: string }) => a.userId));
-          restoredParts[item.id] = Object.fromEntries(
-            item.assignments.map((a: { userId: string; shareOfItem: number }) => [a.userId, a.shareOfItem || 1]),
-          );
-        }
-      }
-      if (Object.keys(restored).length > 0) {
-        setAssignments(restored);
-        setPartsByItem(restoredParts);
-      }
-      hasRestoredRef.current = true;
-    }
-  }, [receiptData.data, title]);
+    setAssignments(restored);
+    setPartsByItem(restoredParts);
+    setFormFilled(true);
+  }, [receiptData.data, formFilled, hasFreshData]);
   /* eslint-enable react-hooks/set-state-in-effect */
 
   const { receipt, items } = receiptData.data ?? { receipt: null, items: [] };
@@ -422,10 +408,10 @@ export function ItemAssignment({
     return new Map(members.map((m, i) => [m.id, labels[i]]));
   }, [members]);
 
-  if (receiptData.isLoading) {
+  if (receiptData.isLoading || (!formFilled && !receiptData.isError && !!receiptData.data?.receipt.extractedData)) {
     return <p className="text-muted-foreground">{t('loadingItems')}</p>;
   }
-  if (!receiptData.data) {
+  if (!receiptData.data || (!formFilled && receiptData.isError)) {
     return <p className="text-destructive">{t('noReceiptData')}</p>;
   }
   if (!extracted) {
@@ -497,6 +483,7 @@ export function ItemAssignment({
       groupId,
       receiptId,
       paidById: effectivePaidById || null,
+      ...(isManualCreator && title !== initialTitle ? { title, expectedDraftTitle: initialTitle } : {}),
       assignments: Object.entries(assignments)
         .filter(([itemId, userIds]) => userIds.size > 0 && items.some((item) => item.id === itemId))
         .map(([receiptItemId, userIds]) => ({
@@ -609,6 +596,8 @@ export function ItemAssignment({
             <Label htmlFor="title">{t('expenseTitle')}</Label>
             <Input
               id="title"
+              maxLength={200}
+              readOnly={!isManualCreator}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder={t('expenseTitlePlaceholder')}

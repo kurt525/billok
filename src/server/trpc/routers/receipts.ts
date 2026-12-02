@@ -744,6 +744,8 @@ export const receiptsRouter = createTRPCRouter({
         groupId: z.string(),
         receiptId: z.string(),
         paidById: z.string().nullable().optional(),
+        title: z.string().trim().max(200).optional(),
+        expectedDraftTitle: z.string().max(200).optional(),
         assignments: z
           .array(
             z.object({
@@ -775,6 +777,9 @@ export const receiptsRouter = createTRPCRouter({
         // here, and the access check above runs again on what the delete left
         await tx.$queryRaw`SELECT 1 FROM "Receipt" WHERE "id" = ${input.receiptId} FOR NO KEY UPDATE`;
         const receipt = await verifyReceiptAccess(tx, input.receiptId, ctx.user.id);
+        if (receipt.groupId && receipt.groupId !== input.groupId) {
+          throw new AppError('FORBIDDEN', 'receiptInOtherGroup');
+        }
         if (receipt.status !== 'COMPLETED') {
           throw new AppError('BAD_REQUEST', 'receiptNotProcessed');
         }
@@ -787,6 +792,18 @@ export const receiptsRouter = createTRPCRouter({
         });
         if (existing) {
           throw new AppError('BAD_REQUEST', 'receiptAlreadyHasExpense');
+        }
+
+        // The title belongs to the manual receipt creator. Read the latest JSON
+        // under the receipt lock, retaining personal tips and portion limits.
+        const extracted = parseExtractedData(receipt.extractedData);
+        if (input.title !== undefined) {
+          if (receipt.uploadedById !== ctx.session?.user?.id || ctx.impersonating) {
+            throw new AppError('FORBIDDEN');
+          }
+          if (input.expectedDraftTitle !== (extracted.merchantName ?? '') && input.title !== extracted.merchantName) {
+            throw new AppError('CONFLICT', 'receiptFinalizationChanged');
+          }
         }
 
         const userIdsToValidate = new Set<string>();
@@ -850,6 +867,9 @@ export const receiptsRouter = createTRPCRouter({
             groupId: input.groupId,
             savedById: ctx.user.id,
             ...(input.paidById !== undefined ? { paidById: input.paidById } : {}),
+            ...(input.title !== undefined && input.title !== extracted.merchantName
+              ? { extractedData: { ...extracted, merchantName: input.title } as Prisma.InputJsonValue }
+              : {}),
           },
         });
 

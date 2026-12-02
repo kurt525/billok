@@ -114,3 +114,30 @@ test('9.3: removing a manual receipt item names the item and requires confirmati
   expect(result.items).toHaveLength(0);
   expect(native).toEqual([]);
 });
+
+test('Issue 55: a saved manual draft keeps its title after reopening', async ({ page }) => {
+  await signIn(page);
+  const groupId = await createGroup(page, 'Черновик ');
+  const receiptId = await manualReceipt(page, groupId);
+  const route = '/groups/' + groupId + '/scan?receiptId=' + receiptId;
+  await page.goto(route);
+  const title = page.locator('#title');
+  await expect(title).toBeEditable();
+  await title.fill('Сохранённый обед');
+  await page.getByRole('button', { name: 'Сохранить на потом' }).click();
+  await expect(page).toHaveURL(new RegExp('/groups/' + groupId + '$'));
+  await page.goto(route);
+  await expect(title).toHaveValue('Сохранённый обед');
+  await expect(page.getByText('Салат', { exact: true })).toBeVisible();
+});
+
+test('Issue 55: an open private receipt returns to Passkey login when its session ends', async ({ page }) => {
+  await signIn(page);
+  const groupId = await createGroup(page, 'Истечение сессии ');
+  const receiptId = await manualReceipt(page, groupId);
+  await page.goto('/groups/' + groupId + '/scan?receiptId=' + receiptId);
+  await expect(page.locator('#title')).toBeEditable();
+  await page.context().clearCookies();
+  // The manual receipt polls the server, so no page reload is needed.
+  await expect(page).toHaveURL(/\/login(?:\?|$)/, { timeout: 30000 });
+});

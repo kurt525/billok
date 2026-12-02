@@ -34,6 +34,7 @@ export const OWNER_APPROVED_ACTIONS = [
   'UPSTREAM_IMPORT',
   'UPSTREAM_KEY_CHANGE',
   'UPSTREAM_EXPORT',
+  'UPSTREAM_DECISION_REVIEW',
 ] as const;
 export type OwnerPasskeyAction = (typeof OWNER_APPROVED_ACTIONS)[number];
 type Env = Readonly<Record<string, string | undefined>>;

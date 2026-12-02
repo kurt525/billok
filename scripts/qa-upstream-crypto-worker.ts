@@ -1,3 +1,4 @@
+import { fixture, encodeSnapshotV2 } from './qa-upstream-v2-fixture';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
@@ -157,6 +158,94 @@ async function main() {
     assert.equal(read.type, 'bytes');
     if (read.type !== 'bytes') throw Error('decrypt');
     assert.deepEqual(Buffer.from(read.data, 'base64'), analysis);
+    stage = 'roundtrip-v2';
+    // Disposable keyrings only. Deliberately test byte transport, not approval of a decision.
+    for (const direction of ['analysis', 'decision_review'] as const) {
+      const payload = Buffer.from(
+        JSON.stringify({
+          schemaVersion: 2,
+          documentType: direction === 'analysis' ? 'billok-upstream-analysis' : 'billok-upstream-decision-review',
+          items: [],
+        }),
+      );
+      const encrypted = await signEncryptEnvelope(
+        owner,
+        encodeUpstreamEnvelope(payload, direction, 2),
+        identity(own, 'sign'),
+        identity(srv, 'decrypt'),
+        direction,
+        2,
+      );
+      const request = {
+        action: 'decrypt',
+        key: own,
+        serverFingerprint: srv.fingerprint,
+        container: encrypted.toString('base64'),
+      };
+      const verified = await dw({ ...request, format: { schemaVersion: 2, direction } });
+      assert.equal(verified.type, 'bytes');
+      if (verified.type !== 'bytes') throw Error('v2');
+      assert.deepEqual(Buffer.from(verified.data, 'base64'), payload);
+      await assert.rejects(dw(request));
+      await assert.rejects(
+        dw({
+          ...request,
+          format: { schemaVersion: 2, direction: direction === 'analysis' ? 'decision_review' : 'analysis' },
+        }),
+      );
+      await assert.rejects(sw({ ...request, format: { schemaVersion: 2, direction } }));
+    }
+    await assert.rejects(
+      dw({
+        action: 'decrypt',
+        key: own,
+        serverFingerprint: srv.fingerprint,
+        container: cipher.toString('base64'),
+        format: { schemaVersion: 2, direction: 'analysis' },
+      }),
+    );
+    console.log('V2_EXPLICIT_DIRECTION_AND_VERSION=PASS');
+    stage = 'roundtrip-sign-v2';
+    const snapshotV2 = fixture();
+    const payloadV2 = encodeSnapshotV2(snapshotV2);
+    const v2Envelope = encodeUpstreamEnvelope(payloadV2, 'decisions', 2);
+    const signRequest = {
+      action: 'sign',
+      key: own,
+      serverFingerprint: srv.fingerprint,
+      envelope: v2Envelope.toString('base64'),
+    };
+    const format = { schemaVersion: 2, direction: 'decisions' } as const;
+    const signedV2 = await sw({ ...signRequest, format });
+    if (signedV2.type !== 'bytes') throw Error('v2 sign');
+    assert.deepEqual(
+      (
+        await decryptVerifiedEnvelope(
+          owner,
+          Buffer.from(signedV2.data, 'base64'),
+          identity(srv, 'sign'),
+          identity(own, 'decrypt'),
+          'decisions',
+          2,
+        )
+      ).payload,
+      payloadV2,
+    );
+    await assert.rejects(sw(signRequest));
+    await assert.rejects(dw({ ...signRequest, format }));
+    for (const delta of [
+      { implementationState: 'not_started' },
+      { linkedTask: 'TASK-BILLOK-999' },
+      { adoptedSha: null },
+      { links: [] },
+    ]) {
+      const wrong = encodeSnapshotV2({ ...snapshotV2, items: [{ ...snapshotV2.items[0], ...delta }] });
+      await assert.rejects(
+        sw({ ...signRequest, format, envelope: encodeUpstreamEnvelope(wrong, 'decisions', 2).toString('base64') }),
+        /EXPORT_V2_PROJECTION/u,
+      );
+    }
+    console.log('V2_SIGN_ROUNDTRIP_AND_FALSE_PROJECTION_REJECTION=PASS');
     stage = 'compression-bounds';
     const signedCompressed = (payload: Uint8Array, algorithm: string) =>
       gpg(

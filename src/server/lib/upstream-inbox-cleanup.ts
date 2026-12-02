@@ -46,7 +46,13 @@ export async function cleanupConsumedInbox(
         where: { importedContainerHash: file.containerHash, consumedAt: { not: null } },
         select: { id: true },
       });
-      if (accepted) await io.remove(file.identity, file.containerHash);
+      const reviewed = accepted
+        ? null
+        : await db.upstreamDecisionReviewRequest.findFirst({
+            where: { containerHash: file.containerHash, consumedAt: { not: null } },
+            select: { id: true },
+          });
+      if (accepted || reviewed) await io.remove(file.identity, file.containerHash);
     } catch {
       // File may have disappeared or changed. Next maintenance tick retries.
     }

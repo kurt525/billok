@@ -12,6 +12,7 @@ import {
 import { decryptVerifiedEnvelope, signEncryptEnvelope } from './upstream-openpgp';
 import { decodeUpstreamEnvelope } from './upstream-envelope';
 import { validateDecisionSnapshot } from './upstream-export-contract';
+import { validateDecisionSnapshotV2 } from './upstream-v2-export-contract';
 import {
   CRYPTO_KEY_MAX,
   CRYPTO_PAYLOAD_MAX,
@@ -111,13 +112,24 @@ export function createCryptoWorker(role: CryptoRole, home: string, serverFingerp
             decodeCanonicalBase64(req.container, CRYPTO_PAYLOAD_MAX),
             signer(current),
             recipient(server),
-            'analysis',
+            req.format?.direction ?? 'analysis',
+            req.format?.schemaVersion ?? 1,
           );
           return { type: 'bytes', data: result.payload.toString('base64') };
         }
         const envelope = decodeCanonicalBase64(req.envelope, CRYPTO_PAYLOAD_MAX);
-        validateDecisionSnapshot(decodeUpstreamEnvelope(envelope, 'decisions').payload);
-        const bytes = await signEncryptEnvelope(home, envelope, signer(server), recipient(current), 'decisions');
+        const version = req.format?.schemaVersion ?? 1;
+        const payload = decodeUpstreamEnvelope(envelope, 'decisions', version).payload;
+        if (version === 2) validateDecisionSnapshotV2(payload);
+        else validateDecisionSnapshot(payload);
+        const bytes = await signEncryptEnvelope(
+          home,
+          envelope,
+          signer(server),
+          recipient(current),
+          'decisions',
+          version,
+        );
         return { type: 'bytes', data: bytes.toString('base64') };
       }
     }

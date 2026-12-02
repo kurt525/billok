@@ -6,25 +6,22 @@ import { Link } from '@/i18n/navigation';
 import { Button } from '@/components/ui/button';
 import { CryptoKeysPanel, ProtectedExchange } from './upstream-crypto-client';
 import { RecommendationIndicator } from './upstream-recommendation';
-import {
-  filterReviewCards,
-  isVotableRecommendation,
-  recommendationLabels,
-  reviewSummary,
-  type ReviewFilter,
-} from '@/lib/upstream-recommendations';
+import { DecisionCardV2 } from './upstream-decision-card-v2';
+import { isVotableRecommendation, recommendationLabels, type ReviewFilter } from '@/lib/upstream-recommendations';
 import type { inferRouterOutputs } from '@trpc/server';
 import type { AppRouter } from '@/server/trpc/router';
 
 type Release = inferRouterOutputs<AppRouter>['admin']['upstream']['release'];
 type Card = Release['cards'][number];
-type Decision = Card['decision']['decision'];
+type Decision = Exclude<Card['decision']['decision'], 'accepted_partial'>;
+type DisplayDecision = Card['decision']['decision'];
 const decisions: Record<Decision, string> = {
   pending: 'Решение не принято',
   accepted: 'Принять',
   rejected: 'Отклонить',
   deferred: 'Отложить',
 };
+const historyDecisionLabels = { ...decisions, accepted_partial: 'Принято частично' };
 const date = (value: string) => (value === '-' ? value : value.split('-').reverse().join('.'));
 const time = (value: Date | string) => new Date(value).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' }) + ' МСК';
 function download(name: string, value: string) {
@@ -50,7 +47,9 @@ function ExternalCommit({ sha }: { sha: string }) {
 function DecisionCard({ card, refresh }: { card: Card; refresh: () => Promise<unknown> }) {
   const utils = trpc.useUtils();
   const [editing, setEditing] = useState(false);
-  const [decision, setDecision] = useState<Decision>(card.decision.decision);
+  const [decision, setDecision] = useState<Decision>(
+    card.decision.decision === 'accepted_partial' ? 'pending' : card.decision.decision,
+  );
   const [comment, setComment] = useState(card.decision.comment === '-' ? '' : card.decision.comment);
   const [ack, setAck] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -141,7 +140,7 @@ function DecisionCard({ card, refresh }: { card: Card; refresh: () => Promise<un
           {!votable || (card.decisionAnalysisRevision !== null && card.decisionAnalysisRevision < card.analysisRevision)
             ? 'Прежнее решение владельца: '
             : 'Решение владельца: '}
-          {decisions[card.decision.decision]}
+          {historyDecisionLabels[card.decision.decision]}
         </p>
       )}
       {card.decision.comment !== '-' && (
@@ -234,7 +233,7 @@ function DecisionCard({ card, refresh }: { card: Card; refresh: () => Promise<un
             variant="outline"
             className="w-full min-h-11 whitespace-normal"
             onClick={() => {
-              setDecision(card.decision.decision);
+              setDecision(card.decision.decision === 'accepted_partial' ? 'pending' : card.decision.decision);
               setComment(card.decision.comment === '-' ? '' : card.decision.comment);
               setAck(false);
               setEditing(true);
@@ -269,7 +268,7 @@ function DecisionCard({ card, refresh }: { card: Card; refresh: () => Promise<un
             >
               <p>{time(event.changedAt)}</p>
               <p>
-                {decisions[event.previous]} → {decisions[event.value]}
+                {historyDecisionLabels[event.previous]} → {historyDecisionLabels[event.value]}
               </p>
               <p className="whitespace-pre-wrap">
                 Комментарий: {event.previousComment} → {event.comment}
@@ -310,47 +309,85 @@ function ReleasePanel({
   serverDirectory: string | null;
 }) {
   const query = trpc.admin.upstream.release.useQuery({ releaseId: id }, { retry: false });
-  const [filter, setFilter] = useState<ReviewFilter>('reviewable');
+  const [filter, setFilter] = useState<ReviewFilter | 'accepted_partial'>('reviewable');
   const request = trpc.admin.upstream.request.useMutation({
     onSuccess: (value) => download('billok-request-' + id + '.json', JSON.stringify(value, null, 2) + '\n'),
   });
+  const requestV2 = trpc.admin.upstream.requestV2.useMutation({
+    onSuccess: (value) => download('billok-request-' + id + '-v2.json', JSON.stringify(value, null, 2) + '\n'),
+  });
+  const [selectedVersion, setVersion] = useState<1 | 2>(2);
+  const [exchangeLocked, setExchangeLocked] = useState(false);
   if (query.isPending) return <p>Загрузка выпуска…</p>;
   if (query.isError) return <p role="alert">Не удалось загрузить выпуск.</p>;
   const data = query.data;
-  const cards = filterReviewCards(data.cards, filter);
-  const summary = reviewSummary(data.cards);
-  const count = (value: Decision) => summary.decisions[value];
+  const hasV2 = data.cards.some((c) => c.schemaVersion === 2);
+  const version = hasV2 ? 2 : selectedVersion;
+  const votable = (card: Card) =>
+    card.schemaVersion === 2
+      ? ['recommend_adopt', 'adopt_partial'].includes(card.analysis.recommendation)
+      : isVotableRecommendation(card.analysis.recommendation);
+  const reviewable = data.cards.filter(votable);
+  const cards = data.cards.filter(
+    (card) =>
+      filter === 'all' ||
+      (filter !== 'awaiting' &&
+        (filter === 'excluded' || filter === 'implemented'
+          ? card.analysis.recommendation === filter
+          : votable(card) && (filter === 'reviewable' || card.decision.decision === filter))),
+  );
+  const count = (value: DisplayDecision) => reviewable.filter((card) => card.decision.decision === value).length;
   return (
     <div className="min-w-0 space-y-3 pt-3">
       <p className="text-sm" data-testid="upstream-review-summary">
-        Ожидают анализа: {data.pending.length}. Анализ готов: {summary.analyzed}. Неприменимо:{' '}
-        {summary.recommendations.excluded}. Уже реализовано: {summary.recommendations.implemented}. Потенциально новые:{' '}
-        {summary.reviewable}. На решение: {count('pending')}.
+        Ожидают анализа: {data.pending.length}. Анализ готов: {data.cards.length}. Неприменимо:{' '}
+        {data.cards.filter((card) => card.analysis.recommendation === 'excluded').length}. Уже реализовано:{' '}
+        {data.cards.filter((card) => card.analysis.recommendation === 'implemented').length}. Потенциально новые:{' '}
+        {reviewable.length}. На решение: {count('pending')}.
       </p>
       <p className="text-sm" data-testid="upstream-decision-summary">
-        Принято: {count('accepted')}; отклонено: {count('rejected')}; отложено: {count('deferred')}; без решения:{' '}
-        {count('pending')}.
+        Принято: {count('accepted')}; принято частично: {count('accepted_partial')}; отклонено: {count('rejected')};
+        отложено: {count('deferred')}; без решения: {count('pending')}.
       </p>
+      <label className="block text-sm">
+        Версия защищённого обмена
+        <select
+          className="w-full min-w-0 rounded-md border bg-background p-2"
+          value={version}
+          disabled={hasV2 || exchangeLocked || request.isPending || requestV2.isPending}
+          onChange={(e) => setVersion(e.target.value === '1' ? 1 : 2)}
+        >
+          <option value={2}>V2 — актуальный формат</option>
+          <option value={1}>V1 — прежние пакеты</option>
+        </select>
+      </label>
       <Button
         variant="outline"
         className="w-full min-h-11 whitespace-normal"
         disabled={
           request.isPending ||
+          requestV2.isPending ||
           !cryptoReady ||
           (!data.pending.length && !data.cards.length) ||
           (id !== 'initial' && !data.checkedAt)
         }
-        onClick={() => request.mutate({ releaseId: id })}
+        onClick={() => (version === 2 ? requestV2 : request).mutate({ releaseId: id })}
       >
         Выгрузить запрос анализа
       </Button>
-      {request.isError && (
+      {(request.isError || requestV2.isError) && (
         <p role="alert" className="text-sm text-destructive">
           Запрос не создан. Нужны действующий ключ BillOK, актуальная проверка GitHub и установленная ревизия.
         </p>
       )}
       <ProtectedExchange
+        key={version}
         releaseId={id}
+        version={version}
+        onLockChange={setExchangeLocked}
+        reviewCards={reviewable
+          .filter((c) => c.schemaVersion === 2)
+          .map((c) => ({ id: c.id, title: c.analysis.titleRu }))}
         enabled={cryptoEnabled}
         ready={cryptoReady}
         inbox={inbox}
@@ -362,6 +399,32 @@ function ReleasePanel({
           refreshInbox();
         }}
       />
+      {data.candidateStatus === 'unavailable' && (
+        <p className="text-sm" role="status">
+          Актуальные кандидаты связей недоступны. Прежняя подтверждённая история сохранена.
+        </p>
+      )}
+      {data.unmatchedCandidates.length > 0 && (
+        <details className="min-w-0 rounded border p-2">
+          <summary className="cursor-pointer">
+            Кандидаты без соответствующей карточки ({data.unmatchedCandidates.length})
+          </summary>
+          {data.unmatchedCandidates.map((o) => (
+            <div key={o.declaration.cardId + ':' + o.declaration.issueNumber} className="min-w-0 border-t pt-2 text-sm">
+              <a
+                className="block text-primary underline"
+                href={'https://github.com/kurt525/billok/issues/' + o.declaration.issueNumber}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {o.declaration.taskId} · Issue №{o.declaration.issueNumber}
+              </a>
+              <p className="break-all">{o.declaration.cardId}</p>
+              <p>Связь не подтверждена.</p>
+            </div>
+          ))}
+        </details>
+      )}
       <label className="block text-sm" htmlFor={'filter-' + id}>
         Состояние
       </label>
@@ -377,6 +440,7 @@ function ReleasePanel({
         <option value="implemented">Уже реализовано</option>
         <option value="all">Все изменения</option>
         <option value="awaiting">Ожидают анализа</option>
+        <option value="accepted_partial">Принято частично</option>
         {Object.entries(decisions)
           .filter(([key]) => key !== 'pending')
           .map(([key, text]) => (
@@ -393,13 +457,23 @@ function ReleasePanel({
             <ExternalCommit sha={row.sha} />
           </div>
         ))}
-      {cards.map((card) => (
-        <DecisionCard
-          key={card.id + ':' + card.decision.revision + ':' + card.analysisRevision}
-          card={card}
-          refresh={() => query.refetch()}
-        />
-      ))}
+      {cards.map((card) =>
+        card.schemaVersion === 2 ? (
+          <DecisionCardV2
+            key={card.id + ':' + card.decision.revision + ':' + card.analysisRevision}
+            card={card}
+            checkedAt={data.implementationCheckedAt}
+            installedBuild={data.installedBuild}
+            refresh={() => query.refetch()}
+          />
+        ) : (
+          <DecisionCard
+            key={card.id + ':' + card.decision.revision + ':' + card.analysisRevision}
+            card={card}
+            refresh={() => query.refetch()}
+          />
+        ),
+      )}
       {!cards.length && (filter === 'reviewable' || filter === 'pending') && data.cards.length > 0 && (
         <p>Нет карточек в выбранной категории.</p>
       )}

@@ -6,6 +6,8 @@ import { requireOwner } from './owner-access';
 import { readBillokWebAuthnRelyingParty } from './webauthn-relying-party';
 import { logger } from './logger';
 import { readDiscoverySnapshot } from './upstream-snapshot';
+import { readImplementationSnapshot } from './upstream-implementation-contract';
+import { applyImplementationSnapshot } from './upstream-implementation-storage';
 import { snapshotUid } from './upstream-snapshot-status';
 import {
   applyDiscoverySnapshot,
@@ -134,7 +136,15 @@ export async function expireUpstreamExchange(db: PrismaClient, now = new Date())
       ? { OR: [{ serverGeneration: null }, { serverGeneration: { not: generation.generation } }] }
       : {};
     await tx.upstreamCryptoOperation.deleteMany({
-      where: { OR: [{ expiresAt: { lte: now } }, { kind: { in: ['import', 'export'] }, ...stale }] },
+      where: { OR: [{ expiresAt: { lte: now } }, { kind: { in: ['import', 'export', 'decision_review'] }, ...stale }] },
+    });
+    await tx.upstreamDecisionReviewRequest.deleteMany({
+      where: {
+        consumedAt: null,
+        ...(generation
+          ? { OR: [{ expiresAt: { lte: now } }, { serverGeneration: { not: generation.generation } }] }
+          : {}),
+      },
     });
     await tx.upstreamAnalysisRequest.updateMany({
       where: { consumedAt: null, expiresAt: { gt: now }, ...stale },
@@ -151,6 +161,7 @@ export function startUpstreamMaintenance(db: PrismaClient, env: Env = process.en
   const uid = env.BILLOK_UPSTREAM_SNAPSHOT_UID;
   // Local state is only for log deduplication, never the API status.
   let snapshotWarning = false;
+  let implementationWarning = false;
   async function tick() {
     if (running) return;
     running = true;
@@ -166,6 +177,15 @@ export function startUpstreamMaintenance(db: PrismaClient, env: Env = process.en
         } catch {
           if (!snapshotWarning) logger.warn('upstream.snapshot_rejected');
           snapshotWarning = true;
+        }
+      }
+      if (uid !== undefined) {
+        try {
+          await applyImplementationSnapshot(db, await readImplementationSnapshot(snapshotUid(uid)));
+          implementationWarning = false;
+        } catch {
+          if (!implementationWarning) logger.warn('upstream.implementation_snapshot_rejected');
+          implementationWarning = true;
         }
       }
       await enqueueUpstreamNotice(db);

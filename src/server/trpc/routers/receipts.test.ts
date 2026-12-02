@@ -1360,6 +1360,76 @@ describe('saving a receipt for later while it is deleted from the pending list (
     expect(mockDb.receiptItemAssignment.createMany).not.toHaveBeenCalled();
   });
 
+  test('Issue 55: saves the creator’s draft title without losing other receipt JSON fields', async () => {
+    const data = {
+      merchantName: 'Старое название',
+      currency: 'RUB',
+      subtotal: 101,
+      tax: 0,
+      tip: 0,
+      total: 101,
+      personalTips: { u2: 17 },
+      declaredTotalPartsByItem: { pizza: 3 },
+    };
+    mockDb.receipt.findUnique.mockResolvedValue({ ...inGroup, uploadedById: 'u1', extractedData: data });
+    const input = { groupId: 'g1', receiptId: 'r1', title: 'Новое название', expectedDraftTitle: 'Старое название' };
+    await (await caller()).saveForLater(input);
+    expect(mockDb.receipt.update).toHaveBeenCalledWith({
+      where: { id: 'r1' },
+      data: expect.objectContaining({ extractedData: { ...data, merchantName: 'Новое название' } }),
+    });
+  });
+
+  test('Issue 55: rejects a stale draft title without overwriting a concurrent change', async () => {
+    mockDb.receipt.findUnique.mockResolvedValue({
+      ...inGroup,
+      uploadedById: 'u1',
+      extractedData: { merchantName: 'Новый вариант', currency: 'RUB' },
+    });
+    await expect(
+      (await caller()).saveForLater({
+        groupId: 'g1',
+        receiptId: 'r1',
+        title: 'Другой вариант',
+        expectedDraftTitle: 'Старый вариант',
+      }),
+    ).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(mockDb.receipt.update).not.toHaveBeenCalled();
+  });
+
+  test('Issue 55: another member cannot overwrite the creator’s title', async () => {
+    mockDb.receipt.findUnique.mockResolvedValue({
+      ...inGroup,
+      extractedData: { merchantName: 'Чек автора', currency: 'RUB' },
+    });
+    await expect(
+      (await caller()).saveForLater({
+        groupId: 'g1',
+        receiptId: 'r1',
+        title: 'Чужое название',
+        expectedDraftTitle: 'Чек автора',
+      }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(mockDb.receipt.update).not.toHaveBeenCalled();
+  });
+
+  test('Issue 55: saving assignments without a title leaves the stored title and tips untouched', async () => {
+    mockDb.receipt.findUnique.mockResolvedValue({
+      ...inGroup,
+      extractedData: { merchantName: 'Чек автора', currency: 'RUB', personalTips: { u2: 17 } },
+    });
+    await (await caller()).saveForLater({ groupId: 'g1', receiptId: 'r1' });
+    expect(mockDb.receipt.update.mock.calls[0]![0].data).not.toHaveProperty('extractedData');
+  });
+
+  test('Issue 55: cannot save a receipt belonging to another group', async () => {
+    mockDb.receipt.findUnique.mockResolvedValue({ ...inGroup, groupId: 'g2' });
+    await expect((await caller()).saveForLater({ groupId: 'g1', receiptId: 'r1' })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(mockDb.receipt.update).not.toHaveBeenCalled();
+  });
+
   test('a placeholder removed from the group is not saved as the payer (#284)', async () => {
     mockDb.receipt.findUnique.mockResolvedValue(inGroup);
     mockDb.groupMember.findMany.mockResolvedValue([]);

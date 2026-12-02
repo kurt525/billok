@@ -57,11 +57,17 @@ export async function middleware(request: NextRequest) {
 
   const intlResponse = internalRussianPath ? NextResponse.next() : intlMiddleware(request);
   const callbackUrl = `${canonicalPath}${request.nextUrl.search}`;
-  const isSecure = request.nextUrl.protocol === 'https:';
-  const cookieName = isSecure ? '__Secure-authjs.session-token' : 'authjs.session-token';
-
+  // The trusted Auth.js public URL determines the cookie name, even when
+  // TLS terminates before Next.js. Never select a weaker cookie using
+  // proxy headers or an internal HTTP request in a configured deployment.
+  const configuredUrl = process.env.AUTH_URL ?? process.env.NEXTAUTH_URL;
+  let loginBase = request.url;
   let token;
   try {
+    const base = configuredUrl ? new URL(configuredUrl) : new URL(request.url);
+    if (base.protocol !== 'https:' && base.protocol !== 'http:') throw new Error('Invalid auth URL');
+    const cookieName = base.protocol === 'https:' ? '__Secure-authjs.session-token' : 'authjs.session-token';
+    loginBase = base.origin;
     token = await getToken({
       req: request,
       cookieName,
@@ -74,7 +80,7 @@ export async function middleware(request: NextRequest) {
   if (isPublicPage(canonicalPath) || canonicalPath === '/') return intlResponse;
 
   if (!token) {
-    const loginUrl = new URL('/login', request.url);
+    const loginUrl = new URL('/login', loginBase);
     loginUrl.searchParams.set('callbackUrl', callbackUrl);
     return NextResponse.redirect(loginUrl);
   }

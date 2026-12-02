@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
 import { redeemUpstreamImportApproval, type VerifiedImportBinding } from './upstream-import-approval';
-import type { Prisma, PrismaClient } from '@/generated/prisma/client';
+import type {
+  Prisma,
+  PrismaClient,
+  UpstreamAnalysisRequest,
+  UpstreamAnalysisRevision,
+} from '@/generated/prisma/client';
+import { validateAnalysisV2, validateCardV2, approvedScopeV2Schema } from './upstream-v2-contract';
 import initialLedger from './upstream-initial-ledger.json';
 import { AppError } from './app-error';
 import { isVotableRecommendation } from '@/lib/upstream-recommendations';
@@ -13,6 +19,7 @@ import {
 } from './upstream-analysis-contract';
 import {
   changeDecision,
+  DECISIONS,
   decisionCardId,
   DecisionError,
   exportDecisions,
@@ -26,6 +33,10 @@ import { prepareUpstreamNotice } from './upstream-review-notice';
 import { readActiveGeneration, sameGeneration, type ActiveGeneration } from './upstream-generation';
 
 type Store = Prisma.TransactionClient;
+function legacyDecision(value: string): Decision {
+  if (!DECISIONS.includes(value as Decision)) throw new AppError('CONFLICT');
+  return value as Decision;
+}
 export async function lockUpdates(tx: Store) {
   // One project-local transaction lock, also used by discovery and notice enqueue.
   await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(132026013)`;
@@ -201,6 +212,7 @@ export async function issueUpstreamRequest(
   billokSha: string,
   now = new Date(),
   generation?: ActiveGeneration,
+  schemaVersion: 1 | 2 = 1,
 ) {
   return db.$transaction(async (tx) => {
     await lockUpdatesOwner(tx, ownerId);
@@ -215,6 +227,7 @@ export async function issueUpstreamRequest(
     if (!release || (releaseId !== 'initial' && !release.checkedAt)) throw new AppError('BAD_REQUEST');
     const shas = release.discoveries.map((row) => row.sha);
     if (!shas.length || shas.length > 1000) throw new AppError('BAD_REQUEST');
+    const existingCards = await readExistingAnalysisGroups(tx, releaseId, schemaVersion);
     const existing = await tx.upstreamAnalysisRequest.findFirst({
       where: {
         ownerId,
@@ -222,6 +235,7 @@ export async function issueUpstreamRequest(
         releaseRevision: release.revision,
         billokSha,
         serverGeneration: generation?.generation ?? null,
+        analysisSchemaVersion: schemaVersion,
         consumedAt: null,
         expiresAt: { gt: now },
       },
@@ -244,18 +258,20 @@ export async function issueUpstreamRequest(
             billokSha,
             upstreamShas: shas,
             serverGeneration: generation?.generation ?? null,
+            analysisSchemaVersion: schemaVersion,
             expiresAt: new Date(Math.min(generated.expiresAt, generation ? generation.expiresAt * 1000 : Infinity)),
           },
         });
       })());
     if (generation && !sameGeneration(generation, await readActiveGeneration())) throw new AppError('CONFLICT');
     return {
-      schemaVersion: 1,
+      schemaVersion,
       documentType: 'billok-upstream-request',
       requestId: request.id,
       releaseId,
       billokSha,
       upstreamShas: request.upstreamShas,
+      ...(schemaVersion === 2 ? { existingCards } : {}),
       expiresAt: request.expiresAt.toISOString(),
     };
   });
@@ -292,6 +308,124 @@ export async function listUpstreamReleases(db: PrismaClient, ownerId: string, bu
   });
 }
 
+// Existing groups are immutable across analysis revisions. V1 cannot
+// overwrite a card once V2 semantics have been introduced.
+export async function readExistingAnalysisGroups(tx: Store, releaseId: string, version: 1 | 2) {
+  const rows = await tx.upstreamCard.findMany({
+    where: { releaseId },
+    orderBy: { id: 'asc' },
+    include: {
+      discoveries: { select: { sha: true }, orderBy: { sha: 'asc' } },
+      analyses: { orderBy: { revision: 'desc' }, take: 1, select: { revision: true, analysisSchemaVersion: true } },
+    },
+  });
+  return rows.map((row) => {
+    const current = row.analyses[0];
+    const upstreamShas = row.discoveries.map((d) => d.sha);
+    if (
+      !current ||
+      current.revision !== row.analysisRevision ||
+      ![1, 2].includes(current.analysisSchemaVersion) ||
+      (version === 1 && current.analysisSchemaVersion !== 1) ||
+      !upstreamShas.length ||
+      decisionCardId(releaseId, upstreamShas) !== row.id
+    )
+      throw new AppError('CONFLICT');
+    return { cardId: row.id, upstreamShas };
+  });
+}
+
+// Read the original wire vocabulary, not a coerced projection of V2.
+export function storedAnalysis(row: UpstreamAnalysisRevision, upstreamShas: string[]) {
+  const common = {
+    upstreamShas,
+    titleRu: row.titleRu,
+    descriptionRu: row.descriptionRu,
+    billokStateRu: row.billokStateRu,
+    evidenceRu: row.evidenceRu,
+    benefitRu: row.benefitRu,
+    risksRu: row.risksRu,
+    componentsRu: row.componentsRu,
+    migrationRu: row.migrationRu,
+    recommendation: row.recommendation,
+    recommendationReasonRu: row.recommendationReasonRu,
+  };
+  if (row.analysisSchemaVersion === 2)
+    return {
+      schemaVersion: 2 as const,
+      analysis: validateCardV2({ ...common, changeTypes: row.changeTypes, componentsV2: row.componentsV2 }),
+    };
+  if (
+    row.analysisSchemaVersion !== 1 ||
+    row.changeTypes.length ||
+    row.componentsV2 !== null ||
+    !RECOMMENDATIONS.includes(row.recommendation as AnalysisCard['recommendation'])
+  )
+    throw new AppError('CONFLICT');
+  return {
+    schemaVersion: 1 as const,
+    analysis: { ...common, recommendation: row.recommendation as AnalysisCard['recommendation'] },
+  };
+}
+
+export async function readPriorAnalysisV2(tx: Store, releaseId: string) {
+  const cards = await tx.upstreamCard.findMany({
+    where: { releaseId },
+    orderBy: { id: 'asc' },
+    include: {
+      discoveries: { orderBy: { sha: 'asc' } },
+      decision: true,
+      analyses: { orderBy: { revision: 'desc' }, take: 1 },
+    },
+  });
+  return cards.map((c) => {
+    const a = c.analyses[0];
+    if (!a || a.revision !== c.analysisRevision || !c.decision) throw new AppError('CONFLICT');
+    return {
+      cardId: c.id,
+      ...storedAnalysis(
+        a,
+        c.discoveries.map((d) => d.sha),
+      ),
+      analysisRevision: a.revision,
+      decision: c.decision.value,
+      decisionRevision: c.decision.revision,
+      approvedScope: approvedScopeV2Schema.nullable().parse(c.decision.approvedScope),
+    };
+  });
+}
+
+export async function validateStoredAnalysisRequest(
+  tx: Store,
+  request: UpstreamAnalysisRequest,
+  version: 1 | 2,
+  bytes: Uint8Array,
+  checksum: string,
+  build: string,
+  now: Date,
+) {
+  if (request.analysisSchemaVersion !== version) throw new AppError('CONFLICT');
+  const existingCards = await readExistingAnalysisGroups(tx, request.releaseId, version);
+  const base = {
+    requestId: request.id,
+    releaseId: request.releaseId,
+    billokSha: request.billokSha,
+    upstreamShas: request.upstreamShas,
+    expiresAt: request.expiresAt.getTime(),
+    consumed: request.consumedAt !== null,
+  };
+  if (version === 2)
+    return validateAnalysisV2(bytes, checksum, { ...base, schemaVersion: 2, existingCards }, build, now.getTime());
+  const analysis = validateAnalysisFile(bytes, checksum, base, build, now.getTime());
+  const groupBySha = new Map(existingCards.flatMap((c) => c.upstreamShas.map((sha) => [sha, c.cardId] as const)));
+  for (const item of analysis.items) {
+    const group = decisionCardId(request.releaseId, item.upstreamShas);
+    if (!item.upstreamShas.every((sha) => !groupBySha.has(sha) || groupBySha.get(sha) === group))
+      throw new AppError('CONFLICT');
+  }
+  return analysis;
+}
+
 export async function readRelease(tx: Store, releaseId: string) {
   const release = await tx.upstreamRelease.findUnique({
     where: { id: releaseId },
@@ -315,17 +449,19 @@ export async function readRelease(tx: Store, releaseId: string) {
       !analysis ||
       !decision ||
       analysis.revision !== card.analysisRevision ||
+      analysis.analysisSchemaVersion !== 1 ||
+      decision.approvedScope !== null ||
       !RECOMMENDATIONS.includes(analysis.recommendation as AnalysisCard['recommendation'])
     )
       throw new Error('INVALID_STORED_ANALYSIS');
     const current: DecisionRecord = {
       revision: decision.revision,
-      decision: decision.value,
+      decision: legacyDecision(decision.value),
       comment: decision.comment,
       history: decision.history.map((event) => ({
         revision: event.revision,
-        previous: event.previous,
-        decision: event.value,
+        previous: legacyDecision(event.previous),
+        decision: legacyDecision(event.value),
         previousComment: event.previousComment,
         comment: event.comment,
         ownerId: event.ownerId,
@@ -403,11 +539,17 @@ export async function updateUpstreamDecision(
     if (!card?.decision || card.analysisRevision !== input.expectedAnalysisRevision) throw new AppError('CONFLICT');
     const analysis = card.analyses[0];
     // Check under the same advisory lock as import, before any vote/history write.
-    if (!analysis || analysis.revision !== card.analysisRevision || !isVotableRecommendation(analysis.recommendation))
+    if (
+      !analysis ||
+      analysis.revision !== card.analysisRevision ||
+      analysis.analysisSchemaVersion !== 1 ||
+      card.decision.approvedScope !== null ||
+      !isVotableRecommendation(analysis.recommendation)
+    )
       throw new AppError('CONFLICT');
     const current: DecisionRecord = {
       revision: card.decision.revision,
-      decision: card.decision.value,
+      decision: legacyDecision(card.decision.value),
       comment: card.decision.comment,
       history: [],
     };
@@ -485,31 +627,28 @@ async function persistValidatedAnalysis(
   verifiedJson: Uint8Array,
   verifiedChecksum: string,
   currentBillokSha: string,
+  schemaVersion: 1 | 2,
   now = new Date(),
 ) {
   const request = await tx.upstreamAnalysisRequest.findUnique({ where: { id: requestId }, include: { release: true } });
   if (
     !request ||
     request.ownerId !== ownerId ||
+    request.analysisSchemaVersion !== schemaVersion ||
     request.consumedAt ||
     request.release.revision !== request.releaseRevision
   )
     throw new AppError('CONFLICT');
   const state = await tx.upstreamCollectorState.findUnique({ where: { id: 1 } });
   if (!state || state.billokSha !== currentBillokSha) throw new AppError('CONFLICT');
-  const analysis = validateAnalysisFile(
+  const analysis = await validateStoredAnalysisRequest(
+    tx,
+    request,
+    schemaVersion,
     verifiedJson,
     verifiedChecksum,
-    {
-      requestId: request.id,
-      releaseId: request.releaseId,
-      billokSha: request.billokSha,
-      upstreamShas: request.upstreamShas,
-      expiresAt: request.expiresAt.getTime(),
-      consumed: false,
-    },
     currentBillokSha,
-    now.getTime(),
+    now,
   );
   const rows = await tx.upstreamDiscovery.findMany({
     where: { releaseId: request.releaseId, sha: { in: request.upstreamShas } },
@@ -527,11 +666,14 @@ async function persistValidatedAnalysis(
       throw new AppError('CONFLICT');
     const card = await tx.upstreamCard.findUnique({
       where: { id },
-      include: { discoveries: { select: { sha: true } } },
+      include: { discoveries: { select: { sha: true } }, analyses: { orderBy: { revision: 'desc' }, take: 1 } },
     });
     if (
       card &&
-      (card.releaseId !== request.releaseId ||
+      (!card.analyses[0] ||
+        ![1, 2].includes(card.analyses[0].analysisSchemaVersion) ||
+        (schemaVersion === 1 && card.analyses[0].analysisSchemaVersion !== 1) ||
+        card.releaseId !== request.releaseId ||
         card.discoveries.length !== item.upstreamShas.length ||
         card.discoveries.some((row) => !item.upstreamShas.includes(row.sha)))
     )
@@ -566,6 +708,8 @@ async function persistValidatedAnalysis(
         migrationRu: item.migrationRu,
         recommendation: item.recommendation,
         recommendationReasonRu: item.recommendationReasonRu,
+        analysisSchemaVersion: schemaVersion,
+        ...('componentsV2' in item ? { changeTypes: item.changeTypes, componentsV2: item.componentsV2 } : {}),
       },
     });
   }
@@ -607,6 +751,7 @@ export async function commitVerifiedUpstreamAnalysisInTransaction(tx: Store, inp
     request.releaseId !== binding.releaseId ||
     request.releaseRevision !== binding.releaseRevision ||
     request.billokSha !== binding.billokSha ||
+    request.analysisSchemaVersion !== binding.envelopeVersion ||
     input.currentBillokSha !== binding.billokSha ||
     createHash('sha256').update(input.verifiedJson).digest('hex') !== binding.fileHash ||
     input.verifiedChecksum !== binding.fileHash
@@ -625,6 +770,7 @@ export async function commitVerifiedUpstreamAnalysisInTransaction(tx: Store, inp
     input.verifiedJson,
     input.verifiedChecksum,
     input.currentBillokSha,
+    binding.envelopeVersion,
   );
   await tx.securityEvent.create({
     data: {
