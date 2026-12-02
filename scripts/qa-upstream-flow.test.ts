@@ -7,6 +7,8 @@ import { createHash, generateKeyPairSync, randomBytes, sign as signBytes } from 
 import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { checkRateLimit, peekRateLimit } from '../src/server/lib/rate-limit';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import EmbeddedPostgres from 'embedded-postgres';
@@ -301,6 +303,32 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       impersonating: null,
       locale: 'ru',
     });
+    // Real 8/2s server limiter: the integration scenario must not rely on
+    // GnuPG or PostgreSQL being slow enough to stay within the window.
+    const cryptoRateKey = 'upstream-crypto:' + owner.id;
+    const paced =
+      <A extends unknown[], R>(operation: (...args: A) => Promise<R>) =>
+      async (...args: A): Promise<R> => {
+        const budget = peekRateLimit(cryptoRateKey, 8);
+        if (!budget.allowed) {
+          expect(budget.retryAfterMs).toBeLessThanOrEqual(2000);
+          await sleep(budget.retryAfterMs + 20);
+        }
+        expect(peekRateLimit(cryptoRateKey, 8).allowed).toBe(true);
+        return operation(...args);
+      };
+    const pacedCrypto = {
+      proveKey: paced(caller.admin.upstream.proveKey),
+      confirmKey: paced(caller.admin.upstream.confirmKey),
+      prepareImport: paced(caller.admin.upstream.prepareImport),
+      confirmImport: paced(caller.admin.upstream.confirmImport),
+      prepareImportV2: paced(caller.admin.upstream.prepareImportV2),
+      requestReview: paced(caller.admin.upstream.requestReview),
+      prepareReview: paced(caller.admin.upstream.prepareReview),
+      cancelCrypto: paced(caller.admin.upstream.cancelCrypto),
+      prepareExportV2: paced(caller.admin.upstream.prepareExportV2),
+      confirmExport: paced(caller.admin.upstream.confirmExport),
+    };
     const ordinary = await store.user.create({
       data: { email: 'upstream-ordinary-qa@mail.ru', name: 'QA ordinary', emailVerified: new Date() },
     });
@@ -314,6 +342,12 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       impersonating: null,
       locale: 'ru',
     });
+
+    for (let i = 0; i < 8; i++) expect(checkRateLimit(cryptoRateKey, 8, 2000).allowed).toBe(true);
+    await expect(caller.admin.upstream.cancelCrypto({ operationId: '0'.repeat(32) })).rejects.toMatchObject({
+      code: 'TOO_MANY_REQUESTS',
+    });
+    console.log('FLOW_CRYPTO_REAL_BURST_LIMIT=PASS');
 
     const env = { NEXTAUTH_URL: 'https://billok.ru', BILLOK_WEBAUTHN_RP_ID: 'billok.ru' };
     let counter = 0;
@@ -591,9 +625,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
         select: { expiresAt: true },
       });
       await store.upstreamCryptoOperation.update({ where: { id: reg.operationId }, data: { expiresAt: new Date(0) } });
-      await expect(
-        caller.admin.upstream.proveKey({ operationId: reg.operationId, signature: b64(signature) }),
-      ).rejects.toThrow();
+      await expect(pacedCrypto.proveKey({ operationId: reg.operationId, signature: b64(signature) })).rejects.toThrow();
       // This is a disposable QA fixture, not a way to restore expired production operations.
       await store.upstreamCryptoOperation.update({
         where: { id: reg.operationId },
@@ -605,18 +637,16 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       const refreshed = { ownerId: owner.id, sessionHash: await upstreamSessionFingerprint(store, headers, owner.id) };
       expect(refreshed).toEqual(actor);
       await refresh(randomBytes(32).toString('base64url'));
-      await expect(
-        caller.admin.upstream.proveKey({ operationId: reg.operationId, signature: b64(signature) }),
-      ).rejects.toThrow();
+      await expect(pacedCrypto.proveKey({ operationId: reg.operationId, signature: b64(signature) })).rejects.toThrow();
       await refresh();
-      const prepared = await caller.admin.upstream.proveKey({
+      const prepared = await pacedCrypto.proveKey({
         operationId: reg.operationId,
         signature: b64(signature),
       });
       console.log('FLOW_COOKIE_REFRESH_REGISTRATION=PASS');
       const token = await approve('UPSTREAM_KEY_CHANGE', prepared.targetId);
       await refresh();
-      await caller.admin.upstream.confirmKey({ operationId: prepared.operationId, approvalToken: token });
+      await pacedCrypto.confirmKey({ operationId: prepared.operationId, approvalToken: token });
       await expect(confirmKeyChange(store, actor, prepared.operationId, token)).rejects.toThrow();
     };
     await register();
@@ -795,7 +825,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     const p = await packet('Анализ 01.12.2026 (первый).json', 'Первичный анализ');
     const beforeRejected = await store.upstreamAnalysisRequest.count({ where: { consumedAt: { not: null } } });
     const badInput = { releaseId: day, containerId: p.id, expectedHash: '0'.repeat(64) };
-    await expect(caller.admin.upstream.prepareImport(badInput)).rejects.toThrow();
+    await expect(pacedCrypto.prepareImport(badInput)).rejects.toThrow();
     await expect(
       ordinaryCaller.admin.upstream.prepareImport({ releaseId: day, containerId: p.id }),
     ).rejects.toMatchObject({ code: 'FORBIDDEN' });
@@ -870,7 +900,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     await writeFile(p.file, p.cipher, { mode: 0o600 });
     console.log('FLOW_INVALID_SIGNED_ANALYSIS_AND_CHECKSUM=PASS');
 
-    const preview = await caller.admin.upstream.prepareImport({ releaseId: day, containerId: p.id });
+    const preview = await pacedCrypto.prepareImport({ releaseId: day, containerId: p.id });
     expect(preview.verifiedHash).toBe(p.sha);
     expect(
       await validateUpstreamApprovalTarget(
@@ -891,7 +921,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     });
     await store.passkeyCredential.update({ where: { id: extra.rowId }, data: { revokedAt: new Date() } });
     await expect(
-      caller.admin.upstream.confirmImport({ operationId: preview.operationId, approvalToken: revokedProof }),
+      pacedCrypto.confirmImport({ operationId: preview.operationId, approvalToken: revokedProof }),
     ).rejects.toMatchObject({ code: 'FORBIDDEN' });
     expect(
       (await store.ownerPasskeyActionProof.findUniqueOrThrow({ where: { id: revokedRow.id } })).consumedAt,
@@ -915,7 +945,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     console.log('FLOW_REVOKED_PASSKEY=PASS');
     const token = await approve('UPSTREAM_IMPORT', preview.targetId);
     await expect(
-      caller.admin.upstream.confirmImport({ operationId: preview.operationId, approvalToken: 'x'.repeat(43) }),
+      pacedCrypto.confirmImport({ operationId: preview.operationId, approvalToken: 'x'.repeat(43) }),
     ).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
     // Replace the incoming file after preview: immutable stored bytes must win.
@@ -1496,7 +1526,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       ).find((row) => row.label === name + '.gpg')!;
       return { id: entry.id, hash: hash(bytes), containerHash: hash(cipher) };
     }
-    const prepareV2 = (containerId: string) => caller.admin.upstream.prepareImportV2({ releaseId: day, containerId });
+    const prepareV2 = (containerId: string) => pacedCrypto.prepareImportV2({ releaseId: day, containerId });
     const wrongVersion = await analysisV2File('analysis-v2-with-v1-request', legacyRequest.requestId);
     await expect(prepareV2(wrongVersion.id)).rejects.toThrow();
     const wrongGroup = await analysisV2File('analysis-v2-regrouping', v2Request.requestId, [
@@ -1554,7 +1584,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     ).toBeNull();
     await store.$executeRawUnsafe('DROP TRIGGER qa_fail_analysis_v2 ON "UpstreamAnalysisRequest"');
     await store.$executeRawUnsafe('DROP FUNCTION qa_fail_analysis_v2()');
-    const importedV2 = await caller.admin.upstream.confirmImport({
+    const importedV2 = await pacedCrypto.confirmImport({
       operationId: analysisPreview.operationId,
       approvalToken: v2ImportToken,
     });
@@ -1594,7 +1624,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       store.upstreamDecision.findMany({ where: { cardId: { in: [cardId, extraCardId] } }, orderBy: { cardId: 'asc' } });
     const initialVotes = await voteState(),
       initialHistory = await store.upstreamDecisionEvent.count();
-    const issue = () => caller.admin.upstream.requestReview({ releaseId: day, cardIds: [cardId, extraCardId] });
+    const issue = () => pacedCrypto.requestReview({ releaseId: day, cardIds: [cardId, extraCardId] });
     await expect(
       issueDecisionReviewRequest(store, { ...actor, ownerId: ordinary.id }, day, [cardId]),
     ).rejects.toThrow();
@@ -1699,7 +1729,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     await expect(prepareDecisionReview(store, actor, day, file1)).rejects.toThrow();
     const req2 = await issue(),
       file2 = await reviewFile('v2-valid-review', req2);
-    const reviewPreview2 = await caller.admin.upstream.prepareReview({ releaseId: day, containerId: file2 });
+    const reviewPreview2 = await pacedCrypto.prepareReview({ releaseId: day, containerId: file2 });
     const beforeReview = await voteState(),
       beforeEvents = await store.upstreamDecisionEvent.count();
     const oldHistory = await store.upstreamDecisionEvent.findMany({
@@ -1743,12 +1773,19 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     await store.$executeRawUnsafe('DROP TRIGGER qa_fail_review_commit ON "UpstreamDecisionReviewRequest"');
     await store.$executeRawUnsafe('DROP FUNCTION qa_fail_review_commit()');
     const beforeRelease = await store.upstreamRelease.findUniqueOrThrow({ where: { id: day } });
+    // A fresh window guarantees BOTH concurrent requests reach the domain
+    // operation; do not let rate limiting simulate a rejected replay.
+    await sleep(2020);
     const results = await Promise.allSettled([
       caller.admin.upstream.confirmReview({ operationId: reviewPreview2.operationId, approvalToken: token2 }),
       caller.admin.upstream.confirmReview({ operationId: reviewPreview2.operationId, approvalToken: token2 }),
     ]);
     expect(results.filter((x) => x.status === 'fulfilled')).toHaveLength(1);
     expect(results.filter((x) => x.status === 'rejected')).toHaveLength(1);
+    const replay = results.find((x) => x.status === 'rejected');
+    expect(replay).toBeDefined();
+    if (replay?.status === 'rejected') expect(replay.reason).not.toMatchObject({ code: 'TOO_MANY_REQUESTS' });
+
     const first = await store.upstreamDecision.findUniqueOrThrow({ where: { cardId } });
     const reviewSecond = await store.upstreamDecision.findUniqueOrThrow({ where: { cardId: extraCardId } });
     expect(first.value).toBe('accepted_partial');
@@ -1855,7 +1892,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     });
     const nextReview = await issue();
     const nextReviewFile = await reviewFile('v2-review-previous-scope-ui', nextReview);
-    const nextReviewPreview = await caller.admin.upstream.prepareReview({
+    const nextReviewPreview = await pacedCrypto.prepareReview({
       releaseId: day,
       containerId: nextReviewFile,
     });
@@ -1863,13 +1900,13 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     expect(previousPartial.previousComponents).toHaveLength(1);
     expect(previousPartial.previousComponents[0]?.targetRu).toBe('Версия 2');
     expect(previousPartial.proposedComponents[0]?.targetRu).toBe('Версия 3');
-    await caller.admin.upstream.cancelCrypto({ operationId: nextReviewPreview.operationId });
+    await pacedCrypto.cancelCrypto({ operationId: nextReviewPreview.operationId });
     expect(await voteState()).toEqual(decisionsBeforeReanalysis);
     console.log('FLOW_V2_OWNER_VIEW_HISTORICAL_SCOPE_REVIEW_PREVIEW=PASS');
     expect(await validateUpstreamApprovalTarget(store, actor, 'UPSTREAM_EXPORT', staleV2Export.targetId)).toBe(false);
     await expect(confirmDecisionExport(store, actor, staleV2Export.operationId, staleV2Token)).rejects.toThrow();
     await cancelCryptoOperation(store, actor, staleV2Export.operationId);
-    const exportV2 = await caller.admin.upstream.prepareExportV2({ releaseId: day });
+    const exportV2 = await pacedCrypto.prepareExportV2({ releaseId: day });
     const exportV2Token = await approve('UPSTREAM_EXPORT', exportV2.targetId);
     await expect(
       confirmDecisionExport(store, { ...actor, sessionHash: '7'.repeat(64) }, exportV2.operationId, exportV2Token),
@@ -1889,7 +1926,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       ).consumedAt,
     ).toBeNull();
     qa.workers.sign = oldSignWorker;
-    const exportedV2 = await caller.admin.upstream.confirmExport({
+    const exportedV2 = await pacedCrypto.confirmExport({
       operationId: exportV2.operationId,
       approvalToken: exportV2Token,
     });
@@ -2176,8 +2213,8 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       linkedTask: '-',
       linkedPullRequest: null,
     });
-    const linkedExport = await caller.admin.upstream.prepareExportV2({ releaseId: day });
-    const linkedCipher = await caller.admin.upstream.confirmExport({
+    const linkedExport = await pacedCrypto.prepareExportV2({ releaseId: day });
+    const linkedCipher = await pacedCrypto.confirmExport({
       operationId: linkedExport.operationId,
       approvalToken: await approve('UPSTREAM_EXPORT', linkedExport.targetId),
     });
