@@ -58,6 +58,8 @@ class Api:
             return {"commit": {"sha": self.head}}
         if endpoint == b + "/branches/main":
             return {"commit": {"sha": L}}
+        if endpoint.startswith(b + "/issues?state=all"):
+            return []
         if endpoint.startswith(u + "/compare/" + B + "..." + R):
             return comparison(B, [R])
         if endpoint.startswith(u + "/compare/" + R + "..." + N):
@@ -271,6 +273,196 @@ class ReviewTests(unittest.TestCase):
             with self.assertRaises(r.ReviewError):
                 r.run(lp, link, Api(R))
             self.assertEqual(list(target.iterdir()), [])
+
+
+def link_declaration():
+    return {
+        "schemaVersion": 1, "documentType": "billok-upstream-link", "repository": r.BILLOK,
+        "taskId": "TASK-BILLOK-019", "issueNumber": 55, "releaseId": "initial",
+        "cardId": r.hashlib.sha256(("initial:" + A + "," + C).encode()).hexdigest(),
+        "upstreamShas": [A, C], "selectedShas": [A], "mode": "partial",
+        "units": [{"unitId": r.digest(["billok-upstream-unit-v2", [A], "typescript"]),
+                   "definitionHash": "d" * 64, "componentKey": "typescript", "upstreamShas": [A]}],
+    }
+
+
+class ImplementationApi:
+    def __init__(self, merged=False):
+        self.calls = []
+        self.failure = None
+        self.issue = {"id": 1001, "number": 55, "state": "open", "title": "TASK-BILLOK-019: Проверка",
+                      "repository_url": "https://api.github.com/repos/" + r.BILLOK,
+                      "updated_at": "2026-12-01T10:00:00Z",
+                      "body": "Обычное описание\n" + r.ISSUE_LINK_MARKER + "\n" +
+                              r.canonical_json([link_declaration()]) + "\n-->\n"}
+        self.pr = {
+            "id": 1002, "number": 56, "state": "closed" if merged else "open",
+            "title": "TASK-BILLOK-019: Реализация", "body": r.PR_LINK_MARKER,
+            "updated_at": "2026-12-01T10:00:00Z", "merged": merged, "draft": False,
+            "merge_commit_sha": L if merged else N,
+            "head": {"sha": N, "repo": {"full_name": r.BILLOK}, "ref": "billok/issue55"},
+            "base": {"sha": B, "repo": {"full_name": r.BILLOK}, "ref": "main"},
+        }
+        self.manifest = {"schemaVersion": 1, "documentType": "billok-upstream-pr-implementation",
+                         "repository": r.BILLOK, "taskId": "TASK-BILLOK-019", "pullRequest": 56,
+                         "declarations": [link_declaration()]}
+        self.merge_manifest = None
+        self.run = {"id": 1234, "head_sha": L, "head_branch": "main", "path": ".github/workflows/billok-ci.yml",
+                    "repository": {"full_name": r.BILLOK}, "head_repository": {"full_name": r.BILLOK},
+                    "status": "completed", "conclusion": "success", "event": "push", "run_attempt": 1,
+                    "updated_at": "2026-12-01T11:00:00Z"}
+        self.jobs = [{"id": 3000 + i, "run_id": 1234, "head_sha": L, "name": name,
+                      "status": "completed", "conclusion": "success"} for i, name in enumerate(r.IMPLEMENTATION_CI_JOBS)]
+        self.main = L
+        self.changed_issue = False
+
+    def __call__(self, endpoint):
+        self.calls.append(endpoint)
+        if self.failure and self.failure in endpoint:
+            raise r.ReviewError("network")
+        prefix = "repos/" + r.BILLOK
+        if endpoint.startswith(prefix + "/issues?"):
+            return [copy.deepcopy(self.issue)]
+        if endpoint == prefix + "/issues/55":
+            result = copy.deepcopy(self.issue)
+            if self.changed_issue:
+                result["state"] = "closed"
+            return result
+        if endpoint.startswith(prefix + "/pulls?"):
+            return [copy.deepcopy(self.pr)]
+        if endpoint == prefix + "/pulls/56":
+            return copy.deepcopy(self.pr)
+        if endpoint.startswith(prefix + "/contents/" + r.IMPLEMENTATION_MANIFEST + "?ref="):
+            value = self.merge_manifest if endpoint.endswith(L) and self.merge_manifest is not None else self.manifest
+            raw = r.canonical_json(value).encode("utf-8")
+            return {"type": "file", "path": r.IMPLEMENTATION_MANIFEST, "size": len(raw), "encoding": "base64",
+                    "content": r.base64.b64encode(raw).decode(),
+                    "sha": r.hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()}
+        if endpoint.startswith(prefix + "/actions/workflows/billok-ci.yml/runs?"):
+            return {"total_count": 1, "workflow_runs": [copy.deepcopy(self.run)]}
+        if endpoint.startswith(prefix + "/actions/runs/1234/jobs?"):
+            return {"total_count": len(self.jobs), "jobs": copy.deepcopy(self.jobs)}
+        if endpoint == prefix + "/actions/runs/1234":
+            return copy.deepcopy(self.run)
+        if endpoint == prefix + "/branches/main":
+            return {"commit": {"sha": self.main}}
+        if endpoint.startswith(prefix + "/compare/" + L + "..."):
+            return {"status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": L}}
+        raise AssertionError(endpoint)
+
+
+class ImplementationTests(unittest.TestCase):
+    def test_cross_language_declaration_digest(self):
+        self.assertEqual(r.digest(r.declaration(link_declaration())),
+                         "f5eea40cfd9147b0f97c7d4daba9069e30b95154d6731616608e5d6311039e1e")
+
+    def collect(self, api):
+        return r.collect_implementation(api, api.main, r.parse_timestamp("2026-12-01T12:00:00Z"))
+
+    def test_explicit_partial_declaration_and_immutable_pr(self):
+        api = ImplementationApi()
+        row = self.collect(api)["observations"][0]
+        self.assertEqual(row["declaration"], link_declaration())
+        self.assertEqual(row["issueStatus"], "issue_open")
+        self.assertEqual(row["pullRequests"][0]["status"], "pr_open")
+        self.assertIsNone(row["pullRequests"][0]["mergedSha"])
+        self.assertIsNone(row["pullRequests"][0]["mainCi"])
+        self.assertNotIn("deployedSha", row["pullRequests"][0])
+        self.assertIn("repos/" + r.BILLOK + "/contents/" + r.IMPLEMENTATION_MANIFEST + "?ref=" + N, api.calls)
+        api.pr["draft"] = True
+        self.assertEqual(self.collect(api)["observations"][0]["pullRequests"][0]["status"], "pr_draft")
+        api.pr["state"] = "closed"
+        self.assertEqual(self.collect(api)["observations"][0]["pullRequests"][0]["status"], "pr_closed")
+        api.pr["state"], api.pr["draft"] = "open", False
+        api.issue["state"] = "closed"
+        self.assertEqual(self.collect(api)["observations"][0]["issueStatus"], "issue_closed")
+
+    def test_merged_and_main_ci_are_not_deployment(self):
+        api = ImplementationApi(merged=True)
+        row = self.collect(api)["observations"][0]["pullRequests"][0]
+        self.assertEqual(row["status"], "pr_merged")
+        self.assertEqual(row["mergedSha"], L)
+        self.assertEqual(row["mainCi"]["headSha"], L)
+        self.assertEqual(len(row["mainCi"]["jobs"]), 5)
+        self.assertNotIn("deployedSha", row)
+        self.assertIn("repos/" + r.BILLOK + "/contents/" + r.IMPLEMENTATION_MANIFEST + "?ref=" + L, api.calls)
+        api.run["conclusion"] = "failure"
+        self.assertIsNone(self.collect(api)["observations"][0]["pullRequests"][0]["mainCi"])
+
+    def test_rejects_foreign_pr_or_changed_manifest(self):
+        for modify in [
+            lambda a: a.pr["head"]["repo"].update(full_name="foreign/repo"),
+            lambda a: a.pr["base"].update(ref="develop"),
+            lambda a: a.manifest.update(pullRequest=57),
+            lambda a: a.manifest["declarations"][0].update(mode="full"),
+            lambda a: a.manifest["declarations"][0].update(ownerComment="secret"),
+            lambda a: setattr(a, "merge_manifest", {**a.manifest, "declarations": []}),
+        ]:
+            api = ImplementationApi(merged=True)
+            modify(api)
+            with self.assertRaises(r.ReviewError):
+                self.collect(api)
+
+    def test_rejects_false_ci_and_incomplete_pages(self):
+        for modify in [
+            lambda a: a.run.update(head_sha=N),
+            lambda a: a.run.update(head_branch="billok/issue55"),
+            lambda a: a.jobs[0].update(head_sha=N),
+            lambda a: a.jobs[0].update(conclusion="failure"),
+            lambda a: a.jobs[0].update(name=a.jobs[1]["name"]),
+            lambda a: a.jobs.pop(),
+        ]:
+            api = ImplementationApi(merged=True)
+            modify(api)
+            with self.assertRaises(r.ReviewError):
+                self.collect(api)
+        with self.assertRaises(r.ReviewError):
+            r.pages(lambda _: {"total_count": 2, "jobs": [{"id": 1}]}, "fixed", "jobs")
+
+    def test_ignores_free_text_and_rejects_invalid_issue(self):
+        api = ImplementationApi()
+        api.pr["body"] = "Closes #55; задача TASK-BILLOK-019"
+        self.assertEqual(self.collect(api)["observations"][0]["pullRequests"], [])
+        api.issue["body"] = "Карточка, Issue #55 и PR #56"
+        self.assertEqual(self.collect(api)["observations"], [])
+        for body in [
+            r.ISSUE_LINK_MARKER + "\n" + r.canonical_json([link_declaration()]).replace('"schemaVersion":1', '"schemaVersion":1,"schemaVersion":1') + "\n-->",
+            r.ISSUE_LINK_MARKER + "\n" + r.canonical_json([{**link_declaration(), "issueNumber": 99}]) + "\n-->",
+            r.ISSUE_LINK_MARKER + "\n" + r.canonical_json([{**link_declaration(), "cardId": "0"*64}]) + "\n-->",
+        ]:
+            api = ImplementationApi()
+            api.issue["body"] = body
+            with self.assertRaises(r.ReviewError):
+                self.collect(api)
+        api = ImplementationApi()
+        api.changed_issue = True
+        with self.assertRaises(r.ReviewError):
+            self.collect(api)
+
+    def test_snapshot_failure_leaves_previous_bytes_and_discovery(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            lp = root / "ledger.json"
+            lp.write_text(json.dumps(ledger()))
+            exchange = root / "exchange"
+            exchange.mkdir(mode=0o750)
+            state_dir = root / "state"
+            impl = ImplementationApi()
+            discover = Api()
+            def combined(endpoint):
+                if endpoint.startswith("repos/" + r.BILLOK + "/issues") or endpoint.startswith("repos/" + r.BILLOK + "/pulls") or "/contents/" in endpoint:
+                    return impl(endpoint)
+                return discover(endpoint)
+            r.run(lp, state_dir, combined, exchange)
+            f = exchange / "implementation.json"
+            before = f.read_bytes()
+            self.assertEqual(before, (r.canonical_json(json.loads(before)) + "\n").encode())
+            self.assertEqual(f.stat().st_mode & 0o777, 0o640)
+            impl.failure = "/contents/"
+            self.assertEqual(r.run(lp, state_dir, combined, exchange)["result"], "PASS")
+            self.assertEqual(f.read_bytes(), before)
+            self.assertEqual(json.loads((exchange / "snapshot.json").read_bytes())["documentType"],
+                             "billok-upstream-discovery")
 
 
 if __name__ == "__main__":

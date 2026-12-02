@@ -3,8 +3,10 @@
 export const RECOMMENDATIONS = ['implemented', 'excluded', 'candidate', 'analyze', 'recommend_adopt'] as const;
 export type Recommendation = (typeof RECOMMENDATIONS)[number];
 
-export const recommendationLabels: Record<Recommendation, string> = {
+export type DisplayRecommendation = Recommendation | 'adopt_partial';
+export const recommendationLabels: Record<DisplayRecommendation, string> = {
   recommend_adopt: 'Рекомендую принять',
+  adopt_partial: 'Рекомендую принять частично',
   candidate: 'Возможное внедрение',
   excluded: 'Неприменимо',
   implemented: 'Уже реализовано',

@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { createHash } from 'node:crypto';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import { logger } from './logger';
@@ -95,7 +96,7 @@ export function parseDeploymentDate(value: unknown, build: Pick<BuildInfo, 'vers
 // and private/public probes. Read at query time (not at startup): confirmation
 // can arrive after the container is already running. Never infer from mtime,
 // image creation, process start or GitHub. Missing/stale evidence is not a date.
-export function getDeploymentDate(build: Pick<BuildInfo, 'version' | 'commitSha'>): string | null {
+export function getDeploymentReceipt(build: Pick<BuildInfo, 'version' | 'commitSha'>) {
   let fd: number | undefined;
   try {
     fd = fs.openSync(
@@ -103,14 +104,40 @@ export function getDeploymentDate(build: Pick<BuildInfo, 'version' | 'commitSha'
       fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
     );
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== 0 || (stat.mode & 0o022) !== 0 || stat.size > 4096) return null;
+    if (
+      !stat.isFile() ||
+      stat.uid !== 0 ||
+      stat.nlink !== 1 ||
+      (stat.mode & 0o022) !== 0 ||
+      stat.size <= 0 ||
+      stat.size > 4096
+    )
+      return null;
     const buffer = Buffer.alloc(4097);
     const length = fs.readSync(fd, buffer, 0, buffer.length, 0);
-    if (length > 4096) return null;
-    return parseDeploymentDate(JSON.parse(buffer.subarray(0, length).toString('utf8')), build);
+    const after = fs.fstatSync(fd);
+    if (
+      length !== stat.size ||
+      after.size !== stat.size ||
+      after.ino !== stat.ino ||
+      after.dev !== stat.dev ||
+      after.mtimeMs !== stat.mtimeMs ||
+      after.ctimeMs !== stat.ctimeMs ||
+      after.uid !== stat.uid ||
+      after.mode !== stat.mode ||
+      after.nlink !== 1
+    )
+      return null;
+    const bytes = buffer.subarray(0, length);
+    const deployedAt = parseDeploymentDate(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)), build);
+    return deployedAt ? { deployedAt, receiptHash: createHash('sha256').update(bytes).digest('hex') } : null;
   } catch {
     return null;
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
+}
+
+export function getDeploymentDate(build: Pick<BuildInfo, 'version' | 'commitSha'>): string | null {
+  return getDeploymentReceipt(build)?.deployedAt ?? null;
 }

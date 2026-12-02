@@ -4,13 +4,15 @@ import { requireOwner } from '@/server/lib/owner-access';
 import { AppError } from '@/server/lib/app-error';
 import { isAnalysisReleaseId } from '@/server/lib/upstream-analysis-contract';
 import { DECISIONS } from '@/server/lib/upstream-review-decisions';
+import { DECISIONS_V2, approvedScopeV2Schema } from '@/server/lib/upstream-v2-contract';
+import { updateUpstreamDecisionV2 } from '@/server/lib/upstream-decision-review-storage';
 import { getBuildInfo } from '@/server/lib/build-info';
+import { readReleaseView, readDecisionHistoryView } from '@/server/lib/upstream-release-view';
 import { listIncomingPackages } from '@/server/lib/upstream-inbox';
 import {
   issueUpstreamRequest,
   listUpstreamReleases,
   lockUpdatesOwner,
-  readRelease,
   updateUpstreamDecision,
 } from '@/server/lib/upstream-storage';
 
@@ -22,10 +24,14 @@ import {
   prepareKeyRevocation,
   confirmKeyChange,
   prepareAnalysisImport,
+  prepareAnalysisImportV2,
   confirmAnalysisImport,
   prepareDecisionExport,
   confirmDecisionExport,
   cancelCryptoOperation,
+  issueDecisionReviewRequest,
+  prepareDecisionReview,
+  confirmDecisionReview,
 } from '@/server/lib/upstream-crypto-operations';
 import { cryptoEnabled } from '@/server/lib/upstream-crypto-client';
 import { readActiveGeneration } from '@/server/lib/upstream-generation';
@@ -67,32 +73,13 @@ export const upstreamRouter = createTRPCRouter({
   release: adminProcedure.input(release).query(async ({ ctx, input }) =>
     ctx.db.$transaction(async (tx) => {
       await lockUpdatesOwner(tx, ctx.user.id);
-      const data = await readRelease(tx, input.releaseId);
-      return {
-        ...data,
-        cards: data.cards.map(({ decision, ...card }) => ({ ...card, decision: { ...decision, history: [] } })),
-      };
+      return readReleaseView(tx, input.releaseId);
     }),
   ),
   history: adminProcedure.input(z.strictObject({ cardId, before: revision.optional() })).query(async ({ ctx, input }) =>
     ctx.db.$transaction(async (tx) => {
       await lockUpdatesOwner(tx, ctx.user.id);
-      const history = await tx.upstreamDecisionEvent.findMany({
-        where: { cardId: input.cardId, ...(input.before === undefined ? {} : { revision: { lt: input.before } }) },
-        orderBy: { revision: 'desc' },
-        take: 51,
-        select: {
-          revision: true,
-          previous: true,
-          value: true,
-          previousComment: true,
-          comment: true,
-          analysisRevision: true,
-          changedAt: true,
-        },
-      });
-      const items = history.slice(0, 50);
-      return { items, next: history.length > 50 ? (items.at(-1)?.revision ?? null) : null };
+      return readDecisionHistoryView(tx, input.cardId, input.before);
     }),
   ),
   request: adminProcedure.input(release).mutation(async ({ ctx, input }) => {
@@ -104,6 +91,16 @@ export const upstreamRouter = createTRPCRouter({
     if (!generation) throw new AppError('CONFLICT');
     return withGenerationLease(() =>
       issueUpstreamRequest(ctx.db, ctx.user.id, input.releaseId, build, new Date(), generation),
+    );
+  }),
+  requestV2: adminProcedure.input(release).mutation(async ({ ctx, input }) => {
+    const build = getBuildInfo().commitSha;
+    const state = await ctx.db.upstreamCollectorState.findUnique({ where: { id: 1 } });
+    if (!state || state.billokSha !== build || !/^[a-f0-9]{40}$/u.test(build)) throw new AppError('CONFLICT');
+    const generation = cryptoEnabled() ? await readActiveGeneration() : null;
+    if (!generation) throw new AppError('CONFLICT');
+    return withGenerationLease(() =>
+      issueUpstreamRequest(ctx.db, ctx.user.id, input.releaseId, build, new Date(), generation, 2),
     );
   }),
   decision: adminProcedure
@@ -118,6 +115,44 @@ export const upstreamRouter = createTRPCRouter({
       }),
     )
     .mutation(({ ctx, input }) => updateUpstreamDecision(ctx.db, ctx.user.id, input)),
+
+  decisionV2: adminProcedure
+    .input(
+      z.strictObject({
+        cardId,
+        expectedRevision: revision,
+        expectedAnalysisRevision: revision.min(1),
+        decision: z.enum(DECISIONS_V2),
+        approvedScope: approvedScopeV2Schema.nullable(),
+        comment: z.string().max(2000),
+        acknowledgeLinkedTask: z.boolean(),
+      }),
+    )
+    .mutation(({ ctx, input }) => updateUpstreamDecisionV2(ctx.db, ctx.user.id, input)),
+  requestReview: adminProcedure
+    .input(
+      z.strictObject({
+        releaseId: z.string().max(10).refine(isAnalysisReleaseId),
+        cardIds: z
+          .array(cardId)
+          .min(1)
+          .max(100)
+          .refine((ids) => new Set(ids).size === ids.length),
+      }),
+    )
+    .mutation(async ({ ctx, input }) =>
+      issueDecisionReviewRequest(ctx.db, await cryptoActor(ctx), input.releaseId, input.cardIds),
+    ),
+  prepareReview: adminProcedure
+    .input(z.strictObject({ releaseId: z.string().max(10).refine(isAnalysisReleaseId), containerId: cardId }))
+    .mutation(async ({ ctx, input }) =>
+      prepareDecisionReview(ctx.db, await cryptoActor(ctx), input.releaseId, input.containerId),
+    ),
+  confirmReview: adminProcedure
+    .input(confirmation)
+    .mutation(async ({ ctx, input }) =>
+      confirmDecisionReview(ctx.db, await cryptoActor(ctx), input.operationId, input.approvalToken),
+    ),
   keys: adminProcedure.query(({ ctx }) => listCryptoKeys(ctx.db, ctx.user.id)),
   prepareKey: adminProcedure
     .input(z.strictObject({ armor: keyFile }))
@@ -143,6 +178,11 @@ export const upstreamRouter = createTRPCRouter({
     .mutation(async ({ ctx, input }) =>
       prepareAnalysisImport(ctx.db, await cryptoActor(ctx), input.releaseId, input.containerId),
     ),
+  prepareImportV2: adminProcedure
+    .input(z.strictObject({ releaseId: z.string().refine(isAnalysisReleaseId), containerId: cardId }))
+    .mutation(async ({ ctx, input }) =>
+      prepareAnalysisImportV2(ctx.db, await cryptoActor(ctx), input.releaseId, input.containerId),
+    ),
   confirmImport: adminProcedure
     .input(confirmation)
     .mutation(async ({ ctx, input }) =>
@@ -151,6 +191,9 @@ export const upstreamRouter = createTRPCRouter({
   prepareExport: adminProcedure
     .input(release)
     .mutation(async ({ ctx, input }) => prepareDecisionExport(ctx.db, await cryptoActor(ctx), input.releaseId)),
+  prepareExportV2: adminProcedure
+    .input(release)
+    .mutation(async ({ ctx, input }) => prepareDecisionExport(ctx.db, await cryptoActor(ctx), input.releaseId, 2)),
   confirmExport: adminProcedure
     .input(confirmation)
     .mutation(async ({ ctx, input }) =>

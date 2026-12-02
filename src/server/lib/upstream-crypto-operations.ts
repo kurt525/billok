@@ -10,16 +10,27 @@ import { encodeUpstreamEnvelope, EXPORT_MAX_BYTES } from './upstream-envelope';
 import { readIncomingContainer } from './upstream-inbox';
 import { cleanupConsumedInbox } from './upstream-inbox-cleanup';
 import { logger } from './logger';
-import { validateAnalysisFile, ANALYSIS_MAX_BYTES, isAnalysisReleaseId } from './upstream-analysis-contract';
+import { ANALYSIS_MAX_BYTES, isAnalysisReleaseId } from './upstream-analysis-contract';
 import {
   commitVerifiedUpstreamAnalysisInTransaction,
   exportUpstreamSnapshot,
   lockUpdatesOwner,
   readRelease,
+  readPriorAnalysisV2,
+  storedAnalysis,
+  validateStoredAnalysisRequest,
 } from './upstream-storage';
 import { upstreamImportApprovalTarget, type VerifiedImportBinding } from './upstream-import-approval';
 import { decisionCardId } from './upstream-review-decisions';
+import { reviewApprovalTarget, reviewMetadataSchema, type ReviewBinding } from './upstream-decision-review-binding';
+import {
+  createDecisionReviewRequestInTransaction,
+  validateLiveDecisionReview,
+  persistReviewedDecisionsInTransaction,
+} from './upstream-decision-review-storage';
 import { getBuildInfo } from './build-info';
+import { unitDefinitionHashV2 } from './upstream-v2-contract';
+import { exportUpstreamSnapshotV2 } from './upstream-v2-snapshot-storage';
 import { checkStagedUpstreamApproval } from './upstream-approval-policy';
 import { withGenerationLease } from './upstream-generation-lease';
 import {
@@ -41,6 +52,7 @@ type Actor = { ownerId: string; sessionHash: string };
 const actionFor = (kind: string): OwnerPasskeyAction => {
   if (kind === 'import') return 'UPSTREAM_IMPORT';
   if (kind === 'export') return 'UPSTREAM_EXPORT';
+  if (kind === 'decision_review') return 'UPSTREAM_DECISION_REVIEW';
   if (['register', 'disable', 'revoke'].includes(kind)) return 'UPSTREAM_KEY_CHANGE';
   throw new AppError('FORBIDDEN');
 };
@@ -58,7 +70,7 @@ const bindingSchema = z.strictObject({
   signerPrimaryFingerprint: fpr,
   recipientFingerprint: fpr,
   recipientPrimaryFingerprint: fpr,
-  envelopeVersion: z.literal(1),
+  envelopeVersion: z.union([z.literal(1), z.literal(2)]),
 });
 const importMetadata = z.strictObject({
   binding: bindingSchema,
@@ -66,7 +78,12 @@ const importMetadata = z.strictObject({
   ownerKey: publicKeySchema,
   inboxId: digest,
 });
-const exportMetadata = z.strictObject({ fileHash: digest, serverKey: publicKeySchema, ownerKey: publicKeySchema });
+const exportMetadata = z.strictObject({
+  fileHash: digest,
+  serverKey: publicKeySchema,
+  ownerKey: publicKeySchema,
+  schemaVersion: z.literal(2).optional(),
+});
 function reject(condition: unknown): asserts condition {
   if (!condition) throw new AppError('CONFLICT');
 }
@@ -97,10 +114,16 @@ function bytes64(value: string, limit: number) {
 }
 export async function inspectServer() {
   const generation = await requireActiveGeneration();
-  const [a, b] = await Promise.all([
+  // Wait for BOTH IPC calls to finish, including on failure. Rejecting
+  // Promise.all early released the generation lease with an in-flight call
+  // to the single-request worker; the next check could fail spuriously.
+  const [sign, decrypt] = await Promise.allSettled([
     callCryptoWorker('sign', { action: 'serverPublic' }),
     callCryptoWorker('decrypt', { action: 'serverPublic' }),
   ]);
+  reject(sign.status === 'fulfilled' && decrypt.status === 'fulfilled');
+  const a = sign.value,
+    b = decrypt.value;
   reject(
     a.type === 'key' &&
       b.type === 'key' &&
@@ -154,10 +177,15 @@ async function stage(
   forcedId?: string,
 ) {
   const now = new Date();
-  const exchange = kind === 'import' || kind === 'export';
+  const exchange = kind === 'import' || kind === 'export' || kind === 'decision_review';
   const generation = exchange ? await requireActiveGeneration() : null;
   if (generation) {
-    const key = kind === 'import' ? importMetadata.parse(metadata).serverKey : exportMetadata.parse(metadata).serverKey;
+    const key =
+      kind === 'import'
+        ? importMetadata.parse(metadata).serverKey
+        : kind === 'decision_review'
+          ? reviewMetadataSchema.parse(metadata).serverKey
+          : exportMetadata.parse(metadata).serverKey;
     reject(keyMatchesGeneration(key, generation));
   }
   await tx.upstreamCryptoOperation.deleteMany({ where: { ownerId: actor.ownerId, expiresAt: { lte: now } } });
@@ -212,7 +240,7 @@ async function findOperation(tx: Store, actor: Actor, id: string, kind?: string)
       operation.expiresAt > new Date() &&
       (!kind || operation.kind === kind),
   );
-  if (operation.kind === 'import' || operation.kind === 'export')
+  if (operation.kind === 'import' || operation.kind === 'export' || operation.kind === 'decision_review')
     reject(operation.serverGeneration === (await requireActiveGeneration()).generation);
   const current = await state(tx, actor.ownerId);
   reject(operation.keyRevision === current.revision);
@@ -469,6 +497,7 @@ async function verifiedAnalysis(
   bytes: Buffer,
   fileHash: string,
   serverGeneration: string,
+  version: 1 | 2,
 ) {
   const doc: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
   reject(
@@ -489,36 +518,22 @@ async function verifiedAnalysis(
       request.ownerId === actor.ownerId &&
       request.releaseId === releaseId &&
       request.serverGeneration === serverGeneration &&
+      request.analysisSchemaVersion === version &&
       !request.consumedAt &&
       request.release.revision === request.releaseRevision &&
       request.billokSha === build &&
       collector?.billokSha === build,
   );
-  const analysis = validateAnalysisFile(
-    bytes,
-    fileHash,
-    {
-      requestId: request.id,
-      releaseId,
-      upstreamShas: request.upstreamShas,
-      billokSha: request.billokSha,
-      expiresAt: request.expiresAt.getTime(),
-      consumed: false,
-    },
-    build,
-    Date.now(),
-  );
-  const release = await readRelease(tx, releaseId);
-  const groupBySha = new Map(
-    release.cards.flatMap((card) => card.analysis.upstreamShas.map((sha) => [sha, card.id] as const)),
-  );
-  for (const item of analysis.items) {
-    const group = decisionCardId(releaseId, item.upstreamShas);
-    reject(item.upstreamShas.every((sha) => !groupBySha.has(sha) || groupBySha.get(sha) === group));
-  }
-  return { request, analysis, release };
+  const analysis = await validateStoredAnalysisRequest(tx, request, version, bytes, fileHash, build, new Date());
+  return { request, analysis };
 }
-export async function prepareAnalysisImport(db: PrismaClient, actor: Actor, releaseId: string, containerId: string) {
+async function prepareVersionedAnalysisImport(
+  db: PrismaClient,
+  actor: Actor,
+  releaseId: string,
+  containerId: string,
+  version: 1 | 2,
+) {
   enabled();
   reject(process.env.BILLOK_UPSTREAM_INBOX_ENABLED === '1');
   const container = await readIncomingContainer(containerId);
@@ -538,6 +553,7 @@ export async function prepareAnalysisImport(db: PrismaClient, actor: Actor, rele
         key,
         serverFingerprint: server.fingerprint,
         container: container.bytes.toString('base64'),
+        ...(version === 2 ? { format: { schemaVersion: 2 as const, direction: 'analysis' as const } } : {}),
       });
       reject(result.type === 'bytes');
       const bytes = bytes64(result.data, ANALYSIS_MAX_BYTES);
@@ -550,13 +566,14 @@ export async function prepareAnalysisImport(db: PrismaClient, actor: Actor, rele
         })
       )
         throw new AppError('CONFLICT', 'upstreamAlreadyImported');
-      const { request, analysis, release } = await verifiedAnalysis(
+      const { request, analysis } = await verifiedAnalysis(
         tx,
         actor,
         releaseId,
         bytes,
         expectedHash,
         server.fingerprint,
+        version,
       );
       const operationId = randomBytes(16).toString('hex');
       const binding: VerifiedImportBinding = {
@@ -572,7 +589,7 @@ export async function prepareAnalysisImport(db: PrismaClient, actor: Actor, rele
         signerPrimaryFingerprint: key.fingerprint,
         recipientFingerprint: server.encryptionFingerprint,
         recipientPrimaryFingerprint: server.fingerprint,
-        envelopeVersion: 1,
+        envelopeVersion: version,
       };
       const op = await stage(
         tx,
@@ -588,11 +605,22 @@ export async function prepareAnalysisImport(db: PrismaClient, actor: Actor, rele
       const targetId = upstreamImportApprovalTarget(binding);
       // Every preview has a fresh target; consumption is serialized on the request.
       await tx.upstreamCryptoOperation.update({ where: { id: op.id }, data: { targetId } });
+      const preview = { operationId: op.id, targetId, binding, verifiedHash: hash(bytes) };
+      if (analysis.schemaVersion === 2) {
+        const previous = await readPriorAnalysisV2(tx, releaseId);
+        return {
+          ...preview,
+          schemaVersion: 2 as const,
+          items: analysis.items.map((item) => ({
+            analysis: item,
+            previous: previous.find((p) => p.cardId === decisionCardId(releaseId, item.upstreamShas)) ?? null,
+          })),
+        };
+      }
+      const release = await readRelease(tx, releaseId);
       return {
-        operationId: op.id,
-        targetId,
-        binding,
-        verifiedHash: hash(bytes),
+        ...preview,
+        schemaVersion: 1 as const,
         items: analysis.items.map((item) => {
           const prior = release.cards.find((card) => card.id === decisionCardId(releaseId, item.upstreamShas));
           return {
@@ -610,6 +638,22 @@ export async function prepareAnalysisImport(db: PrismaClient, actor: Actor, rele
       };
     }, options),
   );
+}
+export async function prepareAnalysisImport(db: PrismaClient, actor: Actor, releaseId: string, containerId: string) {
+  const preview = await prepareVersionedAnalysisImport(db, actor, releaseId, containerId, 1);
+  reject(preview.schemaVersion === 1);
+  return {
+    operationId: preview.operationId,
+    targetId: preview.targetId,
+    binding: preview.binding,
+    verifiedHash: preview.verifiedHash,
+    items: preview.items,
+  };
+}
+export async function prepareAnalysisImportV2(db: PrismaClient, actor: Actor, releaseId: string, containerId: string) {
+  const preview = await prepareVersionedAnalysisImport(db, actor, releaseId, containerId, 2);
+  reject(preview.schemaVersion === 2);
+  return preview;
 }
 export async function confirmAnalysisImport(db: PrismaClient, actor: Actor, id: string, token: string) {
   enabled();
@@ -632,11 +676,22 @@ export async function confirmAnalysisImport(db: PrismaClient, actor: Actor, id: 
         key,
         serverFingerprint: server.fingerprint,
         container: Buffer.from(op.payload).toString('base64'),
+        ...(meta.binding.envelopeVersion === 2
+          ? { format: { schemaVersion: 2 as const, direction: 'analysis' as const } }
+          : {}),
       });
       reject(response.type === 'bytes');
       const bytes = bytes64(response.data, ANALYSIS_MAX_BYTES);
       reject(hash(bytes) === meta.binding.fileHash && active(key) && active(server) && op.expiresAt > new Date());
-      await verifiedAnalysis(tx, actor, meta.binding.releaseId, bytes, meta.binding.fileHash, server.fingerprint);
+      await verifiedAnalysis(
+        tx,
+        actor,
+        meta.binding.releaseId,
+        bytes,
+        meta.binding.fileHash,
+        server.fingerprint,
+        meta.binding.envelopeVersion,
+      );
       // The existing import primitive binds its proof to the canonical import
       // target. The staged operation adds the registry/session constraints.
       reject(
@@ -682,7 +737,7 @@ export async function confirmAnalysisImport(db: PrismaClient, actor: Actor, id: 
   await cleanupConsumedInbox(db, completed.inboxId).catch(() => logger.warn('upstream.inbox_cleanup_failed'));
   return completed.result;
 }
-export async function prepareDecisionExport(db: PrismaClient, actor: Actor, releaseId: string) {
+export async function prepareDecisionExport(db: PrismaClient, actor: Actor, releaseId: string, version: 1 | 2 = 1) {
   enabled();
   return withGenerationLease(() =>
     db.$transaction(async (tx) => {
@@ -691,7 +746,10 @@ export async function prepareDecisionExport(db: PrismaClient, actor: Actor, rele
       const server = await inspectServer();
       const release = await tx.upstreamRelease.findUnique({ where: { id: releaseId } });
       reject(release);
-      const bytes = Buffer.from(await exportUpstreamSnapshot(tx, releaseId, new Date()));
+      const bytes =
+        version === 2
+          ? await exportUpstreamSnapshotV2(tx, releaseId, new Date())
+          : Buffer.from(await exportUpstreamSnapshot(tx, releaseId, new Date()));
       reject(bytes.length <= EXPORT_MAX_BYTES);
       const fileHash = hash(bytes);
       const op = await stage(
@@ -699,7 +757,7 @@ export async function prepareDecisionExport(db: PrismaClient, actor: Actor, rele
         actor,
         'export',
         current.revision,
-        { fileHash, serverKey: server, ownerKey: key },
+        { fileHash, serverKey: server, ownerKey: key, ...(version === 2 ? { schemaVersion: 2 } : {}) },
         bytes,
         { id: releaseId, revision: release.revision },
       );
@@ -731,12 +789,14 @@ export async function confirmDecisionExport(db: PrismaClient, actor: Actor, id: 
           sameKey(server, meta.serverKey),
       );
       await approve(tx, actor, op, token);
-      const envelope = encodeUpstreamEnvelope(op.payload, 'decisions');
+      const version = meta.schemaVersion ?? 1;
+      const envelope = encodeUpstreamEnvelope(op.payload, 'decisions', version);
       const response = await callCryptoWorker('sign', {
         action: 'sign',
         key,
         serverFingerprint: server.fingerprint,
         envelope: envelope.toString('base64'),
+        ...(version === 2 ? { format: { schemaVersion: 2 as const, direction: 'decisions' as const } } : {}),
       });
       reject(response.type === 'bytes');
       const bytes = bytes64(response.data, CRYPTO_PAYLOAD_MAX);
@@ -778,7 +838,10 @@ export async function confirmDecisionExport(db: PrismaClient, actor: Actor, id: 
         },
       });
       reject(keyMatchesGeneration(server, await requireActiveGeneration()));
-      return { filename: 'billok-decisions-' + op.releaseId + '.gpg', data: bytes.toString('base64') };
+      return {
+        filename: 'billok-decisions-' + op.releaseId + (version === 2 ? '-v2' : '') + '.gpg',
+        data: bytes.toString('base64'),
+      };
     }, options),
   );
 }
@@ -791,4 +854,206 @@ export async function cancelCryptoOperation(db: PrismaClient, actor: Actor, id: 
     });
     return { cancelled: true };
   });
+}
+
+export async function issueDecisionReviewRequest(
+  db: PrismaClient,
+  actor: Actor,
+  releaseId: string,
+  cardIds: readonly string[],
+) {
+  enabled();
+  return withGenerationLease(() =>
+    db.$transaction(async (tx) => {
+      await lockUpdatesOwner(tx, actor.ownerId);
+      const { current, key } = await ownerKey(tx, actor.ownerId);
+      const server = await inspectServer();
+      const generation = await requireActiveGeneration();
+      reject(keyMatchesGeneration(server, generation));
+      const now = new Date();
+      const expiresAt = new Date(
+        Math.min(
+          now.getTime() + 7 * 86400000,
+          generation.expiresAt * 1000,
+          key.expiresAt ? Date.parse(key.expiresAt) : Infinity,
+        ),
+      );
+      const request = await createDecisionReviewRequestInTransaction(tx, {
+        ownerId: actor.ownerId,
+        releaseId,
+        cardIds,
+        keyRevision: current.revision,
+        serverGeneration: generation.generation,
+        expiresAt,
+        now,
+      });
+      reject(sameGeneration(generation, await requireActiveGeneration()));
+      return request;
+    }, options),
+  );
+}
+export async function prepareDecisionReview(db: PrismaClient, actor: Actor, releaseId: string, containerId: string) {
+  enabled();
+  reject(process.env.BILLOK_UPSTREAM_INBOX_ENABLED === '1');
+  const container = await readIncomingContainer(containerId);
+  return withGenerationLease(() =>
+    db.$transaction(async (tx) => {
+      await lockUpdatesOwner(tx, actor.ownerId);
+      const { current, key } = await ownerKey(tx, actor.ownerId);
+      const server = await inspectServer();
+      const result = await callCryptoWorker('decrypt', {
+        action: 'decrypt',
+        key,
+        serverFingerprint: server.fingerprint,
+        container: container.bytes.toString('base64'),
+        format: { schemaVersion: 2, direction: 'decision_review' },
+      });
+      reject(result.type === 'bytes');
+      const bytes = bytes64(result.data, ANALYSIS_MAX_BYTES),
+        fileHash = hash(bytes);
+      const { request, review, cards } = await validateLiveDecisionReview(
+        tx,
+        {
+          ownerId: actor.ownerId,
+          releaseId,
+          keyRevision: current.revision,
+          serverGeneration: server.fingerprint,
+        },
+        bytes,
+        fileHash,
+      );
+      const binding: ReviewBinding = {
+        operationId: randomBytes(16).toString('hex'),
+        requestId: request.id,
+        releaseId,
+        releaseRevision: request.releaseRevision,
+        billokSha: request.billokSha,
+        fileHash,
+        containerHash: container.containerHash,
+        keyRevision: current.revision,
+        serverGeneration: server.fingerprint,
+        signerFingerprint: key.signingFingerprint,
+        signerPrimaryFingerprint: key.fingerprint,
+        recipientFingerprint: server.encryptionFingerprint,
+        recipientPrimaryFingerprint: server.fingerprint,
+        envelopeVersion: 2,
+      };
+      const op = await stage(
+        tx,
+        actor,
+        'decision_review',
+        current.revision,
+        { binding, ownerKey: key, serverKey: server, inboxId: containerId },
+        container.bytes,
+        { id: releaseId, revision: request.releaseRevision },
+        false,
+        binding.operationId,
+      );
+      const targetId = reviewApprovalTarget(binding);
+      await tx.upstreamCryptoOperation.update({
+        where: { id: op.id },
+        data: { targetId, expiresAt: new Date(Math.min(op.expiresAt.getTime(), request.expiresAt.getTime())) },
+      });
+      return {
+        operationId: op.id,
+        targetId,
+        binding,
+        items: await Promise.all(
+          review.items.map(async (item) => {
+            const prior = cards.find((c) => c.cardId === item.cardId)!;
+            const previousScope = prior.approvedScope;
+            let previousComponents: typeof prior.analysis.componentsV2 = [];
+            if (previousScope) {
+              const historical = await tx.upstreamAnalysisRevision.findUnique({
+                where: { cardId_revision: { cardId: prior.cardId, revision: previousScope.analysisRevision } },
+              });
+              reject(historical);
+              const parsed = storedAnalysis(historical, prior.analysis.upstreamShas);
+              reject(parsed.schemaVersion === 2);
+              previousComponents = parsed.analysis.componentsV2.filter((u) =>
+                previousScope.units.some((v) => v.unitId === u.unitId && v.definitionHash === unitDefinitionHashV2(u)),
+              );
+              reject(previousComponents.length === previousScope.units.length);
+            }
+            return {
+              proposal: item,
+              previous: prior,
+              previousComponents,
+              proposedComponents: prior.analysis.componentsV2.filter((u) =>
+                item.proposedScope?.units.some(
+                  (v) => v.unitId === u.unitId && v.definitionHash === unitDefinitionHashV2(u),
+                ),
+              ),
+            };
+          }),
+        ),
+      };
+    }, options),
+  );
+}
+export async function confirmDecisionReview(db: PrismaClient, actor: Actor, id: string, token: string) {
+  enabled();
+  const completed = await withGenerationLease(() =>
+    db.$transaction(async (tx) => {
+      await lockUpdatesOwner(tx, actor.ownerId);
+      const op = await findOperation(tx, actor, id, 'decision_review');
+      const meta = reviewMetadataSchema.parse(op.metadata),
+        b = meta.binding;
+      const { current, key } = await ownerKey(tx, actor.ownerId);
+      const server = await inspectServer();
+      reject(
+        op.payload &&
+          hash(op.payload) === b.containerHash &&
+          sameKey(key, meta.ownerKey) &&
+          sameKey(server, meta.serverKey) &&
+          op.id === b.operationId &&
+          op.targetId === reviewApprovalTarget(b) &&
+          b.keyRevision === current.revision &&
+          op.serverGeneration === b.serverGeneration &&
+          server.fingerprint === b.serverGeneration,
+      );
+      const response = await callCryptoWorker('decrypt', {
+        action: 'decrypt',
+        key,
+        serverFingerprint: server.fingerprint,
+        container: Buffer.from(op.payload).toString('base64'),
+        format: { schemaVersion: 2, direction: 'decision_review' },
+      });
+      reject(response.type === 'bytes');
+      const bytes = bytes64(response.data, ANALYSIS_MAX_BYTES);
+      const ctx = {
+        ownerId: actor.ownerId,
+        releaseId: b.releaseId,
+        keyRevision: current.revision,
+        serverGeneration: server.fingerprint,
+      };
+      reject(hash(bytes) === b.fileHash && active(key) && active(server) && op.expiresAt > new Date());
+      await validateLiveDecisionReview(tx, ctx, bytes, b.fileHash);
+      await approve(tx, actor, op, token);
+      const now = new Date();
+      const result = await persistReviewedDecisionsInTransaction(tx, ctx, b, bytes, now);
+      await tx.upstreamCryptoExchangeEvent.create({
+        data: {
+          id: op.id,
+          ownerId: actor.ownerId,
+          kind: 'decision_review',
+          releaseId: b.releaseId,
+          releaseRevision: b.releaseRevision,
+          keyRevision: b.keyRevision,
+          requestId: b.requestId,
+          fileHash: b.fileHash,
+          containerHash: b.containerHash,
+          signerPrimaryFingerprint: key.fingerprint,
+          signerFingerprint: key.signingFingerprint,
+          recipientPrimaryFingerprint: server.fingerprint,
+          recipientFingerprint: server.encryptionFingerprint,
+        },
+      });
+      await tx.upstreamCryptoOperation.delete({ where: { id } });
+      reject(keyMatchesGeneration(server, await requireActiveGeneration()) && active(key));
+      return { result, inboxId: meta.inboxId };
+    }, options),
+  );
+  await cleanupConsumedInbox(db, completed.inboxId).catch(() => logger.warn('upstream.inbox_cleanup_failed'));
+  return completed.result;
 }

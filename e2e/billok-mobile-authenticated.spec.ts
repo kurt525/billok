@@ -3193,6 +3193,7 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
   await week.click();
   const card = section.getByTestId('upstream-analysis-card');
   await expect(card).toHaveCount(1);
+  await section.getByLabel('Версия защищённого обмена').selectOption('1');
   const exportButton = section.getByRole('button', { name: 'Выгрузить решения (.gpg)', exact: true });
   await expect(exportButton).toBeEnabled();
   const instructions = section.getByTestId('upstream-delivery-instructions');
@@ -3460,4 +3461,291 @@ test('TASK-BILLOK-017: пять рекомендаций, фильтры, кон
       }
     }
   }
+});
+
+// The authenticated API and actual server transactions are verified separately
+// by qa-upstream-flow. Expand only presentation data here; never simulate a
+// successful vote, import, export, Passkey or review confirmation.
+test('TASK-BILLOK-019: V2 частичный объём, история внедрения и пакет пересмотра на восьми ширинах', async ({
+  page,
+}) => {
+  test.setTimeout(180_000);
+  await signInAsOwnerAdmin(page);
+  const releaseId = '2000-01-01';
+  const base = await trpcResult(await trpcQuery(page.request, 'admin.upstream.release', { releaseId }));
+  expect(base.cards).toHaveLength(1);
+  const first = base.cards[0];
+  const unitId = '1'.repeat(64),
+    skippedId = '2'.repeat(64);
+  const sourceSha = 'a'.repeat(40),
+    deployedSha = 'b'.repeat(40),
+    buildSha = 'c'.repeat(40);
+  const oldHash = 'd'.repeat(64),
+    newHash = 'e'.repeat(64);
+  const component = {
+    unitId,
+    definitionHash: newHash,
+    componentKey: 'dependency:typescript',
+    upstreamShas: [sourceSha],
+    titleRu: 'Компилятор TypeScript',
+    changeTypes: ['internal_update'],
+    proposedAction: 'adopt',
+    currentRu: 'Версия 2',
+    targetRu: 'Версия 3',
+    reasonRu: 'Поддержка актуальных типов',
+    userImpactRu: 'Новая пользовательская функция не добавляется',
+    evidenceRu: 'Проверенный diff',
+  };
+  const skipped = {
+    ...component,
+    unitId: skippedId,
+    definitionHash: 'f'.repeat(64),
+    componentKey: 'groups:shared',
+    titleRu: 'Постоянные группы',
+    changeTypes: ['user_feature'],
+    proposedAction: 'skip',
+    targetRu: 'Не переносить',
+  };
+  const previous = { ...component, definitionHash: oldHash, currentRu: 'Версия 1', targetRu: 'Версия 2' };
+  const approvedScope = { analysisRevision: 2, units: [{ unitId, definitionHash: oldHash }] };
+  const proposedScope = { analysisRevision: 3, units: [{ unitId, definitionHash: newHash }] };
+  const observedAt = '2026-12-01T10:00:00.000Z';
+  const card = {
+    ...first,
+    schemaVersion: 2,
+    analysisRevision: 3,
+    billokSha: buildSha,
+    previousRecommendation: 'recommend_adopt',
+    decisionAnalysisRevision: 2,
+    analysis: {
+      ...first.analysis,
+      titleRu: 'Выборочное внедрение зависимостей',
+      descriptionRu: 'Актуальный анализ',
+      recommendation: 'adopt_partial',
+      recommendationReasonRu: 'Перенести только компилятор; группы исключены.',
+      changeTypes: ['internal_update', 'user_feature'],
+      componentsV2: [component, skipped],
+      upstreamShas: [sourceSha],
+    },
+    components: [component, skipped],
+    approvedComponents: [previous],
+    approvedScope,
+    historicalScope: approvedScope,
+    decision: { decision: 'accepted_partial', revision: 2, comment: 'Согласован прежний объём', history: [] },
+    implementationState: 'deployed',
+    linkedTask: 'TASK-BILLOK-019',
+    linkedPullRequest: 56,
+    adoptedSha: deployedSha,
+    candidates: [],
+    links: [
+      {
+        id: 'a'.repeat(64),
+        taskId: 'TASK-BILLOK-019',
+        issueNumber: 55,
+        analysisRevision: 2,
+        decisionRevision: 2,
+        scope: approvedScope,
+        components: [previous],
+        scopeHash: 'b'.repeat(64),
+        createdAt: observedAt,
+        events: [
+          {
+            revision: 1,
+            state: 'deployed',
+            pullRequest: 56,
+            observedStatus: 'pr_merged',
+            prHeadSha: sourceSha,
+            mergedSha: deployedSha,
+            deployedSha,
+            deployedVersion: '1.6.1',
+            deployedAt: observedAt,
+            observedAt,
+            evidenceHash: 'c'.repeat(64),
+            evidence: {
+              declarationHash: 'd'.repeat(64),
+              mainCi: { runId: '123', headSha: deployedSha, jobs: [] },
+              deploymentReceiptHash: 'e'.repeat(64),
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const key = (primary: string, signer: string, recipient: string) => ({
+    fingerprint: primary.repeat(40),
+    signingFingerprint: signer.repeat(40),
+    encryptionFingerprint: recipient.repeat(40),
+    publicArmor: 'QA presentation only',
+    expiresAt: null,
+    revoked: false,
+  });
+  const ownerKey = key('b', 'c', 'd'),
+    serverKey = key('e', 'f', 'a');
+  const containerId = 'a'.repeat(64),
+    operationId = 'd'.repeat(32),
+    targetId = 'e'.repeat(64);
+  let prepares = 0,
+    cancels = 0;
+  await page.route('**/api/trpc/**', async (route) => {
+    const url = new URL(route.request().url()),
+      names = url.pathname.split('/api/trpc/')[1]?.split(',') ?? [];
+    if (
+      route.request().method() === 'GET' &&
+      names.some((n) => ['admin.upstream.release', 'admin.upstream.keys', 'admin.upstream.inbox'].includes(n))
+    ) {
+      const response = await route.fetch(),
+        json = await response.json(),
+        entries = Array.isArray(json) ? json : [json];
+      for (const [i, name] of names.entries()) {
+        if (name === 'admin.upstream.release') {
+          expect(entries[i]?.result?.data?.json?.releaseId).toBe(releaseId);
+          Object.assign(entries[i].result.data.json, {
+            cards: [card],
+            candidateStatus: 'confirmed',
+            unmatchedCandidates: [],
+            implementationCheckedAt: observedAt,
+            installedBuild: { version: '1.7.0', commitSha: buildSha },
+          });
+        } else if (name === 'admin.upstream.keys') {
+          expect(entries[i]?.result?.data).toBeDefined();
+          entries[i].result.data = {
+            json: {
+              enabled: true,
+              server: serverKey,
+              revision: 1,
+              activeFingerprint: ownerKey.fingerprint,
+              keys: [{ key: ownerKey, status: 'active', changedAt: observedAt, expired: false }],
+            },
+          };
+        } else if (name === 'admin.upstream.inbox') {
+          expect(entries[i]?.result?.data).toBeDefined();
+          entries[i].result.data = {
+            json: {
+              status: 'ok',
+              serverDirectory: '/var/lib/billok-import/incoming/',
+              items: [{ id: containerId, label: 'Пересмотр ' + 'я'.repeat(60) + '.gpg', bytes: 1024 }],
+            },
+          };
+        }
+      }
+      await route.fulfill({ response, json: Array.isArray(json) ? entries : entries[0] });
+      return;
+    }
+    const method = names[0];
+    if (
+      names.length === 1 &&
+      route.request().method() === 'POST' &&
+      ['admin.upstream.prepareReview', 'admin.upstream.cancelCrypto'].includes(method ?? '')
+    ) {
+      const raw = route.request().postDataJSON(),
+        input = raw['0']?.json ?? raw.json;
+      let value: unknown;
+      if (method === 'admin.upstream.prepareReview') {
+        expect(input).toEqual({ releaseId, containerId });
+        prepares++;
+        value = {
+          operationId,
+          targetId,
+          binding: {
+            signerPrimaryFingerprint: ownerKey.fingerprint,
+            fileHash: 'b'.repeat(64),
+            containerHash: 'c'.repeat(64),
+          },
+          items: [
+            {
+              proposal: {
+                cardId: card.id,
+                upstreamShas: [sourceSha],
+                expectedAnalysisRevision: 3,
+                expectedDecisionRevision: 2,
+                newDecision: 'accepted_partial',
+                proposedScope,
+                comment: 'Новый объём требует подтверждения',
+              },
+              previous: {
+                analysis: card.analysis,
+                decision: 'accepted_partial',
+                comment: card.decision.comment,
+                implementationState: 'deployed',
+                approvedScope,
+              },
+              previousComponents: [previous],
+              proposedComponents: [component],
+            },
+          ],
+        };
+      } else {
+        expect(input).toEqual({ operationId });
+        cancels++;
+        value = { cancelled: true };
+      }
+      const result = { result: { data: { json: value } } };
+      await route.fulfill({ status: 200, json: url.searchParams.get('batch') === '1' ? [result] : result });
+      return;
+    }
+    expect(
+      names.some((n) =>
+        [
+          'admin.upstream.decisionV2',
+          'admin.upstream.confirmReview',
+          'admin.upstream.confirmImport',
+          'admin.upstream.confirmExport',
+        ].includes(n),
+      ),
+    ).toBe(false);
+    await route.continue();
+  });
+  await page.goto('/admin/updates', { waitUntil: 'domcontentloaded' });
+  const section = page.getByTestId('owner-updates-page');
+  await section.getByRole('button', { name: '01.01.2000 — 07.01.2000', exact: true }).click();
+  const row = section.getByTestId('upstream-analysis-card');
+  await expect(row).toHaveAttribute('data-schema-version', '2');
+  await expect(row.getByTestId('upstream-recommendation')).toContainText('Рекомендую внедрить частично');
+  await expect(row.getByTestId('upstream-visible-reason-v2')).toContainText(
+    'Внутреннее техническое обновление (без новой пользовательской функции)',
+  );
+  await expect(row.getByTestId('upstream-visible-reason-v2')).toContainText('Постоянные группы · Не переносить');
+  await expect(row.getByTestId('upstream-owner-decision')).toHaveText('Решение владельца: Принято частично');
+  await expect(section.getByLabel('Версия защищённого обмена')).toBeDisabled();
+  await section.locator('#filter-' + releaseId).selectOption('accepted_partial');
+  await expect(row).toHaveCount(1);
+  await row.getByText('Согласованный объём (1)', { exact: true }).click();
+  await expect(row).toContainText('Прежнее согласие не распространяется автоматически');
+  await row.getByText('TASK-BILLOK-019 · Issue №55', { exact: true }).click();
+  await expect(row).toContainText('Историческое внедрение, не текущая сборка.');
+  await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+  for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
+    await page.setViewportSize({ width, height: 300 });
+    await auditMobileViewport(page, width, 'V2 карточка и исторический объём');
+    await row.getByRole('button', { name: 'Изменить решение' }).click();
+    await expect(row.getByLabel('Новое решение')).toHaveValue('pending');
+    await row.getByLabel('Новое решение').selectOption('accepted_partial');
+    await expect(row.getByLabel('Новое решение').locator('option[value="accepted"]')).toHaveCount(0);
+    const save = row.getByRole('button', { name: 'Подтвердить решение' });
+    await expect(save).toBeDisabled();
+    await row.getByLabel('Компилятор TypeScript — Версия 3').check();
+    await expect(save).toBeDisabled();
+    await row.getByLabel('Понимаю, что связанная задача не будет отменена автоматически').check();
+    await expect(save).toBeEnabled();
+    await auditMobileViewport(page, width, 'Частичное принятие V2');
+    await auditMobileTarget(save, width, 'Подтвердить частичное решение');
+    await row.getByRole('button', { name: 'Отмена', exact: true }).click();
+    await section.getByLabel('Тип входящего пакета').selectOption('review');
+    await section.getByLabel('Входящий контейнер .gpg').selectOption(containerId);
+    await section.getByRole('button', { name: 'Проверить контейнер', exact: true }).click();
+    const preview = section.getByTestId('upstream-review-preview');
+    await expect(preview.getByRole('heading')).toBeFocused();
+    await expect(preview).toContainText('Прежний объём (1)');
+    await expect(preview).toContainText('Предлагаемый объём (1)');
+    await expect(preview).toContainText('Версия 1 → Версия 2');
+    await expect(preview).toContainText('Версия 2 → Версия 3');
+    const confirm = preview.getByRole('button', { name: 'Применить весь пакет с Passkey' });
+    await expect(confirm).toBeEnabled();
+    await auditMobileViewport(page, width, 'Предпросмотр пакета V2');
+    await auditMobileTarget(confirm, width, 'Одно подтверждение пакета');
+    await section.getByRole('button', { name: 'Отменить операцию', exact: true }).click();
+    await expect(preview).toHaveCount(0);
+    await expect(row.getByTestId('upstream-owner-decision')).toHaveText('Решение владельца: Принято частично');
+  }
+  expect({ prepares, cancels }).toEqual({ prepares: 8, cancels: 8 });
 });

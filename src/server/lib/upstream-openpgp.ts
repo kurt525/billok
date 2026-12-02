@@ -6,6 +6,7 @@ import {
   EXPORT_MAX_BYTES,
   decodeUpstreamEnvelope,
   type Direction,
+  type EnvelopeVersion,
 } from './upstream-envelope';
 
 export type OpenPgpIdentity = Readonly<{ primaryFingerprint: string; keyFingerprint: string }>;
@@ -255,13 +256,14 @@ export async function decryptVerifiedEnvelope(
   signer: OpenPgpIdentity,
   recipient: OpenPgpIdentity,
   direction: Direction,
+  version: EnvelopeVersion = 1,
 ) {
   checkOpenPgpContainer(encrypted, recipient);
   const outputLimit =
-    direction === 'analysis' ? ANALYSIS_ENVELOPE_MAX_BYTES : Math.ceil(EXPORT_MAX_BYTES / 3) * 4 + 1024;
+    direction !== 'decisions' ? ANALYSIS_ENVELOPE_MAX_BYTES : Math.ceil(EXPORT_MAX_BYTES / 3) * 4 + 1024;
   const result = await runGpg(home, ['--decrypt'], encrypted, outputLimit);
   checkOpenPgpStatus(result.status, signer, recipient);
-  return decodeUpstreamEnvelope(result.bytes, direction);
+  return decodeUpstreamEnvelope(result.bytes, direction, version);
 }
 
 // Only sign a validated envelope created from a trusted server snapshot,
@@ -272,10 +274,11 @@ export async function signEncryptEnvelope(
   signer: OpenPgpIdentity,
   recipient: OpenPgpIdentity,
   direction: Direction,
+  version: EnvelopeVersion = 1,
 ) {
   checkIdentity(signer);
   checkIdentity(recipient);
-  decodeUpstreamEnvelope(envelope, direction);
+  decodeUpstreamEnvelope(envelope, direction, version);
   const result = await runGpg(
     home,
     [

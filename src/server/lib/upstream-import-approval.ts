@@ -16,7 +16,7 @@ export type VerifiedImportBinding = Readonly<{
   signerPrimaryFingerprint: string;
   recipientFingerprint: string;
   recipientPrimaryFingerprint: string;
-  envelopeVersion: 1;
+  envelopeVersion: 1 | 2;
 }>;
 
 // Fixed and domain-separated, no arbitrary action payload. The crypto
@@ -31,7 +31,7 @@ export function upstreamImportApprovalTarget(input: VerifiedImportBinding) {
     !Number.isSafeInteger(input.releaseRevision) ||
     input.releaseRevision < 0 ||
     !/^[a-f0-9]{40}$/u.test(input.billokSha) ||
-    input.envelopeVersion !== 1 ||
+    (input.envelopeVersion !== 1 && input.envelopeVersion !== 2) ||
     ![input.fileHash, input.containerHash].every((v) => /^[a-f0-9]{64}$/u.test(v)) ||
     ![
       input.signerFingerprint,

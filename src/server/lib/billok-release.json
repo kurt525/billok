@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "1.6.1",
+  "version": "1.7.0",
   "taskId": "TASK-BILLOK-019",
   "taskTitle": "Выборочное обновление зависимостей по результатам анализа ShareTab",
   "pullRequest": 56

@@ -14,13 +14,17 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../src/generated/prisma/client';
 import type { CryptoRole, WorkerResponse } from '../src/server/lib/upstream-crypto-protocol';
 import type { OwnerPasskeyAction } from '../src/server/lib/owner-passkey-action-approval';
+import type { Session } from 'next-auth';
 
 const qa = vi.hoisted(() => ({
   build: 'b'.repeat(40),
+  database: null as PrismaClient | null,
+  session: null as Session | null,
   incoming: '',
   sockets: '',
   lease: '',
   snapshot: '',
+  implementationSnapshot: '',
   bootObservation: '',
   generation: null as import('../src/server/lib/upstream-generation').ActiveGeneration | null,
   workers: {} as Record<CryptoRole, (input: unknown) => Promise<WorkerResponse>>,
@@ -71,11 +75,31 @@ vi.mock('../src/server/lib/upstream-generation-lease', async (original) => {
       }),
   };
 });
-vi.mock('../src/server/lib/build-info', () => ({ getBuildInfo: () => ({ commitSha: qa.build }) }));
+vi.mock('../src/server/lib/upstream-implementation-contract', async (original) => {
+  const real = await original<typeof import('../src/server/lib/upstream-implementation-contract')>();
+  return {
+    ...real,
+    readImplementationSnapshot: (uid: number) => real.readImplementationSnapshot(uid, qa.implementationSnapshot),
+  };
+});
+vi.mock('../src/server/lib/build-info', () => ({
+  getBuildInfo: () => ({ commitSha: qa.build, version: '1.7.0', release: null }),
+}));
 // Use real tRPC middleware and the disposable database, never an actual
 // Auth.js singleton or SMTP server in this server integration scenario.
-vi.mock('../src/server/auth', () => ({ auth: vi.fn() }));
-vi.mock('../src/server/db', () => ({ db: {} }));
+vi.mock('../src/server/auth', () => ({ auth: async () => qa.session }));
+vi.mock('../src/server/db', () => ({
+  db: new Proxy(
+    {},
+    {
+      get: (_target, key) => {
+        if (!qa.database) throw new Error('QA_DATABASE_UNAVAILABLE');
+        const value: unknown = Reflect.get(qa.database, key);
+        return typeof value === 'function' ? value.bind(qa.database) : value;
+      },
+    },
+  ),
+}));
 vi.mock('next/headers', () => ({ cookies: vi.fn() }));
 vi.mock('../src/server/lib/transactional-email', () => ({
   sendBillokTransactionalEmail: vi.fn().mockResolvedValue(undefined),
@@ -87,6 +111,16 @@ import { callCryptoWorker } from '../src/server/lib/upstream-crypto-client';
 import { cryptoSocket } from '../src/server/lib/upstream-crypto-protocol';
 import { inspectPublicKey } from '../src/server/lib/upstream-key-material';
 import { signEncryptEnvelope, decryptVerifiedEnvelope } from '../src/server/lib/upstream-openpgp';
+import { validateDecisionSnapshotV2, REQUIRED_BILLOK_CI_JOBS } from '../src/server/lib/upstream-v2-export-contract';
+import { applyImplementationSnapshot } from '../src/server/lib/upstream-implementation-storage';
+import {
+  parseImplementationSnapshot,
+  encodeImplementationSnapshot,
+  parseImplementationDeclaration,
+  implementationDeclarationHash,
+} from '../src/server/lib/upstream-implementation-contract';
+import { exportUpstreamSnapshotV2 } from '../src/server/lib/upstream-v2-snapshot-storage';
+import { approvedScopeV2Schema } from '../src/server/lib/upstream-v2-contract';
 import { encodeUpstreamEnvelope } from '../src/server/lib/upstream-envelope';
 import { listIncomingPackages, readIncomingContainer } from '../src/server/lib/upstream-inbox';
 import { cleanupConsumedInbox } from '../src/server/lib/upstream-inbox-cleanup';
@@ -110,6 +144,9 @@ import {
   prepareAnalysisImport,
   confirmAnalysisImport,
   prepareDecisionExport,
+  issueDecisionReviewRequest,
+  prepareDecisionReview,
+  confirmDecisionReview,
   confirmDecisionExport,
   validateUpstreamApprovalTarget,
   listCryptoKeys,
@@ -119,8 +156,13 @@ import {
   beginOwnerPasskeyActionApproval,
   finishOwnerPasskeyActionApproval,
   ownerSessionFingerprint,
+  OWNER_APPROVAL_BINDING_COOKIE,
 } from '../src/server/lib/owner-passkey-action-approval';
+import { POST as approvalStart } from '../src/app/api/webauthn/owner/approval/start/route';
+import { POST as approvalFinish } from '../src/app/api/webauthn/owner/approval/finish/route';
 import { decisionCardId } from '../src/server/lib/upstream-review-decisions';
+import { unitIdV2, unitDefinitionHashV2, scopeHashV2 } from '../src/server/lib/upstream-v2-contract';
+import { updateUpstreamDecisionV2 } from '../src/server/lib/upstream-decision-review-storage';
 import { assertDisposableQaDatabase } from './qa-fixture-database';
 import { createTRPCRouter } from '../src/server/trpc/init';
 import { upstreamRouter } from '../src/server/trpc/routers/upstream';
@@ -145,6 +187,7 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
   qa.sockets = join(root, 'ipc');
   qa.lease = join(root, 'exchange.lock');
   qa.snapshot = join(root, 'snapshot.json');
+  qa.implementationSnapshot = join(root, 'implementation.json');
   qa.bootObservation = join(root, 'boot-recovery.json');
   await writeFile(qa.lease, '', { mode: 0o644 });
   const servers: Server[] = [];
@@ -196,6 +239,21 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     execFileSync('node_modules/.bin/prisma', ['db', 'push'], { env: qaEnv, stdio: 'pipe', timeout: 30000 });
     db = new PrismaClient({ adapter: new PrismaPg({ connectionString: url }), errorFormat: 'minimal' });
     const store = db;
+    qa.database = store;
+    // db push creates the structural models but cannot create manual CHECK
+    // constraints. Apply the exact CHECK statements from the migration to
+    // the disposable fixture, without running production deployment code.
+    const implementationSql = await readFile('prisma/migrations/upstream_review_implementation.sql', 'utf8');
+    const checks = implementationSql
+      .slice(implementationSql.indexOf('-- Дополнительные ограничения целостности'))
+      .replace(/\bCOMMIT;\s*$/u, '');
+    for (const statement of checks
+      .split(';')
+      .map((v) => v.trim())
+      .filter(Boolean))
+      await store.$executeRawUnsafe(statement);
+    console.log('FLOW_V2_SQL_CONSTRAINTS=PASS');
+
     const owner = await store.user.create({
       data: { email: 'owner-flow-qa@mail.ru', name: 'QA', emailVerified: new Date() },
     });
@@ -259,6 +317,95 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
 
     const env = { NEXTAUTH_URL: 'https://billok.ru', BILLOK_WEBAUTHN_RP_ID: 'billok.ru' };
     let counter = 0;
+    async function approveReviewHttp(targetId: string) {
+      // The real route handlers, genuine DB-backed target and a real ES256
+      // assertion. Only Auth.js session retrieval and the isolated DB/socket
+      // addresses are fixtures. No production HTTP request is sent.
+      vi.stubEnv('BILLOK_WEBAUTHN_RP_ID', 'billok.ru');
+      vi.stubEnv('BILLOK_WEBAUTHN_ORIGIN', 'https://billok.ru');
+      qa.session = {
+        user: { id: owner.id, email: owner.email },
+        expires: new Date(Date.now() + 3600000).toISOString(),
+      };
+      const makeRequest = (step: 'start' | 'finish', payload: unknown, cookie?: string) => {
+        const h = new Headers(headers);
+        h.set('content-type', 'application/json');
+        if (cookie) h.set('cookie', h.get('cookie') + '; ' + cookie);
+        return new Request('https://billok.ru/api/webauthn/owner/approval/' + step, {
+          method: 'POST',
+          headers: h,
+          body: JSON.stringify(payload),
+        });
+      };
+      const wrong = await approvalStart(
+        makeRequest('start', { action: 'UPSTREAM_DECISION_REVIEW', targetId: '0'.repeat(64) }),
+      );
+      expect(wrong.status).toBe(403);
+      qa.session = {
+        user: { id: ordinary.id, email: ordinary.email },
+        expires: new Date(Date.now() + 3600000).toISOString(),
+      };
+      expect((await approvalStart(makeRequest('start', { action: 'UPSTREAM_DECISION_REVIEW', targetId }))).status).toBe(
+        403,
+      );
+      qa.session = {
+        user: { id: owner.id, email: owner.email },
+        expires: new Date(Date.now() + 3600000).toISOString(),
+      };
+      const response = await approvalStart(makeRequest('start', { action: 'UPSTREAM_DECISION_REVIEW', targetId }));
+      expect(response.status).toBe(200);
+      const { options } = (await response.json()) as { options: { challenge: string } };
+      const binding = response.headers.get('set-cookie')?.split(';')[0];
+      expect(binding?.startsWith(OWNER_APPROVAL_BINDING_COOKIE + '=')).toBe(true);
+      expect(response.headers.get('set-cookie')).toContain('HttpOnly');
+      expect(response.headers.get('set-cookie')).toContain('Secure');
+      const clientData = Buffer.from(
+        JSON.stringify({
+          type: 'webauthn.get',
+          challenge: options.challenge,
+          origin: 'https://billok.ru',
+          crossOrigin: false,
+        }),
+      );
+      const authData = Buffer.alloc(37);
+      createHash('sha256').update('billok.ru').digest().copy(authData);
+      authData[32] = 0x05;
+      authData.writeUInt32BE(++counter, 33);
+      const assertion = {
+        id: credentialId,
+        rawId: credentialId,
+        type: 'public-key',
+        clientExtensionResults: {},
+        response: {
+          clientDataJSON: clientData.toString('base64url'),
+          authenticatorData: authData.toString('base64url'),
+          signature: signBytes(
+            'sha256',
+            Buffer.concat([authData, createHash('sha256').update(clientData).digest()]),
+            privateKey,
+          ).toString('base64url'),
+        },
+      };
+      expect((await approvalFinish(makeRequest('finish', assertion))).status).toBe(403);
+      await refresh();
+      const verified = await approvalFinish(makeRequest('finish', assertion, binding));
+      expect(verified.status).toBe(200);
+      const { approvalToken } = (await verified.json()) as { approvalToken: string };
+      expect(approvalToken).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+      const proof = await store.ownerPasskeyActionProof.findUniqueOrThrow({
+        where: { tokenHash: hash(approvalToken) },
+      });
+      expect(proof).toMatchObject({
+        action: 'UPSTREAM_DECISION_REVIEW',
+        ownerActionTargetId: targetId,
+        sessionBindingHash: actor.sessionHash,
+        consumedAt: null,
+      });
+      expect((await approvalFinish(makeRequest('finish', assertion, binding))).status).toBe(403);
+      qa.session = null;
+      console.log('FLOW_V2_REAL_HTTP_PASSKEY_APPROVAL=PASS');
+      return approvalToken;
+    }
     async function approve(
       action: OwnerPasskeyAction,
       targetId: string,
@@ -1053,14 +1200,31 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     );
     await writeFile(qa.bootObservation, bootRecord, { mode: 0o644 });
     const goodDecrypt = qa.workers.decrypt;
+    const goodSign = qa.workers.sign;
     const beforeNotices = await store.upstreamNotice.count();
+    let signCompleted = false;
+    qa.workers.sign = async (input) => {
+      // Make the failure arrive before the healthy worker completes.
+      // No successful state or lease release until both IPC calls settle.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      try {
+        return await goodSign(input);
+      } finally {
+        signCompleted = true;
+      }
+    };
     qa.workers.decrypt = async () => {
       throw new Error('QA_ROLE_OFFLINE');
     };
     await expect(enqueueBootRecoveryNotice(store)).rejects.toThrow();
+    expect(signCompleted).toBe(true);
     expect(await store.upstreamNotice.count()).toBe(beforeNotices);
+    signCompleted = false;
     expect((await listCryptoKeys(store, owner.id)).bootRestoredAt).toBeNull();
+    expect(signCompleted).toBe(true);
+    qa.workers.sign = goodSign;
     qa.workers.decrypt = goodDecrypt;
+    console.log('FLOW_CRYPTO_ROLE_FAILURE_DRAINS_BOTH_IPC_CALLS=PASS');
     const bootKeyPanel = await listCryptoKeys(store, owner.id);
     expect(bootKeyPanel.server?.fingerprint).toBe(next.fingerprint);
     expect(bootKeyPanel.bootRestoredAt).toBe(start);
@@ -1248,13 +1412,860 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     await expect(confirmDecisionExport(store, actor, pending.operationId, pendingToken)).rejects.toThrow();
     expect(await store.upstreamCryptoOperation.count()).toBe(0);
     await register();
+
+    // Actual V2 analysis import upgrades an existing V1 card and creates a new
+    // card through the real worker and one-use Passkey, not database fixtures.
+    const extraSha = 'e'.repeat(40),
+      extraCardId = decisionCardId(day, [extraSha]);
+    const oldCard = await store.upstreamCard.findUniqueOrThrow({ where: { id: cardId } });
+    const oldAnalyses = await store.upstreamAnalysisRevision.findMany({
+      where: { cardId },
+      orderBy: { revision: 'asc' },
+    });
+    const oldDecision = await store.upstreamDecision.findUniqueOrThrow({ where: { cardId } });
+    const oldEvents = await store.upstreamDecisionEvent.findMany({
+      where: { cardId },
+      orderBy: { revision: 'asc' },
+    });
+    // Model a newly discovered upstream SHA, never a new analysis or vote.
+    await store.upstreamDiscovery.create({
+      data: { sha: extraSha, releaseId: day, upstreamSubject: 'QA V2', upstreamPr: 258, discoveredAt: new Date() },
+    });
+    await store.upstreamRelease.update({ where: { id: day }, data: { revision: { increment: 1 } } });
+    const legacyRequest = await issueUpstreamRequest(store, owner.id, day, qa.build, new Date(), qa.generation!);
+    const v2Request = await caller.admin.upstream.requestV2({ releaseId: day });
+    expect(v2Request.schemaVersion).toBe(2);
+    expect(v2Request.requestId).not.toBe(legacyRequest.requestId);
+    expect(v2Request.existingCards).toEqual([{ cardId, upstreamShas: [sha] }]);
+    expect(v2Request.upstreamShas).toEqual([sha, extraSha].sort());
+    await expect(ordinaryCaller.admin.upstream.requestV2({ releaseId: day })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    const v2Items = [sha, extraSha].map((sourceSha) => ({
+      upstreamShas: [sourceSha],
+      titleRu: 'Анализ V2',
+      descriptionRu: 'Описание',
+      billokStateRu: 'Состояние',
+      evidenceRu: 'Доказательства',
+      benefitRu: 'Совместимость',
+      risksRu: '-',
+      componentsRu: 'Две зависимости',
+      migrationRu: '-',
+      recommendation: 'recommend_adopt',
+      recommendationReasonRu: 'Проверено',
+      changeTypes: ['internal_update'],
+      componentsV2: ['dependency:x', 'dependency:y'].map((componentKey) => ({
+        unitId: unitIdV2([sourceSha], componentKey),
+        upstreamShas: [sourceSha],
+        componentKey,
+        titleRu: 'Обновление',
+        changeTypes: ['internal_update'],
+        proposedAction: 'adopt',
+        currentRu: 'Версия 1',
+        targetRu: 'Версия 2',
+        reasonRu: 'Совместимость',
+        userImpactRu: 'Интерфейс прежний',
+        evidenceRu: 'Diff',
+      })),
+    }));
+    async function analysisV2File(name: string, requestId: string, items = v2Items) {
+      const bytes = Buffer.from(
+        JSON.stringify({
+          schemaVersion: 2,
+          documentType: 'billok-upstream-analysis',
+          requestId,
+          releaseId: day,
+          billokSha: qa.build,
+          items,
+        }),
+      );
+      const cipher = await signEncryptEnvelope(
+        ownerHome,
+        encodeUpstreamEnvelope(bytes, 'analysis', 2),
+        identity(own, 'sign'),
+        identity(next, 'decrypt'),
+        'analysis',
+        2,
+      );
+      await writeFile(join(qa.incoming, name + '.gpg'), cipher, { mode: 0o600 });
+      const entry = (
+        await listIncomingPackages(qa.incoming, {
+          directoryUid: process.getuid!(),
+          fileUid: process.getuid!(),
+        })
+      ).find((row) => row.label === name + '.gpg')!;
+      return { id: entry.id, hash: hash(bytes), containerHash: hash(cipher) };
+    }
+    const prepareV2 = (containerId: string) => caller.admin.upstream.prepareImportV2({ releaseId: day, containerId });
+    const wrongVersion = await analysisV2File('analysis-v2-with-v1-request', legacyRequest.requestId);
+    await expect(prepareV2(wrongVersion.id)).rejects.toThrow();
+    const wrongGroup = await analysisV2File('analysis-v2-regrouping', v2Request.requestId, [
+      {
+        ...v2Items[0]!,
+        upstreamShas: [sha, extraSha],
+        componentsV2: [...v2Items[0]!.componentsV2, ...v2Items[1]!.componentsV2],
+      },
+    ]);
+    await expect(prepareV2(wrongGroup.id)).rejects.toThrow();
+    const correctV2 = await analysisV2File('analysis-v2-valid', v2Request.requestId);
+    await expect(prepareAnalysisImport(store, actor, day, correctV2.id)).rejects.toThrow();
+    await expect(
+      ordinaryCaller.admin.upstream.prepareImportV2({
+        releaseId: day,
+        containerId: correctV2.id,
+      }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const analysisPreview = await prepareV2(correctV2.id);
+    expect(analysisPreview.schemaVersion).toBe(2);
+    expect(analysisPreview.binding.envelopeVersion).toBe(2);
+    expect(analysisPreview.verifiedHash).toBe(correctV2.hash);
+    expect(analysisPreview.items).toHaveLength(2);
+    expect(analysisPreview.items.find((row) => row.previous)?.previous).toMatchObject({
+      schemaVersion: 1,
+      analysisRevision: oldCard.analysisRevision,
+      decision: oldDecision.value,
+    });
+    expect(await store.upstreamCard.findUnique({ where: { id: extraCardId } })).toBeNull();
+    expect(await store.upstreamDecision.findUniqueOrThrow({ where: { cardId } })).toEqual(oldDecision);
+    const v2ImportToken = await approve('UPSTREAM_IMPORT', analysisPreview.targetId);
+    await expect(
+      confirmAnalysisImport(
+        store,
+        { ...actor, sessionHash: '7'.repeat(64) },
+        analysisPreview.operationId,
+        v2ImportToken,
+      ),
+    ).rejects.toThrow();
+    await store.$executeRawUnsafe(
+      "CREATE FUNCTION qa_fail_analysis_v2() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'QA_FORCED_IMPORT_ROLLBACK'; END $$",
+    );
+    await store.$executeRawUnsafe(
+      'CREATE TRIGGER qa_fail_analysis_v2 BEFORE UPDATE ON "UpstreamAnalysisRequest" FOR EACH ROW EXECUTE FUNCTION qa_fail_analysis_v2()',
+    );
+    await expect(confirmAnalysisImport(store, actor, analysisPreview.operationId, v2ImportToken)).rejects.toThrow();
+    expect(await store.upstreamCard.findUnique({ where: { id: extraCardId } })).toBeNull();
+    expect(await store.upstreamCard.findUniqueOrThrow({ where: { id: cardId } })).toEqual(oldCard);
+    expect(
+      (
+        await store.ownerPasskeyActionProof.findUniqueOrThrow({
+          where: { tokenHash: hash(v2ImportToken) },
+        })
+      ).consumedAt,
+    ).toBeNull();
+    await store.$executeRawUnsafe('DROP TRIGGER qa_fail_analysis_v2 ON "UpstreamAnalysisRequest"');
+    await store.$executeRawUnsafe('DROP FUNCTION qa_fail_analysis_v2()');
+    const importedV2 = await caller.admin.upstream.confirmImport({
+      operationId: analysisPreview.operationId,
+      approvalToken: v2ImportToken,
+    });
+    expect(importedV2.count).toBe(2);
+    const v2Row = await store.upstreamAnalysisRequest.findUniqueOrThrow({ where: { id: v2Request.requestId } });
+    expect(v2Row.consumedAt).not.toBeNull();
+    expect(v2Row.importedHash).toBe(correctV2.hash);
+    expect(v2Row.importedContainerHash).toBe(correctV2.containerHash);
+    expect(await store.upstreamDecision.findUniqueOrThrow({ where: { cardId } })).toEqual(oldDecision);
+    expect(
+      await store.upstreamDecisionEvent.findMany({
+        where: { cardId },
+        orderBy: { revision: 'asc' },
+      }),
+    ).toEqual(oldEvents);
+    expect(
+      await store.upstreamAnalysisRevision.findMany({
+        where: { cardId, revision: { lte: oldCard.analysisRevision } },
+        orderBy: { revision: 'asc' },
+      }),
+    ).toEqual(oldAnalyses);
+    for (const [cid, revision] of [
+      [cardId, oldCard.analysisRevision + 1],
+      [extraCardId, 1],
+    ] as const) {
+      expect(
+        await store.upstreamAnalysisRevision.findUniqueOrThrow({
+          where: { cardId_revision: { cardId: cid, revision } },
+        }),
+      ).toMatchObject({ analysisSchemaVersion: 2, changeTypes: ['internal_update'] });
+    }
+    await expect(issueUpstreamRequest(store, owner.id, day, qa.build, new Date(), qa.generation!)).rejects.toThrow();
+    await expect(prepareV2(correctV2.id)).rejects.toThrow();
+    await expect(confirmAnalysisImport(store, actor, analysisPreview.operationId, v2ImportToken)).rejects.toThrow();
+    console.log('FLOW_V2_ANALYSIS_REAL_IMPORT_VERSION_GROUP_SCOPE_HISTORY_ROLLBACK=PASS');
+    const voteState = () =>
+      store.upstreamDecision.findMany({ where: { cardId: { in: [cardId, extraCardId] } }, orderBy: { cardId: 'asc' } });
+    const initialVotes = await voteState(),
+      initialHistory = await store.upstreamDecisionEvent.count();
+    const issue = () => caller.admin.upstream.requestReview({ releaseId: day, cardIds: [cardId, extraCardId] });
+    await expect(
+      issueDecisionReviewRequest(store, { ...actor, ownerId: ordinary.id }, day, [cardId]),
+    ).rejects.toThrow();
+    await expect(issueDecisionReviewRequest(store, actor, day, [cardId, cardId])).rejects.toThrow();
+    const makeScope = (card: Awaited<ReturnType<typeof issue>>['items'][number], partial: boolean) => {
+      const selected = partial ? card.analysis.componentsV2.slice(0, 1) : card.analysis.componentsV2;
+      return {
+        analysisRevision: card.analysisRevision,
+        units: selected
+          .map((unit) => ({
+            unitId: unit.unitId,
+            definitionHash: unitDefinitionHashV2(unit),
+          }))
+          .sort((a, b) => a.unitId.localeCompare(b.unitId)),
+      };
+    };
+    async function reviewFile(name: string, request: Awaited<ReturnType<typeof issue>>, bad = false) {
+      const bytes = Buffer.from(
+        JSON.stringify({
+          schemaVersion: 2,
+          documentType: 'billok-upstream-decision-review',
+          requestId: request.requestId,
+          releaseId: request.releaseId,
+          billokSha: request.billokSha,
+          items: request.items.map((c) => ({
+            cardId: c.cardId,
+            upstreamShas: c.analysis.upstreamShas,
+            expectedAnalysisRevision: c.analysisRevision,
+            expectedDecisionRevision: c.decisionRevision + (bad && c.cardId === extraCardId ? 1 : 0),
+            previousDecision: c.decision,
+            previousScopeHash: scopeHashV2(c.approvedScope),
+            newDecision: c.cardId === cardId ? 'accepted_partial' : 'accepted',
+            proposedScope: makeScope(c, c.cardId === cardId),
+            comment: 'Подтверждённый пересмотр',
+          })),
+        }),
+      );
+      const cipher = await signEncryptEnvelope(
+        ownerHome,
+        encodeUpstreamEnvelope(bytes, 'decision_review', 2),
+        identity(own, 'sign'),
+        identity(next, 'decrypt'),
+        'decision_review',
+        2,
+      );
+      const file = join(qa.incoming, name + '.gpg');
+      await writeFile(file, cipher, { mode: 0o600 });
+      const result = (
+        await listIncomingPackages(qa.incoming, { directoryUid: process.getuid!(), fileUid: process.getuid!() })
+      ).find((row) => row.label === name + '.gpg')!;
+      return result.id;
+    }
+
+    const expiredRequest = await issue(),
+      expiredFile = await reviewFile('v2-expired-review', expiredRequest);
+    const expiryRow = await store.upstreamDecisionReviewRequest.findUniqueOrThrow({
+      where: { id: expiredRequest.requestId },
+    });
+    await store.upstreamDecisionReviewRequest.update({
+      where: { id: expiredRequest.requestId },
+      data: { expiresAt: new Date(expiryRow.createdAt.getTime() + 1) },
+    });
+    await expect(prepareDecisionReview(store, actor, day, expiredFile)).rejects.toThrow();
+    expect(await voteState()).toEqual(initialVotes);
+    await expect(
+      ordinaryCaller.admin.upstream.requestReview({ releaseId: day, cardIds: [cardId] }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const req1 = await issue();
+    const wrongFile = await reviewFile('v2-invalid-review', req1, true);
+    await expect(prepareDecisionReview(store, actor, day, wrongFile)).rejects.toThrow();
+    const file1 = await reviewFile('v2-stale-review', req1);
+    const pre1 = await prepareDecisionReview(store, actor, day, file1);
+    expect(pre1.items).toHaveLength(2);
+    expect(pre1.items.find((row) => row.proposal.cardId === cardId)?.proposedComponents).toHaveLength(1);
+    expect(pre1.items.find((row) => row.proposal.cardId === extraCardId)?.proposedComponents).toHaveLength(2);
+    expect(pre1.items.every((row) => row.previousComponents.length === 0)).toBe(true);
+    expect(await voteState()).toEqual(initialVotes);
+    expect(await store.upstreamDecisionEvent.count()).toBe(initialHistory);
+    expect(await validateUpstreamApprovalTarget(store, actor, 'UPSTREAM_IMPORT', pre1.targetId)).toBe(false);
+    expect(
+      await validateUpstreamApprovalTarget(
+        store,
+        { ...actor, sessionHash: '1'.repeat(64) },
+        'UPSTREAM_DECISION_REVIEW',
+        pre1.targetId,
+      ),
+    ).toBe(false);
+    const token1 = await approve('UPSTREAM_DECISION_REVIEW', pre1.targetId);
+    // A real ordinary vote using the same domain operation invalidates the package.
+    await updateUpstreamDecisionV2(store, owner.id, {
+      cardId: extraCardId,
+      expectedRevision: 0,
+      expectedAnalysisRevision: 1,
+      decision: 'rejected',
+      approvedScope: null,
+      comment: 'Обычное голосование',
+      acknowledgeLinkedTask: false,
+    });
+    expect(await validateUpstreamApprovalTarget(store, actor, 'UPSTREAM_DECISION_REVIEW', pre1.targetId)).toBe(false);
+    await expect(confirmDecisionReview(store, actor, pre1.operationId, token1)).rejects.toThrow();
+    await cancelCryptoOperation(store, actor, pre1.operationId);
+    await expect(prepareDecisionReview(store, actor, day, file1)).rejects.toThrow();
+    const req2 = await issue(),
+      file2 = await reviewFile('v2-valid-review', req2);
+    const reviewPreview2 = await caller.admin.upstream.prepareReview({ releaseId: day, containerId: file2 });
+    const beforeReview = await voteState(),
+      beforeEvents = await store.upstreamDecisionEvent.count();
+    const oldHistory = await store.upstreamDecisionEvent.findMany({
+      orderBy: [{ cardId: 'asc' }, { revision: 'asc' }],
+    });
+
+    vi.stubEnv('BILLOK_UPSTREAM_INBOX_CLEANUP_ENABLED', '1');
+    await cleanupConsumedInbox(store, file2, cleanupIo);
+    expect((await readIncomingContainer(file2)).containerHash).toBe(reviewPreview2.binding.containerHash);
+    vi.stubEnv('BILLOK_UPSTREAM_INBOX_CLEANUP_ENABLED', '0');
+    const expiredToken = await approve('UPSTREAM_DECISION_REVIEW', reviewPreview2.targetId);
+    await store.ownerPasskeyActionProof.update({
+      where: { tokenHash: hash(expiredToken) },
+      data: { expiresAt: new Date(Date.now() - 1000) },
+    });
+    await expect(confirmDecisionReview(store, actor, reviewPreview2.operationId, expiredToken)).rejects.toThrow();
+    expect(await voteState()).toEqual(beforeReview);
+    const token2 = await approveReviewHttp(reviewPreview2.targetId);
+    await expect(
+      confirmDecisionReview(store, { ...actor, sessionHash: '2'.repeat(64) }, reviewPreview2.operationId, token2),
+    ).rejects.toThrow();
+    await expect(confirmDecisionReview(store, actor, reviewPreview2.operationId, token1)).rejects.toThrow();
+    expect(await voteState()).toEqual(beforeReview);
+    // A failure AFTER all decisions/events were written must roll back even
+    // the real WebAuthn proof consumption, request, and every prior mutation.
+    await store.$executeRawUnsafe(
+      "CREATE FUNCTION qa_fail_review_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'QA_FORCED_ROLLBACK'; END $$",
+    );
+    await store.$executeRawUnsafe(
+      'CREATE TRIGGER qa_fail_review_commit BEFORE UPDATE ON "UpstreamDecisionReviewRequest" FOR EACH ROW EXECUTE FUNCTION qa_fail_review_commit()',
+    );
+    await expect(confirmDecisionReview(store, actor, reviewPreview2.operationId, token2)).rejects.toThrow();
+    expect(await voteState()).toEqual(beforeReview);
+    expect(await store.upstreamDecisionEvent.count()).toBe(beforeEvents);
+    expect(
+      (await store.upstreamDecisionReviewRequest.findUniqueOrThrow({ where: { id: req2.requestId } })).consumedAt,
+    ).toBeNull();
+    expect(
+      (await store.ownerPasskeyActionProof.findUniqueOrThrow({ where: { tokenHash: hash(token2) } })).consumedAt,
+    ).toBeNull();
+    await store.$executeRawUnsafe('DROP TRIGGER qa_fail_review_commit ON "UpstreamDecisionReviewRequest"');
+    await store.$executeRawUnsafe('DROP FUNCTION qa_fail_review_commit()');
+    const beforeRelease = await store.upstreamRelease.findUniqueOrThrow({ where: { id: day } });
+    const results = await Promise.allSettled([
+      caller.admin.upstream.confirmReview({ operationId: reviewPreview2.operationId, approvalToken: token2 }),
+      caller.admin.upstream.confirmReview({ operationId: reviewPreview2.operationId, approvalToken: token2 }),
+    ]);
+    expect(results.filter((x) => x.status === 'fulfilled')).toHaveLength(1);
+    expect(results.filter((x) => x.status === 'rejected')).toHaveLength(1);
+    const first = await store.upstreamDecision.findUniqueOrThrow({ where: { cardId } });
+    const reviewSecond = await store.upstreamDecision.findUniqueOrThrow({ where: { cardId: extraCardId } });
+    expect(first.value).toBe('accepted_partial');
+    expect(reviewSecond.value).toBe('accepted');
+    expect(first.approvedScope).toMatchObject(
+      makeScope(
+        req2.items.find((c) => c.cardId === cardId)!,
+        true,
+      ),
+    );
+    expect(reviewSecond.approvedScope).toMatchObject(
+      makeScope(
+        req2.items.find((c) => c.cardId === extraCardId)!,
+        false,
+      ),
+    );
+    const historical = await store.upstreamDecisionEvent.findMany({ where: { reviewRequestId: req2.requestId } });
+    expect(historical).toHaveLength(2);
+    expect(await store.upstreamDecisionEvent.count()).toBe(beforeEvents + 2);
+    for (const old of oldHistory)
+      expect(
+        await store.upstreamDecisionEvent.findUniqueOrThrow({
+          where: { cardId_revision: { cardId: old.cardId, revision: old.revision } },
+        }),
+      ).toEqual(old);
+    expect((await store.upstreamRelease.findUniqueOrThrow({ where: { id: day } })).revision).toBe(
+      beforeRelease.revision + 1,
+    );
+    expect(
+      (await store.upstreamDecisionReviewRequest.findUniqueOrThrow({ where: { id: req2.requestId } })).consumedAt,
+    ).not.toBeNull();
+    expect(
+      (await store.ownerPasskeyActionProof.findUniqueOrThrow({ where: { tokenHash: hash(token2) } })).consumedAt,
+    ).not.toBeNull();
+    await expect(prepareDecisionReview(store, actor, day, file2)).rejects.toThrow();
+    await expect(confirmDecisionReview(store, actor, reviewPreview2.operationId, token2)).rejects.toThrow();
+    // Legacy V1 mutation must fail closed instead of erasing a partial scope.
+    await expect(
+      updateUpstreamDecision(store, owner.id, {
+        cardId,
+        expectedRevision: first.revision,
+        expectedAnalysisRevision: oldCard.analysisRevision + 1,
+        decision: 'accepted',
+        comment: 'Неверный V1',
+        acknowledgeLinkedTask: true,
+      }),
+    ).rejects.toThrow();
+    expect(await store.upstreamDecision.findUniqueOrThrow({ where: { cardId } })).toEqual(first);
+
+    // V2 snapshots contain complete history, not a coerced V1 acceptance.
+    await expect(prepareDecisionExport(store, actor, day)).rejects.toThrow();
+    await expect(ordinaryCaller.admin.upstream.prepareExportV2({ releaseId: day })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    const staleV2Export = await prepareDecisionExport(store, actor, day, 2);
+    const staleV2Token = await approve('UPSTREAM_EXPORT', staleV2Export.targetId);
+    const decisionsBeforeReanalysis = await voteState();
+    const historyBeforeReanalysis = await store.upstreamDecisionEvent.findMany({
+      orderBy: [{ cardId: 'asc' }, { revision: 'asc' }],
+    });
+    const reanalysisRequest = await caller.admin.upstream.requestV2({ releaseId: day });
+    const updatedItems = v2Items.map((item) => ({
+      ...item,
+      componentsV2: item.componentsV2.map((u) => ({ ...u, targetRu: 'Версия 3' })),
+    }));
+    const reanalysisFile = await analysisV2File(
+      'analysis-v2-changed-target',
+      reanalysisRequest.requestId,
+      updatedItems,
+    );
+    const reanalysis = await prepareV2(reanalysisFile.id);
+    expect(reanalysis.items.find((row) => row.previous?.cardId === cardId)?.previous?.approvedScope).toEqual(
+      first.approvedScope,
+    );
+    await confirmAnalysisImport(
+      store,
+      actor,
+      reanalysis.operationId,
+      await approve('UPSTREAM_IMPORT', reanalysis.targetId),
+    );
+    expect(await voteState()).toEqual(decisionsBeforeReanalysis);
+    expect(
+      await store.upstreamDecisionEvent.findMany({
+        orderBy: [{ cardId: 'asc' }, { revision: 'asc' }],
+      }),
+    ).toEqual(historyBeforeReanalysis);
+    const viewAfterReanalysis = await caller.admin.upstream.release({ releaseId: day });
+    const partialView = viewAfterReanalysis.cards.find((c) => c.id === cardId)!;
+    expect(partialView).toMatchObject({
+      schemaVersion: 2,
+      decision: { decision: 'accepted_partial', revision: first.revision },
+      approvedScope: first.approvedScope,
+      implementationState: 'not_started',
+    });
+    expect(partialView.components.map((u) => u.targetRu)).toEqual(['Версия 3', 'Версия 3']);
+    expect(partialView.approvedComponents).toHaveLength(1);
+    expect(partialView.approvedComponents[0]?.targetRu).toBe('Версия 2');
+    expect(
+      partialView.components.find((u) => u.unitId === partialView.approvedComponents[0]?.unitId)?.definitionHash,
+    ).not.toBe(partialView.approvedComponents[0]?.definitionHash);
+    expect(viewAfterReanalysis.installedBuild).toEqual({ commitSha: qa.build, version: '1.7.0' });
+    await expect(ordinaryCaller.admin.upstream.release({ releaseId: day })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    const nextReview = await issue();
+    const nextReviewFile = await reviewFile('v2-review-previous-scope-ui', nextReview);
+    const nextReviewPreview = await caller.admin.upstream.prepareReview({
+      releaseId: day,
+      containerId: nextReviewFile,
+    });
+    const previousPartial = nextReviewPreview.items.find((row) => row.proposal.cardId === cardId)!;
+    expect(previousPartial.previousComponents).toHaveLength(1);
+    expect(previousPartial.previousComponents[0]?.targetRu).toBe('Версия 2');
+    expect(previousPartial.proposedComponents[0]?.targetRu).toBe('Версия 3');
+    await caller.admin.upstream.cancelCrypto({ operationId: nextReviewPreview.operationId });
+    expect(await voteState()).toEqual(decisionsBeforeReanalysis);
+    console.log('FLOW_V2_OWNER_VIEW_HISTORICAL_SCOPE_REVIEW_PREVIEW=PASS');
+    expect(await validateUpstreamApprovalTarget(store, actor, 'UPSTREAM_EXPORT', staleV2Export.targetId)).toBe(false);
+    await expect(confirmDecisionExport(store, actor, staleV2Export.operationId, staleV2Token)).rejects.toThrow();
+    await cancelCryptoOperation(store, actor, staleV2Export.operationId);
+    const exportV2 = await caller.admin.upstream.prepareExportV2({ releaseId: day });
+    const exportV2Token = await approve('UPSTREAM_EXPORT', exportV2.targetId);
+    await expect(
+      confirmDecisionExport(store, { ...actor, sessionHash: '7'.repeat(64) }, exportV2.operationId, exportV2Token),
+    ).rejects.toThrow();
+    const oldSignWorker = qa.workers.sign;
+    qa.workers.sign = async (input) => {
+      if (typeof input === 'object' && input && 'action' in input && input.action === 'sign')
+        throw Error('QA signing unavailable');
+      return oldSignWorker(input);
+    };
+    await expect(confirmDecisionExport(store, actor, exportV2.operationId, exportV2Token)).rejects.toThrow();
+    expect(
+      (
+        await store.ownerPasskeyActionProof.findUniqueOrThrow({
+          where: { tokenHash: hash(exportV2Token) },
+        })
+      ).consumedAt,
+    ).toBeNull();
+    qa.workers.sign = oldSignWorker;
+    const exportedV2 = await caller.admin.upstream.confirmExport({
+      operationId: exportV2.operationId,
+      approvalToken: exportV2Token,
+    });
+    expect(exportedV2.filename).toBe('billok-decisions-' + day + '-v2.gpg');
+    const decodedV2 = await decryptVerifiedEnvelope(
+      ownerHome,
+      Buffer.from(exportedV2.data, 'base64'),
+      identity(next, 'sign'),
+      identity(own, 'decrypt'),
+      'decisions',
+      2,
+    );
+    expect(decodedV2.sha256).toBe(exportV2.fileHash);
+    const snapshotV2 = validateDecisionSnapshotV2(decodedV2.payload);
+    expect(snapshotV2.items).toHaveLength(2);
+    const exportedCard = snapshotV2.items.find((c) => c.cardId === cardId)!;
+    expect(exportedCard.decision).toBe('accepted_partial');
+    expect(exportedCard.approvedScope).toEqual(first.approvedScope);
+    expect(exportedCard.analysisRevision).toBe(oldCard.analysisRevision + 2);
+    expect(exportedCard.analyses.map((a) => a.schemaVersion)).toEqual([...oldAnalyses.map(() => 1), 2, 2]);
+    expect(exportedCard.analyses.at(-1)?.schemaVersion).toBe(2);
+    expect(exportedCard.decisionHistory).toHaveLength(first.revision);
+    expect(exportedCard.decisionHistory.at(-1)?.approvedScope).toEqual(first.approvedScope);
+    expect(exportedCard.decisionHistory.at(-1)?.analysisRevision).toBe(oldCard.analysisRevision + 1);
+    // No structured deployment evidence exists yet; legacy manually filled
+    // summary fields do not authorize a fabricated V2 implementation event.
+    expect(exportedCard).toMatchObject({
+      implementationState: 'not_started',
+      linkedTask: '-',
+      linkedPullRequest: null,
+      adoptedSha: null,
+      links: [],
+    });
+    expect((await store.upstreamCard.findUniqueOrThrow({ where: { id: cardId } })).linkedTask).toBe(oldCard.linkedTask);
+    expect(snapshotV2.items.find((c) => c.cardId === extraCardId)).toMatchObject({
+      decision: 'accepted',
+      approvedScope: reviewSecond.approvedScope,
+      analysisRevision: 2,
+    });
+    expect(JSON.stringify(snapshotV2)).not.toContain(owner.id);
+    await expect(confirmDecisionExport(store, actor, exportV2.operationId, exportV2Token)).rejects.toThrow();
+    console.log('FLOW_V2_REAL_EXPORT_HISTORY_EXACT_SCOPE_NO_LEGACY_PROJECTION_ROLLBACK=PASS');
+    // Actual isolated DB writes with synthetic GitHub and local deployment
+    // evidence. Never read or modify the real production receipt.
+    const approvedFirst = approvedScopeV2Schema.parse(first.approvedScope);
+    const approvedSecond = approvedScopeV2Schema.parse(reviewSecond.approvedScope);
+    const mkDeclaration = (
+      id: string,
+      units: (typeof v2Items)[number]['componentsV2'],
+      selected: typeof approvedFirst,
+      issue = 55,
+    ) =>
+      parseImplementationDeclaration({
+        schemaVersion: 1,
+        documentType: 'billok-upstream-link',
+        repository: 'kurt525/billok',
+        taskId: issue === 55 ? 'TASK-BILLOK-019' : 'TASK-BILLOK-020',
+        issueNumber: issue,
+        releaseId: day,
+        cardId: id,
+        upstreamShas: units[0]!.upstreamShas,
+        selectedShas: units[0]!.upstreamShas,
+        mode: selected.units.length === units.length ? 'full' : 'partial',
+        units: units
+          .filter((u) => selected.units.some((v) => v.unitId === u.unitId))
+          .map((u) => ({
+            unitId: u.unitId,
+            definitionHash: unitDefinitionHashV2(u as Parameters<typeof unitDefinitionHashV2>[0]),
+            componentKey: u.componentKey,
+            upstreamShas: u.upstreamShas,
+          }))
+          .sort((a, b) => a.unitId.localeCompare(b.unitId)),
+      });
+    const firstUnits = v2Items[0]!.componentsV2;
+    const secondUnits = v2Items[1]!.componentsV2;
+    const declaration1 = mkDeclaration(cardId, firstUnits, approvedFirst);
+    // Two declarations on one Issue; second card's implementation is split.
+    const declaration2 = mkDeclaration(extraCardId, secondUnits, {
+      ...approvedSecond,
+      units: approvedSecond.units.slice(0, 1),
+    });
+    const declaration3 = mkDeclaration(
+      extraCardId,
+      secondUnits,
+      { ...approvedSecond, units: approvedSecond.units.slice(1) },
+      57,
+    );
+    const unapproved = mkDeclaration(cardId, firstUnits, {
+      ...approvedFirst,
+      units: firstUnits
+        .map((u) => ({
+          unitId: u.unitId,
+          definitionHash: unitDefinitionHashV2(u as Parameters<typeof unitDefinitionHashV2>[0]),
+        }))
+        .sort((a, b) => a.unitId.localeCompare(b.unitId)),
+    });
+    type Decl = typeof declaration1;
+    const makePR = (d: Decl, number: number, status: 'pr_open' | 'pr_closed' | 'pr_merged', ci = false) => ({
+      number,
+      repository: 'kurt525/billok',
+      baseRef: 'main',
+      headSha: 'a'.repeat(40),
+      baseSha: 'f'.repeat(40),
+      status,
+      mergedSha: status === 'pr_merged' ? qa.build : null,
+      declarationHash: implementationDeclarationHash(d),
+      mainCi: ci
+        ? {
+            runId: '123',
+            headSha: qa.build,
+            jobs: REQUIRED_BILLOK_CI_JOBS.map((name) => ({ name, conclusion: 'success' })),
+          }
+        : null,
+    });
+    let cursor = Date.now() - 1000;
+    const snap = (rows: unknown[]) =>
+      parseImplementationSnapshot(
+        encodeImplementationSnapshot({
+          schemaVersion: 1,
+          documentType: 'billok-upstream-implementation',
+          repository: 'kurt525/billok',
+          checkedAt: new Date(++cursor).toISOString(),
+          billokSha: qa.build,
+          observations: rows,
+        }),
+      );
+    const row = (d: Decl, prs: unknown[] = [], closed = false) => ({
+      declaration: d,
+      issueStatus: closed ? 'issue_closed' : 'issue_open',
+      pullRequests: prs,
+    });
+    const deploymentDate = new Date(Date.now() - 10000).toISOString();
+    const local = {
+      build: {
+        version: '1.7.0',
+        commitSha: qa.build,
+        release: { taskId: 'TASK-BILLOK-019', taskTitle: 'QA', pullRequest: 56 },
+      },
+      receipt: { deployedAt: deploymentDate, receiptHash: 'd'.repeat(64) },
+      manifest: {
+        schemaVersion: 1,
+        documentType: 'billok-upstream-pr-implementation',
+        repository: 'kurt525/billok',
+        taskId: 'TASK-BILLOK-019',
+        pullRequest: 56,
+        declarations: [declaration1, declaration2],
+      },
+    };
+    const noReceipt = () => ({ ...local, receipt: null });
+    const countEvents = () => store.upstreamImplementationEvent.count();
+    const originalDecisions = await voteState();
+    const originalHistory = await store.upstreamDecisionEvent.findMany({
+      orderBy: [{ cardId: 'asc' }, { revision: 'asc' }],
+    });
+    const beforeSync = await store.upstreamRelease.findUniqueOrThrow({ where: { id: day } });
+    const issueSnapshot = snap([row(declaration1), row(declaration2), row(declaration3), row(unapproved)]);
+    expect(await applyImplementationSnapshot(store, issueSnapshot, noReceipt)).toEqual({
+      changedCards: 2,
+      candidates: 1,
+    });
+    expect(await store.upstreamImplementationLink.count()).toBe(3);
+    expect(await countEvents()).toBe(3);
+    vi.stubEnv('BILLOK_UPSTREAM_SNAPSHOT_UID', String(process.getuid!()));
+    const issueBytes = encodeImplementationSnapshot({
+      schemaVersion: issueSnapshot.schemaVersion,
+      documentType: issueSnapshot.documentType,
+      repository: issueSnapshot.repository,
+      checkedAt: issueSnapshot.checkedAt,
+      billokSha: issueSnapshot.billokSha,
+      observations: issueSnapshot.observations,
+    });
+    await writeFile(qa.implementationSnapshot, issueBytes, { mode: 0o640 });
+    const candidatesView = await caller.admin.upstream.release({ releaseId: day });
+    expect(candidatesView.candidateStatus).toBe('confirmed');
+    expect(candidatesView.cards.find((c) => c.id === cardId)?.candidates).toHaveLength(1);
+    expect(candidatesView.cards.find((c) => c.id === cardId)?.candidates[0]?.declaration).toEqual(unapproved);
+    await writeFile(qa.implementationSnapshot, Buffer.from('{}'), { mode: 0o640 });
+    const unavailableView = await caller.admin.upstream.release({ releaseId: day });
+    expect(unavailableView.candidateStatus).toBe('unavailable');
+    expect(unavailableView.cards.find((c) => c.id === cardId)?.links).toHaveLength(1);
+    vi.stubEnv('BILLOK_UPSTREAM_SNAPSHOT_UID', undefined);
+    expect((await store.upstreamCard.findUniqueOrThrow({ where: { id: cardId } })).implementationState).toBe(
+      'task_created',
+    );
+    expect((await store.upstreamRelease.findUniqueOrThrow({ where: { id: day } })).revision).toBe(
+      beforeSync.revision + 1,
+    );
+    expect((await applyImplementationSnapshot(store, issueSnapshot, noReceipt)).changedCards).toBe(0);
+    expect(await countEvents()).toBe(3);
+    const opened = snap([
+      row(declaration1, [makePR(declaration1, 56, 'pr_open')]),
+      row(declaration2, [makePR(declaration2, 56, 'pr_open')]),
+      row(declaration3, [makePR(declaration3, 58, 'pr_open')]),
+    ]);
+    expect((await applyImplementationSnapshot(store, opened, noReceipt)).changedCards).toBe(2);
+    expect(await countEvents()).toBe(6);
+    const closed = snap([row(declaration1, [makePR(declaration1, 56, 'pr_closed')], true)]);
+    await applyImplementationSnapshot(store, closed, noReceipt);
+    expect(await countEvents()).toBe(8);
+    await expect(applyImplementationSnapshot(store, opened, noReceipt)).rejects.toThrow(
+      'IMPLEMENTATION_SNAPSHOT_ROLLBACK',
+    );
+    await expect(
+      applyImplementationSnapshot(store, { ...closed, snapshotHash: 'e'.repeat(64) }, noReceipt),
+    ).rejects.toThrow('IMPLEMENTATION_SNAPSHOT_CONFLICT');
+    const merged = snap([
+      row(declaration1, [makePR(declaration1, 56, 'pr_merged', true)]),
+      row(declaration2, [makePR(declaration2, 56, 'pr_merged', true)]),
+      row(declaration3, [makePR(declaration3, 58, 'pr_open')]),
+    ]);
+    await applyImplementationSnapshot(store, merged, noReceipt);
+    expect(await store.upstreamImplementationEvent.count({ where: { state: 'deployed' } })).toBe(0);
+    const missingCi = snap([
+      row(declaration1, [makePR(declaration1, 56, 'pr_merged')]),
+      row(declaration2, [makePR(declaration2, 56, 'pr_merged')]),
+    ]);
+    await applyImplementationSnapshot(store, missingCi, () => local);
+    expect(await store.upstreamImplementationEvent.count({ where: { state: 'deployed' } })).toBe(0);
+    const confirmedCi = snap(merged.observations);
+    await applyImplementationSnapshot(store, confirmedCi, noReceipt);
+    const beforeDeployment = await countEvents();
+    for (const bad of [
+      { ...local, build: { ...local.build, commitSha: 'e'.repeat(40) } },
+      { ...local, build: { ...local.build, version: 'unknown' } },
+      { ...local, build: { ...local.build, release: { ...local.build.release, pullRequest: 58 } } },
+      { ...local, manifest: { ...local.manifest, declarations: [unapproved] } },
+      { ...local, receipt: { ...local.receipt, deployedAt: '2099-01-01T00:00:00.000Z' } },
+    ]) {
+      expect((await applyImplementationSnapshot(store, confirmedCi, () => bad)).changedCards).toBe(0);
+      expect(await countEvents()).toBe(beforeDeployment);
+    }
+    await store.$executeRawUnsafe(
+      "CREATE FUNCTION qa_fail_implementation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'QA_FORCED_IMPLEMENTATION_ROLLBACK'; END $$",
+    );
+    await store.$executeRawUnsafe(
+      'CREATE TRIGGER qa_fail_implementation BEFORE UPDATE ON "UpstreamRelease" FOR EACH ROW EXECUTE FUNCTION qa_fail_implementation()',
+    );
+    const deploymentSnapshot = snap(merged.observations);
+    const beforeCursor = await store.upstreamImplementationSyncState.findUniqueOrThrow({ where: { id: 1 } });
+    await expect(applyImplementationSnapshot(store, deploymentSnapshot, () => local)).rejects.toThrow();
+    expect(await countEvents()).toBe(beforeDeployment);
+    expect(await store.upstreamImplementationSyncState.findUniqueOrThrow({ where: { id: 1 } })).toEqual(beforeCursor);
+    await store.$executeRawUnsafe('DROP TRIGGER qa_fail_implementation ON "UpstreamRelease"');
+    await store.$executeRawUnsafe('DROP FUNCTION qa_fail_implementation()');
+    const concurrent = await Promise.all([
+      applyImplementationSnapshot(store, deploymentSnapshot, () => local),
+      applyImplementationSnapshot(store, deploymentSnapshot, () => local),
+    ]);
+    expect(concurrent.map((x) => x.changedCards).sort()).toEqual([0, 2]);
+    expect(await store.upstreamImplementationEvent.count({ where: { state: 'deployed' } })).toBe(2);
+    const card1 = await store.upstreamCard.findUniqueOrThrow({ where: { id: cardId } });
+    const card2 = await store.upstreamCard.findUniqueOrThrow({ where: { id: extraCardId } });
+    expect(card1).toMatchObject({
+      implementationState: 'deployed',
+      linkedTask: 'TASK-BILLOK-019',
+      linkedPullRequest: 56,
+      adoptedSha: qa.build,
+    });
+    expect(card2).toMatchObject({
+      implementationState: 'in_progress',
+      linkedTask: null,
+      linkedPullRequest: null,
+      adoptedSha: null,
+    });
+    expect(await voteState()).toEqual(originalDecisions);
+    expect(await store.upstreamDecisionEvent.findMany({ orderBy: [{ cardId: 'asc' }, { revision: 'asc' }] })).toEqual(
+      originalHistory,
+    );
+    const historyAfterDeploy = await store.upstreamImplementationEvent.findMany({
+      orderBy: [{ linkId: 'asc' }, { revision: 'asc' }],
+    });
+    expect((await applyImplementationSnapshot(store, snap([]), noReceipt)).changedCards).toBe(0);
+    expect((await applyImplementationSnapshot(store, snap(merged.observations), noReceipt)).changedCards).toBe(0);
+    expect(
+      await store.upstreamImplementationEvent.findMany({ orderBy: [{ linkId: 'asc' }, { revision: 'asc' }] }),
+    ).toEqual(historyAfterDeploy);
+    const implementationExport = validateDecisionSnapshotV2(await exportUpstreamSnapshotV2(store, day, new Date()));
+    expect(implementationExport.items.find((c) => c.cardId === cardId)).toMatchObject({
+      implementationState: 'deployed',
+      approvedScope: approvedFirst,
+    });
+    expect(implementationExport.items.find((c) => c.cardId === extraCardId)).toMatchObject({
+      implementationState: 'in_progress',
+      linkedTask: '-',
+      linkedPullRequest: null,
+    });
+    const linkedExport = await caller.admin.upstream.prepareExportV2({ releaseId: day });
+    const linkedCipher = await caller.admin.upstream.confirmExport({
+      operationId: linkedExport.operationId,
+      approvalToken: await approve('UPSTREAM_EXPORT', linkedExport.targetId),
+    });
+    const linkedPlain = await decryptVerifiedEnvelope(
+      ownerHome,
+      Buffer.from(linkedCipher.data, 'base64'),
+      identity(next, 'sign'),
+      identity(own, 'decrypt'),
+      'decisions',
+      2,
+    );
+    expect(linkedPlain.sha256).toBe(linkedExport.fileHash);
+    const signedLinks = validateDecisionSnapshotV2(linkedPlain.payload);
+    expect(signedLinks.items.flatMap((c) => c.links)).toHaveLength(3);
+    expect(
+      signedLinks.items
+        .flatMap((c) => c.links)
+        .flatMap((l) => l.events)
+        .filter((e) => e.state === 'deployed'),
+    ).toHaveLength(2);
+    expect(
+      signedLinks.items.find((c) => c.cardId === cardId)?.links[0]?.events.at(-1)?.evidence.deploymentReceiptHash,
+    ).toBe(local.receipt.receiptHash);
+    console.log('FLOW_IMPLEMENTATION_SIGNED_EXPORT=PASS');
+    const secondCurrent = await store.upstreamCard.findUniqueOrThrow({ where: { id: extraCardId } });
+    await updateUpstreamDecisionV2(store, owner.id, {
+      cardId: extraCardId,
+      expectedRevision: reviewSecond.revision,
+      expectedAnalysisRevision: secondCurrent.analysisRevision,
+      decision: 'rejected',
+      approvedScope: null,
+      comment: 'QA отзыв согласия',
+      acknowledgeLinkedTask: true,
+    });
+    const later = {
+      ...local,
+      build: { ...local.build, release: { taskId: 'TASK-BILLOK-020', taskTitle: 'QA', pullRequest: 58 } },
+      manifest: { ...local.manifest, taskId: 'TASK-BILLOK-020', pullRequest: 58, declarations: [declaration3] },
+    };
+    const withdrawn = snap([row(declaration3, [makePR(declaration3, 58, 'pr_merged', true)])]);
+    await applyImplementationSnapshot(store, withdrawn, () => later);
+    expect(await store.upstreamImplementationEvent.count({ where: { state: 'deployed' } })).toBe(2);
+    expect((await store.upstreamDecision.findUniqueOrThrow({ where: { cardId: extraCardId } })).value).toBe('rejected');
+    expect(await store.upstreamImplementationLink.count()).toBe(3);
+    const withdrawnView = await caller.admin.upstream.release({ releaseId: day });
+    expect(withdrawnView.cards.find((c) => c.id === cardId)).toMatchObject({
+      implementationState: 'deployed',
+      links: [{ taskId: 'TASK-BILLOK-019' }],
+    });
+    const withdrawnCard = withdrawnView.cards.find((c) => c.id === extraCardId)!;
+    expect(withdrawnCard).toMatchObject({
+      decision: { decision: 'rejected' },
+      approvedScope: null,
+      historicalScope: approvedSecond,
+    });
+    expect(withdrawnCard.approvedComponents).toHaveLength(2);
+    expect(withdrawnCard.links).toHaveLength(2);
+    expect(
+      withdrawnCard.links.every((l) => l.components.length === 1 && l.components[0]?.targetRu === 'Версия 2'),
+    ).toBe(true);
+    const historyV2 = await caller.admin.upstream.history({ cardId: extraCardId });
+    expect(historyV2.items[0]?.previousComponents).toHaveLength(2);
+    expect(historyV2.items[0]?.previousComponents.every((u) => u.targetRu === 'Версия 2')).toBe(true);
+    expect(historyV2.items[0]?.approvedComponents).toEqual([]);
+    console.log('FLOW_V2_OWNER_VIEW_CANDIDATES_AND_IMPLEMENTATION_HISTORY=PASS');
+    console.log('FLOW_IMPLEMENTATION_APPROVAL_HISTORY_CURSOR_ATOMIC_CONCURRENT_DEPLOYMENT=PASS');
+
+    vi.stubEnv('BILLOK_UPSTREAM_INBOX_CLEANUP_ENABLED', '1');
+    await cleanupConsumedInbox(store, file2, cleanupIo);
+    await expect(readIncomingContainer(file2)).rejects.toThrow();
+    vi.stubEnv('BILLOK_UPSTREAM_INBOX_CLEANUP_ENABLED', '0');
+    await expireUpstreamExchange(store);
+    expect(
+      (await store.upstreamDecisionReviewRequest.findUniqueOrThrow({ where: { id: req2.requestId } })).consumedAt,
+    ).not.toBeNull();
+    expect(
+      await store.upstreamDecisionReviewRequest.findUnique({ where: { id: expiredRequest.requestId } }),
+    ).toBeNull();
+    console.log('FLOW_V2_REVIEW_EXPIRY_OWNER_API_CLEANUP=PASS');
+    console.log('FLOW_V2_REVIEW_PREVIEW_STALE_PROOF_ROLLBACK_ATOMIC_CONCURRENT=PASS');
+
     const rev = await readFile(join(ownerHome, 'openpgp-revocs.d', own.fingerprint.toUpperCase() + '.rev'));
     const revoke = await prepareKeyRevocation(store, actor, own.fingerprint, b64(rev));
     await confirmKeyChange(store, actor, revoke.operationId, await approve('UPSTREAM_KEY_CHANGE', revoke.targetId));
     expect((await listCryptoKeys(store, owner.id)).keys[0]?.status).toBe('revoked');
     await expect(prepareKeyRegistration(store, actor, b64(ownerArmor))).rejects.toThrow();
     await expect(prepareDecisionExport(store, actor, day)).rejects.toThrow();
-    expect(await store.upstreamCryptoExchangeEvent.count()).toBe(14);
+    expect(await store.upstreamCryptoExchangeEvent.count()).toBe(19);
     expect((await store.passkeyCredential.findUniqueOrThrow({ where: { id: credential.id } })).signCount).toBe(
       BigInt(counter),
     );

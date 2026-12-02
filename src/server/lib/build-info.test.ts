@@ -1,6 +1,7 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { getDeploymentDate, parseDeploymentDate, parseReleaseInfo } from './build-info';
+import { getDeploymentDate, getDeploymentReceipt, parseDeploymentDate, parseReleaseInfo } from './build-info';
 
 const sha = 'a'.repeat(40);
 const build = { version: '1.1.0', commitSha: sha };
@@ -63,7 +64,13 @@ describe('confirmed deployment date', () => {
         throw new Error('missing');
       })
       .mockReturnValue(42);
-    vi.spyOn(fs, 'fstatSync').mockReturnValue({ isFile: () => true, uid: 0, mode: 0o100644, size: 150 } as fs.Stats);
+    vi.spyOn(fs, 'fstatSync').mockReturnValue({
+      isFile: () => true,
+      uid: 0,
+      nlink: 1,
+      mode: 0o100644,
+      size: Buffer.byteLength(JSON.stringify(marker)),
+    } as fs.Stats);
     const read = vi.spyOn(fs, 'readSync').mockImplementation((_fd, buffer) => {
       const bytes = Buffer.from(JSON.stringify(marker));
       bytes.copy(buffer as Buffer);
@@ -78,13 +85,41 @@ describe('confirmed deployment date', () => {
     expect(read).toHaveBeenCalledTimes(3);
     expect(close).toHaveBeenCalledTimes(3);
   });
-  it.each([{ uid: 1001 }, { mode: 0o100666 }, { size: 4097 }, { isFile: () => false }])(
+  it('hashes the exact stable receipt and rejects mutation during read', () => {
+    const bytes = Buffer.from(JSON.stringify(marker));
+    const stat = {
+      isFile: () => true,
+      uid: 0,
+      nlink: 1,
+      mode: 0o100644,
+      size: bytes.length,
+      ino: 1,
+      dev: 2,
+      mtimeMs: 3,
+      ctimeMs: 4,
+    } as fs.Stats;
+    vi.spyOn(fs, 'openSync').mockReturnValue(42);
+    const fstat = vi.spyOn(fs, 'fstatSync').mockReturnValue(stat);
+    vi.spyOn(fs, 'readSync').mockImplementation((_fd, buffer) => {
+      bytes.copy(buffer as Buffer);
+      return bytes.length;
+    });
+    vi.spyOn(fs, 'closeSync').mockImplementation(() => {});
+    expect(getDeploymentReceipt(build)).toEqual({
+      deployedAt: marker.deployedAt,
+      receiptHash: createHash('sha256').update(bytes).digest('hex'),
+    });
+    fstat.mockReturnValueOnce(stat).mockReturnValueOnce({ ...stat, mtimeMs: 5 } as fs.Stats);
+    expect(getDeploymentReceipt(build)).toBeNull();
+  });
+  it.each([{ uid: 1001 }, { mode: 0o100666 }, { size: 4097 }, { nlink: 2 }, { isFile: () => false }])(
     'rejects unsafe receipt file: %j',
     (unsafe) => {
       vi.spyOn(fs, 'openSync').mockReturnValue(42);
       vi.spyOn(fs, 'fstatSync').mockReturnValue({
         isFile: () => true,
         uid: 0,
+        nlink: 1,
         mode: 0o100644,
         size: 150,
         ...unsafe,

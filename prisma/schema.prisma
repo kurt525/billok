@@ -70,6 +70,7 @@ enum OwnerPasskeyActionType {
   UPSTREAM_IMPORT
   UPSTREAM_KEY_CHANGE
   UPSTREAM_EXPORT
+  UPSTREAM_DECISION_REVIEW
 }
 
 // One-time proof bridging a verified WebAuthn assertion to an Auth.js JWT
@@ -666,6 +667,7 @@ enum UpstreamDecisionValue {
   accepted
   rejected
   deferred
+  accepted_partial
 }
 
 enum UpstreamImplementationState {
@@ -685,6 +687,7 @@ model UpstreamRelease {
   discoveries UpstreamDiscovery[]
   cards       UpstreamCard[]
   requests    UpstreamAnalysisRequest[]
+  reviewRequests UpstreamDecisionReviewRequest[]
 }
 
 model UpstreamDiscovery {
@@ -718,6 +721,7 @@ model UpstreamCard {
   discoveries         UpstreamDiscovery[]
   analyses            UpstreamAnalysisRevision[]
   decision            UpstreamDecision?
+  implementationLinks UpstreamImplementationLink[]
 
   @@index([releaseId])
 }
@@ -738,9 +742,13 @@ model UpstreamAnalysisRevision {
   migrationRu            String
   recommendation         String                  @db.VarChar(16)
   recommendationReasonRu String
+  analysisSchemaVersion Int @default(1)
+  changeTypes String[] @default([])
+  componentsV2 Json?
   createdAt              DateTime                @default(now())
   card                   UpstreamCard            @relation(fields: [cardId], references: [id], onDelete: Restrict)
   request                UpstreamAnalysisRequest @relation(fields: [requestId], references: [id], onDelete: Restrict)
+  implementationLinks UpstreamImplementationLink[]
 
   @@id([cardId, revision])
   @@index([requestId])
@@ -751,6 +759,7 @@ model UpstreamDecision {
   revision Int                     @default(0)
   value    UpstreamDecisionValue   @default(pending)
   comment  String                  @default("-")
+  approvedScope Json?
   card     UpstreamCard            @relation(fields: [cardId], references: [id], onDelete: Restrict)
   history  UpstreamDecisionEvent[]
 }
@@ -765,9 +774,15 @@ model UpstreamDecisionEvent {
   ownerId          String
   analysisRevision Int
   changedAt        DateTime
+  previousScope Json?
+  approvedScope Json?
+  reviewRequestId String? @db.VarChar(32)
+  reviewRequest UpstreamDecisionReviewRequest? @relation(fields: [reviewRequestId], references: [id], onDelete: Restrict)
+  implementationLinks UpstreamImplementationLink[]
   decision         UpstreamDecision      @relation(fields: [cardId], references: [cardId], onDelete: Restrict)
 
   @@id([cardId, revision])
+  @@index([reviewRequestId])
 }
 
 model UpstreamAnalysisRequest {
@@ -782,6 +797,7 @@ model UpstreamAnalysisRequest {
   importedHash    String?                    @db.VarChar(64)
   importedContainerHash String? @unique @db.VarChar(64)
   serverGeneration String? @db.VarChar(40)
+  analysisSchemaVersion Int @default(1)
   createdAt       DateTime                   @default(now())
   release         UpstreamRelease            @relation(fields: [releaseId], references: [id], onDelete: Restrict)
   analyses        UpstreamAnalysisRevision[]
@@ -883,4 +899,69 @@ model UpstreamCryptoExchangeEvent {
   recipientFingerprint String @db.VarChar(40)
   createdAt DateTime @default(now())
   @@index([ownerId, createdAt])
+}
+
+
+model UpstreamDecisionReviewRequest {
+  id String @id @db.VarChar(32)
+  ownerId String
+  releaseId String @db.VarChar(10)
+  releaseRevision Int
+  billokSha String @db.VarChar(40)
+  keyRevision Int
+  serverGeneration String @db.VarChar(40)
+  expectedCards Json
+  expiresAt DateTime
+  consumedAt DateTime?
+  fileHash String? @unique @db.VarChar(64)
+  containerHash String? @unique @db.VarChar(64)
+  createdAt DateTime @default(now())
+  release UpstreamRelease @relation(fields: [releaseId], references: [id], onDelete: Restrict)
+  events UpstreamDecisionEvent[]
+  @@index([ownerId, expiresAt])
+}
+
+model UpstreamImplementationLink {
+  id String @id @db.VarChar(64)
+  cardId String @db.VarChar(64)
+  analysisRevision Int
+  decisionRevision Int
+  taskId String @db.VarChar(40)
+  issueNumber Int
+  scope Json
+  scopeHash String @db.VarChar(64)
+  createdAt DateTime @default(now())
+  card UpstreamCard @relation(fields: [cardId], references: [id], onDelete: Restrict)
+  analysis UpstreamAnalysisRevision @relation(fields: [cardId, analysisRevision], references: [cardId, revision], onDelete: Restrict)
+  decisionEvent UpstreamDecisionEvent @relation(fields: [cardId, decisionRevision], references: [cardId, revision], onDelete: Restrict)
+  events UpstreamImplementationEvent[]
+  @@unique([cardId, issueNumber, taskId, scopeHash])
+  @@index([cardId, createdAt])
+  @@index([issueNumber])
+}
+
+model UpstreamImplementationEvent {
+  linkId String @db.VarChar(64)
+  revision Int
+  state UpstreamImplementationState
+  pullRequest Int?
+  observedStatus String @db.VarChar(16)
+  prHeadSha String? @db.VarChar(40)
+  mergedSha String? @db.VarChar(40)
+  deployedSha String? @db.VarChar(40)
+  deployedVersion String? @db.VarChar(32)
+  deployedAt DateTime?
+  evidence Json
+  evidenceHash String @db.VarChar(64)
+  observedAt DateTime
+  link UpstreamImplementationLink @relation(fields: [linkId], references: [id], onDelete: Restrict)
+  @@id([linkId, revision])
+  @@index([linkId, pullRequest, revision])
+}
+
+model UpstreamImplementationSyncState {
+  id Int @id
+  checkedAt DateTime
+  snapshotHash String @db.VarChar(64)
+  billokSha String @db.VarChar(40)
 }

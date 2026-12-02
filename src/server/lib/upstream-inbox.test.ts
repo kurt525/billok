@@ -129,6 +129,7 @@ describe('недоверенный входящий каталог OpenPGP', () 
     ] as const)
       expect(upstreamImportApprovalTarget({ ...binding, [key]: '0'.repeat(40) })).not.toBe(target);
     expect(upstreamImportApprovalTarget({ ...binding, releaseRevision: 2 })).not.toBe(target);
+    expect(upstreamImportApprovalTarget({ ...binding, envelopeVersion: 2 })).not.toBe(target);
     expect(() => upstreamImportApprovalTarget({ ...binding, requestId: '../x' })).toThrow();
     expect(() => upstreamImportApprovalTarget({ ...binding, signerFingerprint: 'd'.repeat(16) })).toThrow();
   });

@@ -2,7 +2,7 @@
 
 import { RecommendationIndicator } from './upstream-recommendation';
 import { recommendationLabels } from '@/lib/upstream-recommendations';
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { trpc } from '@/lib/trpc';
 import { Button } from '@/components/ui/button';
 import { copyToClipboard } from '@/lib/clipboard';
@@ -425,6 +425,9 @@ function DeliveryInstructions({ serverInboxPath }: { serverInboxPath: string }) 
 
 export function ProtectedExchange({
   releaseId,
+  version,
+  onLockChange,
+  reviewCards,
   enabled,
   ready,
   inbox,
@@ -434,6 +437,9 @@ export function ProtectedExchange({
   refresh,
 }: {
   releaseId: string;
+  version: 1 | 2;
+  onLockChange: (locked: boolean) => void;
+  reviewCards: { id: string; title: string }[];
   enabled: boolean;
   ready: boolean;
   inbox: Outputs['inbox']['items'];
@@ -446,24 +452,36 @@ export function ProtectedExchange({
     confirmImport = trpc.admin.upstream.confirmImport.useMutation();
   const prepareExport = trpc.admin.upstream.prepareExport.useMutation(),
     confirmExport = trpc.admin.upstream.confirmExport.useMutation();
+  const prepareImportV2 = trpc.admin.upstream.prepareImportV2.useMutation();
+  const prepareExportV2 = trpc.admin.upstream.prepareExportV2.useMutation();
+  const requestReview = trpc.admin.upstream.requestReview.useMutation();
+  const prepareReview = trpc.admin.upstream.prepareReview.useMutation();
+  const confirmReview = trpc.admin.upstream.confirmReview.useMutation();
   const cancel = trpc.admin.upstream.cancelCrypto.useMutation();
+  const [reviewIds, setReviewIds] = useState<string[]>([]);
+  const [reviewMode, setReviewMode] = useState(false);
+  const [reviewPreview, setReviewPreview] = useState<Outputs['prepareReview'] | null>(null);
   const [selected, setSelected] = useState('');
-  const [preview, setPreview] = useState<Outputs['prepareImport'] | null>(null);
+  const [preview, setPreview] = useState<Outputs['prepareImport'] | Outputs['prepareImportV2'] | null>(null);
   const [exportPreview, setExportPreview] = useState<Outputs['prepareExport'] | null>(null);
   const previewHeading = useRef<HTMLHeadingElement>(null);
   // A shorter preview replaces the long delivery form. Preserve the user's
   // reading position at the start of the new step, below the sticky header,
   // instead of retaining the scroll offset of the removed form.
   useLayoutEffect(() => {
-    if (!preview && !exportPreview) return;
+    if (!preview && !exportPreview && !reviewPreview) return;
     const heading = previewHeading.current;
     if (!heading) return;
     heading.focus({ preventScroll: true });
     heading.scrollIntoView({ block: 'start', behavior: 'instant' });
-  }, [preview, exportPreview]);
+  }, [preview, exportPreview, reviewPreview]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  useEffect(() => {
+    onLockChange(busy || !!preview || !!exportPreview || !!reviewPreview);
+    return () => onLockChange(false);
+  }, [busy, preview, exportPreview, reviewPreview, onLockChange]);
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
     setError('');
@@ -498,11 +516,76 @@ export function ProtectedExchange({
           Для обмена необходимы действующие ключи обеих сторон и подключённые криптографические службы.
         </p>
       )}
-      {!preview && !exportPreview && (
+      {!preview && !exportPreview && !reviewPreview && (
         <>
           <Button variant="outline" className={actionButton} disabled={busy || inboxRefreshing} onClick={refreshInbox}>
             {inboxRefreshing ? 'Обновление списка…' : 'Обновить список входящих контейнеров'}
           </Button>
+          {version === 2 && (
+            <details className="min-w-0 rounded border p-2">
+              <summary className="cursor-pointer">Пакетный пересмотр решений</summary>
+              <p className="text-sm">
+                Выберите карточки для запроса. Решения изменятся только после проверки подписанного пакета и одного
+                подтверждения Passkey.
+              </p>
+              {reviewCards.length === 0 && <p className="text-sm">Нет карточек V2, доступных для пересмотра.</p>}
+              {reviewCards.map((card) => (
+                <label className="mt-2 flex items-start gap-2 text-sm" key={card.id}>
+                  <input
+                    type="checkbox"
+                    className="mt-1 shrink-0"
+                    disabled={busy || !ready}
+                    checked={reviewIds.includes(card.id)}
+                    onChange={(e) =>
+                      setReviewIds((ids) => (e.target.checked ? [...ids, card.id] : ids.filter((id) => id !== card.id)))
+                    }
+                  />
+                  <span className="min-w-0 break-words">{card.title}</span>
+                </label>
+              ))}
+              <Button
+                className={actionButton + ' mt-2'}
+                variant="outline"
+                disabled={
+                  !ready ||
+                  busy ||
+                  reviewIds.length === 0 ||
+                  reviewIds.length > 100 ||
+                  reviewIds.some((id) => !reviewCards.some((c) => c.id === id))
+                }
+                onClick={() =>
+                  void run(async () => {
+                    const result = await requestReview.mutateAsync({ releaseId, cardIds: reviewIds });
+                    download(
+                      'billok-review-request-' + releaseId + '.json',
+                      new Blob([JSON.stringify(result, null, 2) + '\n'], { type: 'application/json;charset=utf-8' }),
+                    );
+                    setReviewMode(true);
+                    setSuccess('Запрос пересмотра сформирован. Решения не изменены.');
+                  })
+                }
+              >
+                Выгрузить запрос пересмотра
+              </Button>
+            </details>
+          )}
+          {version === 2 && (
+            <label className="block text-sm">
+              Тип входящего пакета
+              <select
+                className={field}
+                disabled={busy}
+                value={reviewMode ? 'review' : 'analysis'}
+                onChange={(e) => {
+                  setReviewMode(e.target.value === 'review');
+                  setSelected('');
+                }}
+              >
+                <option value="analysis">Анализ V2</option>
+                <option value="review">Пакет пересмотра решений V2</option>
+              </select>
+            </label>
+          )}
           <label className="block text-sm font-semibold" htmlFor={'upstream-file-' + releaseId}>
             Входящий контейнер .gpg
           </label>
@@ -526,7 +609,15 @@ export function ProtectedExchange({
             disabled={!ready || busy || inboxRefreshing || !inbox.some((item) => item.id === selected)}
             onClick={() =>
               void run(async () => {
-                setPreview(await prepareImport.mutateAsync({ releaseId, containerId: selected }));
+                if (version === 2 && reviewMode)
+                  setReviewPreview(await prepareReview.mutateAsync({ releaseId, containerId: selected }));
+                else
+                  setPreview(
+                    await (version === 2 ? prepareImportV2 : prepareImport).mutateAsync({
+                      releaseId,
+                      containerId: selected,
+                    }),
+                  );
               })
             }
           >
@@ -538,7 +629,7 @@ export function ProtectedExchange({
             disabled={!ready || busy}
             onClick={() =>
               void run(async () => {
-                setExportPreview(await prepareExport.mutateAsync({ releaseId }));
+                setExportPreview(await (version === 2 ? prepareExportV2 : prepareExport).mutateAsync({ releaseId }));
               })
             }
           >
@@ -580,7 +671,30 @@ export function ProtectedExchange({
                   {sha}
                 </p>
               ))}
-              <RecommendationIndicator recommendation={analysis.recommendation} />
+              <RecommendationIndicator
+                recommendation={analysis.recommendation}
+                version={'componentsV2' in analysis ? 2 : 1}
+              />
+              {'componentsV2' in analysis &&
+                analysis.componentsV2.map((u) => (
+                  <div key={u.unitId} className="mt-2 rounded border p-2 text-sm break-words">
+                    <p className="font-medium">
+                      {u.titleRu} · {u.componentKey}
+                    </p>
+                    <p>Сейчас: {u.currentRu}</p>
+                    <p>Цель: {u.targetRu}</p>
+                    <p>{u.reasonRu}</p>
+                    <p>Влияние: {u.userImpactRu}</p>
+                    <p>Доказательства: {u.evidenceRu}</p>
+                    <p>
+                      {
+                        { adopt: 'Перенести', skip: 'Не переносить', already_implemented: 'Уже реализовано' }[
+                          u.proposedAction
+                        ]
+                      }
+                    </p>
+                  </div>
+                ))}
               <p className="whitespace-pre-wrap">{analysis.descriptionRu}</p>
               {previous && previous.analysis.recommendation !== analysis.recommendation && (
                 <p className="text-sm">
@@ -637,6 +751,95 @@ export function ProtectedExchange({
           </Button>
         </div>
       )}
+      {reviewPreview && (
+        <div className="min-w-0 space-y-3 break-words" data-testid="upstream-review-preview">
+          <h4
+            ref={previewHeading}
+            tabIndex={-1}
+            className="font-semibold scroll-mt-[calc(4.5rem+env(safe-area-inset-top))]"
+          >
+            Проверенный пакет пересмотра: {reviewPreview.items.length} карточек
+          </h4>
+          <p className="text-sm">Весь пакет применяется атомарно. Отказ или ошибка не изменят ни одного решения.</p>
+          <p className="break-all text-xs">Подписант: {reviewPreview.binding.signerPrimaryFingerprint}</p>
+          <p className="break-all text-xs">SHA-256 пакета: {reviewPreview.binding.fileHash}</p>
+          <p className="break-all text-xs">SHA-256 контейнера: {reviewPreview.binding.containerHash}</p>
+          {reviewPreview.items.map(({ proposal, previous, previousComponents, proposedComponents }) => {
+            const labels = {
+              pending: 'Без решения',
+              accepted: 'Принято',
+              accepted_partial: 'Принято частично',
+              rejected: 'Отклонено',
+              deferred: 'Отложено',
+            };
+            return (
+              <section key={proposal.cardId} className="min-w-0 space-y-2 rounded border p-2">
+                <p className="font-medium">{previous.analysis.titleRu}</p>
+                <p>
+                  {labels[previous.decision]} → {labels[proposal.newDecision]}
+                </p>
+                <p className="text-sm">
+                  Ревизия решения: {proposal.expectedDecisionRevision}; анализа: {proposal.expectedAnalysisRevision}
+                </p>
+                <p className="text-sm whitespace-pre-wrap">Прежний комментарий: {previous.comment}</p>
+                <p className="text-sm whitespace-pre-wrap">Новый комментарий: {proposal.comment}</p>
+                <p className="font-medium text-sm">Прежний объём ({previousComponents.length})</p>
+                {previousComponents.map((u) => (
+                  <div key={u.unitId} className="text-sm break-words">
+                    <p>
+                      {u.titleRu}: {u.currentRu} → {u.targetRu}
+                    </p>
+                    <p className="break-all text-xs">
+                      {u.componentKey} · {u.unitId}
+                    </p>
+                  </div>
+                ))}
+                <p className="font-medium text-sm">Предлагаемый объём ({proposedComponents.length})</p>
+                {proposedComponents.map((u) => (
+                  <div key={u.unitId} className="text-sm break-words">
+                    <p>
+                      {u.titleRu}: {u.currentRu} → {u.targetRu}
+                    </p>
+                    <p>{u.reasonRu}</p>
+                    <p className="break-all text-xs">
+                      {u.componentKey} · {u.unitId}
+                    </p>
+                  </div>
+                ))}
+                {proposal.upstreamShas.map((sha) => (
+                  <p key={sha} className="break-all text-xs">
+                    {sha}
+                  </p>
+                ))}
+                {previous.implementationState !== 'not_started' && (
+                  <p className="text-sm">
+                    Связанная работа не отменяется автоматически. Код и история внедрения останутся без изменений.
+                  </p>
+                )}
+              </section>
+            );
+          })}
+          <Button
+            className={actionButton}
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                const approvalToken = await approveOwnerPrivilegedAction(
+                  'UPSTREAM_DECISION_REVIEW',
+                  reviewPreview.targetId,
+                );
+                await confirmReview.mutateAsync({ operationId: reviewPreview.operationId, approvalToken });
+                setReviewPreview(null);
+                setSelected('');
+                setSuccess('Пакет пересмотра применён. Прежняя история сохранена.');
+                refresh();
+              })
+            }
+          >
+            Применить весь пакет с Passkey
+          </Button>
+        </div>
+      )}
       {exportPreview && (
         <div className="space-y-2 break-all">
           <h4
@@ -675,16 +878,17 @@ export function ProtectedExchange({
           </Button>
         </div>
       )}
-      {(preview || exportPreview) && (
+      {(preview || exportPreview || reviewPreview) && (
         <Button
           className={actionButton}
           variant="outline"
           disabled={busy}
           onClick={() =>
             void run(async () => {
-              await cancel.mutateAsync({ operationId: (preview ?? exportPreview)!.operationId });
+              await cancel.mutateAsync({ operationId: (preview ?? exportPreview ?? reviewPreview)!.operationId });
               setPreview(null);
               setExportPreview(null);
+              setReviewPreview(null);
             })
           }
         >

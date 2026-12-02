@@ -12,7 +12,11 @@ describe('очистка принятых контейнеров', () => {
       containerHash = createHash('sha256').update(bytes).digest('hex');
     const identity = { name: 'test.gpg', dev: 1, ino: 2, size: bytes.length };
     const accepted = vi.fn().mockResolvedValue(null);
-    const db = { upstreamAnalysisRequest: { findFirst: accepted } } as unknown as PrismaClient;
+    const reviewed = vi.fn().mockResolvedValue(null);
+    const db = {
+      upstreamAnalysisRequest: { findFirst: accepted },
+      upstreamDecisionReviewRequest: { findFirst: reviewed },
+    } as unknown as PrismaClient;
     const io = {
       list: vi.fn().mockResolvedValue([{ id: 'id', label: identity.name, bytes: bytes.length }]),
       read: vi.fn().mockResolvedValue({ bytes, containerHash, identity }),
@@ -32,8 +36,16 @@ describe('очистка принятых контейнеров', () => {
     io.remove.mockResolvedValue(true);
     await cleanupConsumedInbox(db, undefined, io);
     expect(io.remove).toHaveBeenCalledTimes(2);
+    accepted.mockResolvedValue(null);
+    reviewed.mockResolvedValue({ id: 'reviewed' });
+    await cleanupConsumedInbox(db, undefined, io);
+    expect(reviewed).toHaveBeenLastCalledWith({
+      where: { containerHash, consumedAt: { not: null } },
+      select: { id: true },
+    });
+    expect(io.remove).toHaveBeenCalledTimes(3);
     vi.stubEnv('BILLOK_UPSTREAM_INBOX_CLEANUP_ENABLED', '0');
     await cleanupConsumedInbox(db, undefined, io);
-    expect(io.remove).toHaveBeenCalledTimes(2);
+    expect(io.remove).toHaveBeenCalledTimes(3);
   });
 });

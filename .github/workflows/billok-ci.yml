@@ -107,6 +107,8 @@ jobs:
         run: npx prisma generate
       - name: Unit tests
         run: npm test
+      - name: Verify isolated upstream PostgreSQL OpenPGP and WebAuthn integration
+        run: npx vitest run --config scripts/qa-upstream-flow.vitest.config.ts --reporter=dot
 
   mobile-pwa-tests:
     permissions:
@@ -157,6 +159,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 ops/ci-runner/billok-qa-resources.py start
+      - name: Verify V2 migration and backup restoration in isolated QA PostgreSQL
+        run: python3 -B scripts/ops/upstream_implementation_pg_ci.py
       - name: Prepare isolated test schema
         shell: bash
         run: |

@@ -35,12 +35,19 @@ export const workerRequestSchema = z.discriminatedUnion('action', [
     key: publicKeySchema,
     serverFingerprint: fingerprint,
     container: base64(CRYPTO_PAYLOAD_MAX),
+    format: z
+      .strictObject({
+        schemaVersion: z.literal(2),
+        direction: z.enum(['analysis', 'decision_review']),
+      })
+      .optional(),
   }),
   z.strictObject({
     action: z.literal('sign'),
     key: publicKeySchema,
     serverFingerprint: fingerprint,
     envelope: base64(CRYPTO_PAYLOAD_MAX),
+    format: z.strictObject({ schemaVersion: z.literal(2), direction: z.literal('decisions') }).optional(),
   }),
 ]);
 export type WorkerRequest = z.infer<typeof workerRequestSchema>;
