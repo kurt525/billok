@@ -5,7 +5,7 @@ from pathlib import Path
 from upstream_release_migration import migration_program, TABLES, MARKER, quoted, read_ddl
 
 NAME = 'upstream_review_implementation.sql'
-DIGEST = '04779b4c63ddfb7284151ff2a99f2c0991d50bdf0d51eb5092ab7d0deca27607'
+DIGEST = '0a50c1141521f650aaa595576c49d7471bafed46bfe276427c717c87765452e3'
 NEW_TABLES = ('UpstreamDecisionReviewRequest', 'UpstreamImplementationLink',
               'UpstreamImplementationEvent', 'UpstreamImplementationSyncState')
 ALL_TABLES = TABLES + NEW_TABLES

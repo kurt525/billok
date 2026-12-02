@@ -150,6 +150,29 @@ try {
   );
   await execute(upgrade);
   assert.equal(await marker(), newer);
+  await fixture();
+  await execute(legacy);
+  const sqlFixture = (name) =>
+    execFileSync(
+      'python3',
+      [
+        '-B',
+        '-c',
+        'import sys; sys.path.insert(0,"scripts/ops"); import upstream_implementation_pg_ci as qa; print(getattr(qa,sys.argv[1]))',
+        name,
+      ],
+      { encoding: 'utf8', timeout: 10000 },
+    );
+  await client.query(sqlFixture('HISTORY'));
+  await execute(upgrade);
+  try {
+    await client.query(sqlFixture('V2'));
+  } catch (e) {
+    console.error('QA_SQLSTATE=' + e.code + ' constraint=' + e.constraint + ' message=' + e.message);
+    throw e;
+  }
+  console.log('V2_BACKUP_FIXTURE_SQL=PASS');
+
   assert.equal(await count(), 18);
   console.log('V2_GUARD_UPGRADE_HISTORY_REPEAT_ROLLBACK=PASS');
   await assert.rejects(execute(legacy), /upstream schema signature not confirmed/u);

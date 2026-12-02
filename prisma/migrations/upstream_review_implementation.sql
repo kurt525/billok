@@ -137,7 +137,7 @@ ALTER TABLE "UpstreamAnalysisRevision"
       AND array_position("changeTypes", NULL) IS NULL
       AND "changeTypes" <@ ARRAY['internal_update','bugfix','security','user_feature']::text[]
       AND "componentsV2" IS NOT NULL AND jsonb_typeof("componentsV2") = 'array'
-      AND recommendation IN ('recommend_adopt','adopt_partial','excluded','implemented'))
+      AND recommendation::text IN ('recommend_adopt','adopt_partial','excluded','implemented'))
   );
 ALTER TABLE "UpstreamAnalysisRequest"
   ADD CONSTRAINT "UpstreamAnalysisRequest_schema_version_check" CHECK ("analysisSchemaVersion" IN (1,2));
@@ -175,7 +175,7 @@ ALTER TABLE "UpstreamImplementationLink"
 ALTER TABLE "UpstreamImplementationEvent"
   ADD CONSTRAINT "UpstreamImplementationEvent_identity_check" CHECK (
     revision > 0 AND ("pullRequest" IS NULL OR "pullRequest" > 0)
-    AND "observedStatus" IN ('issue_open','issue_closed','pr_draft','pr_open','pr_closed','pr_merged')
+    AND "observedStatus"::text IN ('issue_open','issue_closed','pr_draft','pr_open','pr_closed','pr_merged')
     AND ("prHeadSha" IS NULL OR "prHeadSha" ~ '^[0-9a-f]{40}$')
     AND ("mergedSha" IS NULL OR "mergedSha" ~ '^[0-9a-f]{40}$')
     AND "evidenceHash" ~ '^[0-9a-f]{64}$' AND jsonb_typeof(evidence) = 'object'
