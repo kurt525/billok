@@ -39,7 +39,8 @@ async function register(page: Page, email: string, inviteCode: string) {
   await expect(page.getByTestId('registration-resend-form')).toBeVisible();
 }
 
-test('isolated invite/email/SMTP/verification/Passkey journey including ru and su', async ({ page }) => {
+test('isolated invite/email/SMTP/verification/Passkey journey including ru and su', async ({ page: initialPage }) => {
+  let page = initialPage;
   test.setTimeout(180_000);
   if (!mailbox || !ruInvite || !suInvite || !expiredConfirm) {
     throw new Error('Mobile auth journey requires disposable SMTP and PostgreSQL');
@@ -87,8 +88,16 @@ test('isolated invite/email/SMTP/verification/Passkey journey including ru and s
   await loginWithPasskey(page);
 
   // After a credential exists, the consumed token never grants another key.
-  await page.context().clearCookies();
+  // Close the authenticated document before deleting its cookies. Its
+  // session-loss reload/redirect must not race the independent token replay.
+  // Keep the same browser context, including its nonextractable request key.
+  const context = page.context();
+  await page.close();
+  await context.clearCookies();
+  page = await context.newPage();
+  await enableVirtualPasskey(page);
   await page.goto(replacement, { waitUntil: 'networkidle' });
+  await expect(page).toHaveURL(replacement);
   await page.getByTestId('verify-create-passkey').click();
   await expect(page.getByRole('alert').filter({ hasText: 'Ссылка недействительна' })).toContainText(
     'Ссылка недействительна',
