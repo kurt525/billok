@@ -6,7 +6,7 @@ const source = (file: string) => readFileSync(resolve(process.cwd(), file), 'utf
 
 describe('Wide Android and Galaxy S23 mobile layout', () => {
   it('centers a readable single-column app on wide phones and unfolded small mobile displays', () => {
-    const app = source('src/app/[locale]/(app)/layout.tsx');
+    const app = source('src/app/(app)/layout.tsx');
     expect(app).toContain('mx-auto w-full min-w-0 max-w-xl px-4 py-4');
     expect(app).toContain('<MobileHeader isAdmin={isAdmin} />');
     expect(app).not.toContain('<AppSidebar');
@@ -23,8 +23,8 @@ describe('Wide Android and Galaxy S23 mobile layout', () => {
 
   it('keeps navigation below Android status-bar safe areas without shrinking 44px touch targets', () => {
     const header = source('src/components/layout/mobile-header.tsx');
-    const split = source('src/app/[locale]/split/layout.tsx');
-    const locale = source('src/app/[locale]/layout.tsx');
+    const split = source('src/app/split/layout.tsx');
+    const locale = source('src/app/layout.tsx');
     expect(locale).toContain("viewportFit: 'cover'");
     expect(header).toContain('pt-[env(safe-area-inset-top)]');
     expect(header).toContain('flex h-14 w-full max-w-xl');
@@ -34,7 +34,7 @@ describe('Wide Android and Galaxy S23 mobile layout', () => {
   });
 
   it('keeps group creation one-handed with 44px controls and an accessible selected emoji', () => {
-    const form = source('src/app/[locale]/(app)/groups/new/page.tsx');
+    const form = source('src/app/(app)/groups/new/page.tsx');
     expect(form).toContain('mx-auto min-w-0 max-w-lg');
     expect(form.match(/className="h-11 min-w-0 text-base"/g)).toHaveLength(2);
     expect(form).toContain('flex size-11 shrink-0 items-center justify-center');
@@ -47,7 +47,7 @@ describe('Wide Android and Galaxy S23 mobile layout', () => {
   });
 
   it('disables group currency editing without changing currencies in existing records', () => {
-    const settings = source('src/app/[locale]/(app)/groups/[groupId]/settings/page.tsx');
+    const settings = source('src/app/(app)/groups/[groupId]/settings/page.tsx');
     expect(settings).not.toContain('COMMON_CURRENCIES');
     expect(settings).not.toContain('select');
     expect(settings).toContain('data-testid="group-currency-readonly"');
@@ -57,7 +57,7 @@ describe('Wide Android and Galaxy S23 mobile layout', () => {
   });
 
   it('wraps all participant names in per-dish chips on large-font phones', () => {
-    const claim = source('src/app/[locale]/split/[token]/claim/page.tsx');
+    const claim = source('src/app/split/[token]/claim/page.tsx');
     const allocations = source('src/components/guest-item-allocations.tsx');
     expect(claim).toContain('<GuestItemAllocations');
     expect(allocations).toContain("data-testid={'dish-people-' + itemIndex}");
@@ -67,7 +67,7 @@ describe('Wide Android and Galaxy S23 mobile layout', () => {
   });
 
   it('keeps the guest unclaimed total inside the mobile column with large Android text', () => {
-    const claim = source('src/app/[locale]/split/[token]/claim/page.tsx');
+    const claim = source('src/app/split/[token]/claim/page.tsx');
     expect(claim).toContain('data-testid="unclaimed-total"');
     expect(claim).toContain('<Card className="w-full min-w-0 max-w-full" data-testid="unclaimed-total">');
     expect(claim).toContain('flex min-w-0 max-w-full flex-wrap items-center justify-between gap-2');
@@ -76,7 +76,7 @@ describe('Wide Android and Galaxy S23 mobile layout', () => {
   });
 
   it('keeps the unused receipt cleanup touch-sized with wrapping titles on mobile', () => {
-    const admin = source('src/app/[locale]/(app)/admin/page.tsx');
+    const admin = source('src/app/(app)/admin/page.tsx');
     const cleanupTitleClasses = [...admin.matchAll(/<CardTitle className="([^"]+)">/g)]
       .map((match) => match[1]?.split(/\s+/) ?? [])
       .filter((classes) => classes.includes('flex-wrap') && classes.includes('justify-between'));
@@ -104,7 +104,7 @@ describe('Wide Android and Galaxy S23 mobile layout', () => {
   });
 
   it('keeps placeholder member editing and management actions at least 44px on mobile', () => {
-    const group = source('src/app/[locale]/(app)/groups/[groupId]/settings/page.tsx');
+    const group = source('src/app/(app)/groups/[groupId]/settings/page.tsx');
     expect(group).toContain(
       'flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-dashed p-2',
     );
@@ -115,7 +115,7 @@ describe('Wide Android and Galaxy S23 mobile layout', () => {
   });
 
   it('keeps adding placeholder members mobile-friendly at 320px with large text', () => {
-    const group = source('src/app/[locale]/(app)/groups/[groupId]/settings/page.tsx');
+    const group = source('src/app/(app)/groups/[groupId]/settings/page.tsx');
     expect(group).toContain('onSubmit={handleAddPlaceholder}');
     expect(group).toContain('className="flex min-w-0 flex-wrap gap-2"');
     expect(group).toContain('data-testid="group-placeholder-form"');
@@ -125,7 +125,7 @@ describe('Wide Android and Galaxy S23 mobile layout', () => {
   });
 
   it('keeps pending receipt deletion touch-sized and receipt details wrapped on phones', () => {
-    const group = source('src/app/[locale]/(app)/groups/[groupId]/page.tsx');
+    const group = source('src/app/(app)/groups/[groupId]/page.tsx');
     expect(group).toContain('flex min-w-0 flex-wrap items-center justify-between gap-2 py-3');
     expect(group).toContain('min-w-0 font-medium [overflow-wrap:anywhere]');
     expect(group).toContain('ml-3 flex min-w-0 flex-wrap items-center justify-end gap-2');
@@ -137,7 +137,7 @@ describe('Wide Android and Galaxy S23 mobile layout', () => {
   });
 
   it('keeps the archived group notice and unarchive action usable on narrow phones', () => {
-    const settings = source('src/app/[locale]/(app)/groups/[groupId]/settings/page.tsx');
+    const settings = source('src/app/(app)/groups/[groupId]/settings/page.tsx');
     expect(settings).toContain('flex min-w-0 flex-wrap items-center gap-3 rounded-lg border border-amber-300');
     expect(settings).toContain('min-w-0 flex-1 [overflow-wrap:anywhere]');
     expect(settings).toContain('className="min-h-11 min-w-11 shrink-0 whitespace-normal leading-tight"');
@@ -146,14 +146,14 @@ describe('Wide Android and Galaxy S23 mobile layout', () => {
   });
 
   it('keeps both guest header navigation links at least 44px high', () => {
-    const header = source('src/app/[locale]/split/layout.tsx');
+    const header = source('src/app/split/layout.tsx');
     expect(header).toContain('inline-flex min-h-11 items-center gap-2');
     expect(header.match(/inline-flex min-h-11 min-w-11 items-center justify-center/g)).toHaveLength(2);
   });
 
   it('keeps authentication and guest receipts one column regardless of wide phone viewport', () => {
-    const auth = source('src/app/[locale]/(auth)/layout.tsx');
-    const split = source('src/app/[locale]/split/layout.tsx');
+    const auth = source('src/app/(auth)/layout.tsx');
+    const split = source('src/app/split/layout.tsx');
     expect(auth).toContain('max-w-md');
     expect(split).toContain('max-w-lg');
   });

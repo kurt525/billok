@@ -22,7 +22,7 @@ describe('Android group actions and account forms', () => {
   });
 
   it('keeps profile name and SBP controls touch-size without password fields', () => {
-    const profile = source('src/app/[locale]/(app)/settings/page.tsx');
+    const profile = source('src/app/(app)/settings/page.tsx');
     for (const value of ['autoComplete="email"', 'autoComplete="off"']) {
       expect(profile).toContain(value);
     }
@@ -69,7 +69,7 @@ describe('Mobile payment history and safe confirmation', () => {
 
 describe('BillOK receipt-bound payments (mobile presentation only)', () => {
   it('removes legacy free-form settlement actions from the group screen', () => {
-    const page = source('src/app/[locale]/(app)/groups/[groupId]/page.tsx');
+    const page = source('src/app/(app)/groups/[groupId]/page.tsx');
     expect(page).not.toContain('<SettleDialog');
     expect(page).not.toContain('group-debt-settlement-button');
     expect(page).not.toContain('group-settle-all-button');
@@ -77,7 +77,7 @@ describe('BillOK receipt-bound payments (mobile presentation only)', () => {
   });
 
   it('uses the calculated receipt debt rather than an editable transfer amount', () => {
-    const receipt = source('src/app/[locale]/split/[token]/claim/page.tsx');
+    const receipt = source('src/app/split/[token]/claim/page.tsx');
     const payer = source('src/components/guest-payer-payment-review.tsx');
     const participant = source('src/components/guest-payment-declaration.tsx');
     expect(receipt).toContain('data-testid="guest-personal-reimbursement-amount"');

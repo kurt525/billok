@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const page = readFileSync(
-  resolve(process.cwd(), 'src/app/[locale]/(app)/groups/[groupId]/expenses/[expenseId]/edit/page.tsx'),
+  resolve(process.cwd(), 'src/app/(app)/groups/[groupId]/expenses/[expenseId]/edit/page.tsx'),
   'utf8',
 );
 

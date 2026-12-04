@@ -4,9 +4,9 @@ import { describe, expect, test } from 'vitest';
 
 const read = (path: string) => readFileSync(resolve(process.cwd(), path), 'utf8');
 
-const createPath = 'src/app/[locale]/(app)/groups/[groupId]/expenses/new/page.tsx';
-const editPath = 'src/app/[locale]/(app)/groups/[groupId]/expenses/[expenseId]/edit/page.tsx';
-const detailPath = 'src/app/[locale]/(app)/groups/[groupId]/expenses/[expenseId]/page.tsx';
+const createPath = 'src/app/(app)/groups/[groupId]/expenses/new/page.tsx';
+const editPath = 'src/app/(app)/groups/[groupId]/expenses/[expenseId]/edit/page.tsx';
+const detailPath = 'src/app/(app)/groups/[groupId]/expenses/[expenseId]/page.tsx';
 
 describe('BillOK manual group expenses do not use the inherited ShareTab category', () => {
   test('create and edit forms have no category control, state, tooltip or request field', () => {
@@ -35,7 +35,7 @@ describe('BillOK manual group expenses do not use the inherited ShareTab categor
     expect(router).toContain('const { groupId, expenseId, shares, ...data } = input;');
     expect(read('prisma/schema.prisma')).not.toMatch(/\bcategory\s+String\?/);
     expect(read('prisma/seed.ts')).not.toContain('category:');
-    expect(read('src/app/[locale]/(app)/groups/[groupId]/page.tsx')).not.toContain('expense.category');
+    expect(read('src/app/(app)/groups/[groupId]/page.tsx')).not.toContain('expense.category');
   });
 
   test('existing test databases discard only the obsolete category column', () => {

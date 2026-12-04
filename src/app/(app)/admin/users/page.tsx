@@ -1,0 +1,19 @@
+import { cookies } from 'next/headers';
+import { notFound, redirect } from 'next/navigation';
+import { verifiedPageSession } from '@/server/lib/verified-page-session';
+import { db } from '@/server/db';
+import { requireOwner } from '@/server/lib/owner-access';
+import { OwnerUsersClient } from '@/components/admin/owner-users-client';
+
+export default async function OwnerUsersPage() {
+  const session = await verifiedPageSession();
+  if (!session?.user?.id) redirect('/login');
+  if ((await cookies()).get('sharetab-impersonate')) notFound();
+  try {
+    await requireOwner(db, session.user.id);
+  } catch {
+    notFound();
+  }
+
+  return <OwnerUsersClient />;
+}

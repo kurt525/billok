@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-const page = readFileSync(resolve(process.cwd(), 'src/app/[locale]/(app)/splits/page.tsx'), 'utf8');
+const page = readFileSync(resolve(process.cwd(), 'src/app/(app)/splits/page.tsx'), 'utf8');
 
 const renameEditor = readFileSync(resolve(process.cwd(), 'src/components/receipt-title-editor.tsx'), 'utf8');
 

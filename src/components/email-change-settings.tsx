@@ -2,8 +2,8 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { startAuthentication, type PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/browser';
-import { signOut } from 'next-auth/react';
-import { useTranslations } from 'next-intl';
+import { signOutWithBrowserProof } from '@/lib/browser-signout-client';
+import { useTranslations } from 'use-intl';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -143,7 +143,13 @@ export function EmailChangeSettings() {
         <p role="status" className="text-sm [overflow-wrap:anywhere]">
           {t('completed')}
         </p>
-        <Button className={buttonClass} onClick={() => void signOut({ redirectTo: '/login' })}>
+        <Button
+          className={buttonClass}
+          onClick={() => {
+            // The email change already committed server-side revocation.
+            void signOutWithBrowserProof().catch(() => window.location.replace('/login'));
+          }}
+        >
           {t('loginAgain')}
         </Button>
       </section>

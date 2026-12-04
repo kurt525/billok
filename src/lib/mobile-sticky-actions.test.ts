@@ -6,7 +6,7 @@ const read = (file: string) => readFileSync(resolve(process.cwd(), file), 'utf8'
 
 describe('Mobile manual receipt action bar and Android keyboard', () => {
   it('keeps both steps within the dynamic viewport with scrollable safe-area actions', () => {
-    const guest = read('src/app/[locale]/split/page.tsx');
+    const guest = read('src/app/split/page.tsx');
     expect(guest).toContain('data-testid="guest-assign-actions"');
     expect(guest.match(/max-h-\[calc\(100dvh-1rem\)\] overflow-y-auto overscroll-contain/g)).toHaveLength(2);
     expect(guest.match(/pb-\[calc\(1rem\+env\(safe-area-inset-bottom\)\)\]/g)).toHaveLength(2);
@@ -16,7 +16,7 @@ describe('Mobile manual receipt action bar and Android keyboard', () => {
 
 describe('Responsive guest sharing actions in a separate tab', () => {
   it('keeps links reachable in normal flow without a fixed footer', () => {
-    const ui = read('src/app/[locale]/split/[token]/page.tsx');
+    const ui = read('src/app/split/[token]/page.tsx');
     expect(ui).toContain('max-[399px]:flex-col');
     expect(ui).toContain('pb-[calc(1rem+env(safe-area-inset-bottom))]');
     expect(
@@ -30,7 +30,7 @@ describe('Responsive guest sharing actions in a separate tab', () => {
   });
 
   it('keeps links separate from both distribution tabs and the finalized settlement', () => {
-    const claim = read('src/app/[locale]/split/[token]/claim/page.tsx');
+    const claim = read('src/app/split/[token]/claim/page.tsx');
     const tabs = read('src/components/receipt-tabs.tsx');
     expect(tabs).toContain("'grid-cols-3'");
     expect(tabs).toContain("label: t('tabsLinks')");
@@ -66,7 +66,7 @@ describe('Android confirmation dialogs on compact viewports', () => {
 
 describe('TASK-BILLOK-003: per-item mobile actions have no obsolete fixed claim save', () => {
   it('leaves summary and tip fields scrollable and keeps only necessary finalization controls', () => {
-    const claim = read('src/app/[locale]/split/[token]/claim/page.tsx');
+    const claim = read('src/app/split/[token]/claim/page.tsx');
     expect(claim).toContain('data-testid="claim-actions"');
     expect(claim).toContain('pb-[env(safe-area-inset-bottom)]');
     expect(claim).not.toContain('fixed inset-x-0 bottom-0 z-40 isolate');

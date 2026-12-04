@@ -1,6 +1,10 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
+import { russianMessages } from './russian-messages';
+import { defaultLocale } from './russian-locale';
+import { createTranslator } from 'use-intl/core';
+import type { useTranslations } from 'use-intl';
 
 const namespaces = [
   'common',
@@ -38,6 +42,12 @@ function flatten(input: Record<string, unknown>, prefix = ''): Record<string, st
 }
 
 describe('BillOK Russian-only translations', () => {
+  it('keeps strict compile-time message keys without the routing library', () => {
+    type CommonKeys = Parameters<ReturnType<typeof useTranslations<'common'>>>[0];
+    expectTypeOf<'nav.signOut'>().toExtend<CommonKeys>();
+    expectTypeOf<'nonexistent.billok.key'>().not.toExtend<CommonKeys>();
+  });
+
   for (const namespace of namespaces) {
     it('Russian namespace ' + namespace + ' has complete, readable copy', () => {
       const russian = flatten(load('ru', namespace));
@@ -99,10 +109,7 @@ describe('BillOK Russian-only translations', () => {
   });
 
   it('loads the Russian errors namespace for manual receipt errors', () => {
-    const request = readFileSync(resolve(process.cwd(), 'src/i18n/request.ts'), 'utf8');
-    expect(request).toContain('const errors = (await import(');
-    expect(request).toContain('/errors.json');
-    expect(request).toMatch(/\berrors,\s*\}/);
+    expect(russianMessages.errors).toEqual(load('ru', 'errors'));
     expect(load('ru', 'errors').receiptNotProcessed as string).toMatch(/чек/iu);
   });
 
@@ -221,8 +228,16 @@ describe('BillOK Russian-only translations', () => {
       'admin',
     ];
     expect([...namespaces].sort()).toEqual([...english].sort());
-    const routing = readFileSync(resolve(process.cwd(), 'src/i18n/routing.ts'), 'utf8');
-    expect(routing).toContain("export const locales = ['ru'] as const");
-    expect(routing).toContain("defaultLocale: Locale = 'ru'");
+    expect(Object.keys(russianMessages).sort()).toEqual([...namespaces].sort());
+    expect(defaultLocale).toBe('ru');
+    const t = createTranslator({ locale: defaultLocale, messages: russianMessages, namespace: 'splits' });
+    expect([1, 2, 5, 21, 22, 25].map((count) => t('people', { count }))).toEqual([
+      '1 человек',
+      '2 человека',
+      '5 человек',
+      '21 человек',
+      '22 человека',
+      '25 человек',
+    ]);
   });
 });

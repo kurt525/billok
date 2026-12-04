@@ -15,7 +15,7 @@ import { AppError, errorShape } from '../lib/app-error';
 import { isAllowedRegistrationEmailDomain } from '../lib/registration-email-domain';
 import { recordOwnerSecurityEvent, securityTargetFromInput } from '../lib/security-event-audit';
 import { LOCALE_HEADER, localeFromHeader } from '@/lib/locale-header';
-import { defaultLocale } from '@/i18n/routing';
+import { defaultLocale } from '@/lib/russian-locale';
 
 export const createTRPCContext = async (opts?: { req?: Request }) => {
   const [authenticatedSession, guest] = opts?.req

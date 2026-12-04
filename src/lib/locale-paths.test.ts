@@ -1,13 +1,14 @@
 import { describe, expect, test } from 'vitest';
 import { isSafeInternalPath, normalizeCallbackPath, stripLocalePrefix } from './locale-paths';
-import { defaultLocale, locales, routing } from '@/i18n/routing';
+import { defaultLocale } from '@/lib/russian-locale';
+import { existsSync } from 'node:fs';
 
 describe('Russian-only BillOK routing', () => {
   test('one Russian locale with no public language prefix', () => {
-    expect(locales).toEqual(['ru']);
     expect(defaultLocale).toBe('ru');
-    expect(routing.localePrefix).toBe('never');
-    expect(routing.localeDetection).toBe(false);
+    expect(existsSync('src/app/[locale]')).toBe(false);
+    expect(existsSync('src/app/(auth)/login/page.tsx')).toBe(true);
+    expect(existsSync('src/app/(app)/admin/page.tsx')).toBe(true);
   });
 
   test('strips only the internal Russian prefix, preserving tokens, query and hashes', () => {
@@ -42,6 +43,7 @@ describe('Russian-only BillOK routing', () => {
   });
 
   test('rejects external or malformed redirect targets', () => {
+    expect(normalizeCallbackPath('/ru//evil.example')).toBe('/dashboard');
     for (const value of [null, 'https://evil.example', '//evil.example', '/\\evil.example', 'relative']) {
       expect(isSafeInternalPath(value)).toBe(false);
       expect(normalizeCallbackPath(value)).toBe('/dashboard');

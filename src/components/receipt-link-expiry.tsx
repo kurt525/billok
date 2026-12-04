@@ -1,6 +1,6 @@
 'use client';
 
-import { useTranslations } from 'next-intl';
+import { useTranslations } from 'use-intl';
 import { formatReceiptLinkExpiry } from '@/lib/receipt-link-expiry';
 
 export function ReceiptLinkExpiry({ expiresAt, archived = false }: { expiresAt: Date | string; archived?: boolean }) {

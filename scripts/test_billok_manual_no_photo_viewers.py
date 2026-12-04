@@ -10,7 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSIGNMENT = "src/components/receipts/item-assignment.tsx"
-CLAIM = "src/app/[locale]/split/[token]/claim/page.tsx"
+CLAIM = "src/app/split/[token]/claim/page.tsx"
 GUEST = "src/server/trpc/routers/guest.ts"
 
 

@@ -26,7 +26,9 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
             sorted(("common", "auth", "dashboard", "groups", "expenses",
                     "settings", "admin", "split", "splits", "errors")),
         )
-        self.assertIn("locales = ['ru'] as const", source("src/i18n/routing.ts"))
+        self.assertIn("defaultLocale = 'ru' as const", source("src/lib/russian-locale.ts"))
+        self.assertFalse((ROOT / "src/app/[locale]").exists())
+        self.assertNotIn("next-intl", json.loads(source("package.json"))["dependencies"])
         self.assertNotIn("messages/en", source("src/server/lib/app-error.ts"))
 
     def test_legacy_money_locales_and_translation_guide_removed(self):
@@ -161,7 +163,7 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
             "src/components/groups/payments-list.tsx",
             "src/server/lib/group-expense-totals.ts",
             "src/server/trpc/routers/admin.ts",
-            "src/app/[locale]/(app)/groups/[groupId]/page.tsx",
+            "src/app/(app)/groups/[groupId]/page.tsx",
         ):
             self.assertNotIn("baseCurrencyAmount", source(path), path)
         code = source("src/server/lib/balance-calculator.ts")
@@ -198,7 +200,7 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
     def test_unreferenced_venmo_settings_ui_removed(self):
         self.assertFalse((ROOT / "src/components/admin/venmo-settings-section.tsx").exists())
         self.assertNotIn(
-            "VenmoSettingsSection", source("src/app/[locale]/(app)/admin/page.tsx")
+            "VenmoSettingsSection", source("src/app/(app)/admin/page.tsx")
         )
 
 
@@ -238,7 +240,7 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
     def test_unused_currency_selector_and_exchange_rate_screen_are_gone(self):
         self.assertFalse((ROOT / "src/lib/currencies.ts").exists())
         self.assertFalse((ROOT / "src/lib/russian-currency-options.test.ts").exists())
-        detail = source("src/app/[locale]/(app)/groups/[groupId]/expenses/[expenseId]/page.tsx")
+        detail = source("src/app/(app)/groups/[groupId]/expenses/[expenseId]/page.tsx")
         for old in ("isCurrencyConverted", "e.baseCurrencyAmount", "e.exchangeRate",
                     "groupCurrency", "detail.exchangeRate"):
             self.assertNotIn(old, detail)
@@ -287,8 +289,9 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
             "e2e/i18n-errors.spec.ts",
         ):
             self.assertFalse((ROOT / name).exists(), name)
-        russian = source("src/i18n/routing.ts")
-        self.assertIn("locales = ['ru'] as const", russian)
+        russian = source("src/lib/russian-locale.ts")
+        self.assertIn("defaultLocale = 'ru' as const", russian)
+        self.assertFalse((ROOT / "src/i18n/routing.ts").exists())
         for retained in (
             "e2e/billok-mobile-public.spec.ts",
             "e2e/billok-mobile-authenticated.spec.ts",
@@ -326,7 +329,7 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
         # TASK-BILLOK-002 16–19: remove the direct-finalized creation API
         # while preserving the historical finalized-reader endpoint.
         router = source("src/server/trpc/routers/guest.ts")
-        creation = source("src/app/[locale]/split/page.tsx")
+        creation = source("src/app/split/page.tsx")
         self.assertNotIn("createSplit: protectedProcedure", router)
         self.assertNotIn("guest.createSplit", creation)
         self.assertNotIn("createSplit.useMutation", creation)
@@ -586,10 +589,10 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
                      "src/server/lib/normalize-date.test.ts",
                      "e2e/sidebar.spec.ts"):
             self.assertFalse((ROOT / dead).exists(), dead)
-        layout = source("src/app/[locale]/(app)/layout.tsx")
+        layout = source("src/app/(app)/layout.tsx")
         self.assertIn("<MobileHeader isAdmin={isAdmin}", layout)
         self.assertNotIn("AppSidebar", layout)
-        group = source("src/app/[locale]/(app)/groups/[groupId]/page.tsx")
+        group = source("src/app/(app)/groups/[groupId]/page.tsx")
         self.assertNotIn("<SettleDialog", group)
         self.assertIn("group-debt-row", group)
         self.assertNotIn("sidebar.spec.ts", source("playwright.config.ts"))
@@ -616,7 +619,7 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
         self.assertIn("browserAccountMutation", suite)
         self.assertNotIn(".addCookies(", suite)
 
-    def test_only_russian_internal_locale_rewrite_remains(self):
+    def test_no_language_rewrite_remains(self):
         paths = source("src/lib/locale-paths.ts")
         middleware = source("src/middleware.ts")
         for obsolete in ("legacyLocales", "hasLocalePrefix", "withLocalePrefix",
@@ -624,9 +627,13 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
             self.assertNotIn(obsolete, paths + middleware)
         self.assertIn("pathname !== '/ru' && !pathname.startsWith('/ru/')", paths)
         self.assertIn("stripLocalePrefix(pathname)", middleware)
-        self.assertRegex(middleware, r"internalRussianPath\s*\? NextResponse\.next\(\{ request: \{ headers: forwardedHeaders \} \}\)")
+        self.assertIn("NextResponse.redirect(destination, 307)", middleware)
+        self.assertIn("NextResponse.next({ request: { headers: forwardedHeaders } })", middleware)
+        self.assertNotIn("NextResponse.rewrite", middleware)
+        self.assertNotIn("intlMiddleware", middleware)
         self.assertIn("forwardedHeaders.delete(PAGE_TARGET_HEADER)", middleware)
-        self.assertIn("readPageTargetStamp", middleware)
+        self.assertNotIn("readPageTargetStamp", middleware)
+        self.assertIn("readPageTargetStamp", source("src/server/lib/verified-page-session.ts"))
         self.assertIn("makePageTargetStamp", middleware)
         self.assertNotIn("NextResponse.redirect(url, 308)", middleware)
         self.assertIn("trustedApiMutation", middleware)
@@ -637,12 +644,12 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
         self.assertIn("if (!isSafeInternalPath(rawCallbackUrl)) return '/dashboard'", paths)
         self.assertIn("const canonical = stripLocalePrefix(rawCallbackUrl)", paths)
         self.assertIn("return '/dashboard'", paths)
-        login = source("src/app/[locale]/(auth)/login/page.tsx")
-        registration = source("src/app/[locale]/(auth)/register/page.tsx")
+        login = source("src/app/(auth)/login/page.tsx")
+        registration = source("src/app/(auth)/register/page.tsx")
         for component in (login, registration):
             self.assertIn("normalizeCallbackPath(", component)
             self.assertNotIn("useLocale()", component)
-        self.assertIn("signOut({ callbackUrl: '/login' })", login)
+        self.assertIn("signOutWithBrowserProof()", login)
         self.assertIn("startAuthentication", login)
         self.assertIn("signInWithBrowserProof(proof.loginTicket, callbackPath)", login)
         proof = source("src/lib/browser-enrollment-client.ts")
@@ -657,7 +664,7 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
 
 
     def test_dashboard_uses_only_rubles_without_legacy_mixed_currency_branch(self):
-        dashboard = source("src/app/[locale]/(app)/dashboard/page.tsx")
+        dashboard = source("src/app/(app)/dashboard/page.tsx")
         messages = json.loads(source("messages/ru/dashboard.json"))
         for removed in ("hasMixedCurrencies", "groupCurrencies", "aggregateCurrency",
                         "mixedCurrencies", "mixedCurrenciesDebts", "balance.currency", "g.currency"):

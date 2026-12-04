@@ -1,4 +1,4 @@
-// Russian-only canonical URLs. next-intl internally uses /ru/* to render pages.
+// Russian-only canonical URLs. The former /ru prefix is accepted only for compatibility.
 function splitPathSuffix(path: string) {
   const suffixIndex = path.search(/[?#]/);
   if (suffixIndex === -1) return { pathname: path, suffix: '' };
@@ -9,7 +9,7 @@ export function isSafeInternalPath(path: string | null): path is string {
   return !!path && path.startsWith('/') && !path.startsWith('//') && !path.includes('\\');
 }
 
-/** Strip only next-intl's internal Russian prefix, not defunct ShareTab languages. */
+/** Strip only the historical Russian prefix, not defunct ShareTab languages. */
 export function stripLocalePrefix(path: string): string {
   const { pathname, suffix } = splitPathSuffix(path);
   if (pathname !== '/ru' && !pathname.startsWith('/ru/')) return path;
@@ -20,6 +20,7 @@ export function stripLocalePrefix(path: string): string {
 export function normalizeCallbackPath(rawCallbackUrl: string | null): string {
   if (!isSafeInternalPath(rawCallbackUrl)) return '/dashboard';
   const canonical = stripLocalePrefix(rawCallbackUrl);
+  if (!isSafeInternalPath(canonical)) return '/dashboard';
   // Stale links with an unsupported language (including old pt-BR, zh-CN)
   // must not send an authenticated user to a nonexistent route.
   if (/^\/[a-z]{2}(?:-[a-z]{2})?(?:\/|[?#]|$)/iu.test(canonical)) return '/dashboard';

@@ -20,7 +20,7 @@ describe('Issue #1 6.9: no undeclared alternate authentication code', () => {
       'src/server/lib/google-sign-in.ts',
       'src/server/lib/oidc-sign-in.ts',
       'src/server/lib/magic-link-email.ts',
-      'src/app/[locale]/(auth)/verify-request/page.tsx',
+      'src/app/(auth)/verify-request/page.tsx',
       'scripts/mock-smtp.mjs',
       'src/server/lib/sign-in-identity.ts',
       'e2e/google-login.spec.ts',
@@ -70,7 +70,7 @@ describe('Issue #1 6.9: no undeclared alternate authentication code', () => {
   });
 
   it('has no hidden external-provider login buttons or requests', () => {
-    const login = source('src/app/[locale]/(auth)/login/page.tsx');
+    const login = source('src/app/(auth)/login/page.tsx');
     expect(login).not.toContain('google-sign-in');
     expect(login).not.toContain('oidc-sign-in');
     expect(login).not.toContain("signIn('nodemailer'");

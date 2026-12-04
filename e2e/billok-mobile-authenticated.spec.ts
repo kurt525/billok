@@ -1922,6 +1922,38 @@ test('TASK-BILLOK-008 release metadata is local and an unconfirmed deployment da
   expect(githubRequests).toBe(0);
 });
 
+test('TASK-BILLOK-021: real owner sign-out requires server revocation and restores the canonical login', async ({
+  page,
+}) => {
+  test.setTimeout(90000);
+  await signInAsOwnerAdmin(page);
+  await page.goto('/admin', { waitUntil: 'domcontentloaded' });
+  await expect(page.getByTestId('admin-system-version')).toHaveText(/^v\d+\.\d+\.\d+$/u);
+  await page.getByRole('button', { name: 'Открыть меню' }).click();
+  const response = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === '/api/auth/signout' && r.request().method() === 'POST',
+  );
+  await page.getByRole('button', { name: 'Выйти', exact: true }).click();
+  const logout = await response;
+  expect(logout.status()).toBe(200);
+  expect(logout.headers()['x-billok-account-state']).toBe('inactive');
+  await expect(page).toHaveURL(/\/login(?:\?.*)?$/u);
+  await expect(page.getByTestId('passkey-login')).toBeVisible();
+  expect(
+    await page.evaluate(async () => {
+      const session = await fetch('/api/auth/session', { cache: 'no-store' });
+      return {
+        status: session.status,
+        inactive: session.headers.get('x-billok-account-state'),
+        body: await session.json(),
+      };
+    }),
+  ).toEqual({ status: 200, inactive: 'inactive', body: null });
+  await page.goto('/admin', { waitUntil: 'domcontentloaded' });
+  await expect(page).toHaveURL(/\/login\?callbackUrl=/u);
+  await expect(page.getByTestId('admin-system-health')).toHaveCount(0);
+});
+
 test('TASK-BILLOK-008 statistics failure is not displayed as zero and can be retried', async ({ page }) => {
   await signInAsOwnerAdmin(page);
   let fail = true;

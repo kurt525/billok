@@ -69,7 +69,7 @@ export function prepareUpstreamNotice(
           ({ release, row }) => release + '\n' + plainSubject(row.upstreamSubject) + '\n' + ROOT + '/commit/' + row.sha,
         ),
         'Для русскоязычного анализа откройте раздел «Обновления» после входа в BillOK:',
-        'https://billok.ru/ru/admin/updates',
+        'https://billok.ru/admin/updates',
         'Проверка не вносит изменений в код или рабочий сайт.',
       ].join('\n\n'),
     },

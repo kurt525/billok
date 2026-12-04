@@ -23,7 +23,7 @@ describe('Issue #1 owner bootstrap has no public account creation, password or h
     const status = source('src/app/api/webauthn/owner/bootstrap/status/route.ts');
     expect(status).toContain('activeKeys >= 1');
     expect(status).not.toContain('activeKeys >= 2');
-    const page = source('src/app/[locale]/(auth)/setup-owner/page.tsx');
+    const page = source('src/app/(auth)/setup-owner/page.tsx');
     expect(page).not.toContain('owner-add-backup-passkey');
     expect(page).not.toContain('type="password"');
     expect(page).toContain('Дополнительные Passkey необязательны');

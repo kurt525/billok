@@ -34,7 +34,7 @@ class NoLegacyPhotoAdminTests(unittest.TestCase):
         self.assertIn("requireOwner(ctx.db, ctx.user.id)", admin)
 
     def test_mobile_admin_keeps_db_receipts_and_single_confirmed_delete(self):
-        admin = read("src/app/[locale]/(app)/admin/page.tsx")
+        admin = read("src/app/(app)/admin/page.tsx")
         for legacy in (
             "cleanupOrphans", "orphanCount", "totalDiskUsageFormatted",
             "admin-storage-disk-usage", "FileWarning", "HardDrive",

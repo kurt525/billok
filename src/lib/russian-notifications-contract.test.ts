@@ -38,9 +38,9 @@ describe('BillOK Russian-only error and notification audit', () => {
   });
 
   it('keeps Russian-only locale, translation messages and transactional email', () => {
-    const routing = source('src/i18n/routing.ts');
-    expect(routing).toContain("locales = ['ru']");
-    expect(routing).toContain('localeDetection: false');
+    const locale = source('src/lib/russian-locale.ts');
+    expect(locale).toContain("defaultLocale = 'ru' as const");
+    expect(source('src/app/layout.tsx')).toContain('lang={defaultLocale}');
 
     for (const filename of readdirSync(resolve(root, 'messages/ru')).filter((f) => f.endsWith('.json'))) {
       expect(source('messages/ru/' + filename), filename).not.toMatch(/ShareTab/i);

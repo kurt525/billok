@@ -116,6 +116,7 @@ export async function POST(request: NextRequest) {
       // logout success, or clear the only recoverable client session cookie.
       if (!scope.revoked) return rejected();
       response.headers.set('Cache-Control', noStore['Cache-Control']);
+      if (response.ok) response.headers.set('X-Billok-Account-State', 'inactive');
       return response;
     });
   }

@@ -2,10 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-const source = readFileSync(
-  resolve(process.cwd(), 'src/app/[locale]/(app)/groups/[groupId]/expenses/new/page.tsx'),
-  'utf8',
-);
+const source = readFileSync(resolve(process.cwd(), 'src/app/(app)/groups/[groupId]/expenses/new/page.tsx'), 'utf8');
 
 describe('RUB-only creation of new group expenses', () => {
   it('sends RUB and never exposes other currencies or exchange rates', () => {

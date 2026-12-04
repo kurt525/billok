@@ -39,9 +39,9 @@ describe('BillOK RUB and ru-RU defaults', () => {
     }
 
     for (const filename of [
-      'src/app/[locale]/(app)/dashboard/page.tsx',
-      'src/app/[locale]/(app)/groups/[groupId]/expenses/new/page.tsx',
-      'src/app/[locale]/(app)/groups/[groupId]/expenses/[expenseId]/page.tsx',
+      'src/app/(app)/dashboard/page.tsx',
+      'src/app/(app)/groups/[groupId]/expenses/new/page.tsx',
+      'src/app/(app)/groups/[groupId]/expenses/[expenseId]/page.tsx',
     ]) {
       expect(read(filename), filename).not.toContain("?? 'USD'");
     }
@@ -57,8 +57,8 @@ describe('BillOK RUB and ru-RU defaults', () => {
     expect(schema).not.toMatch(/\blocale\s+String/);
   });
   it('does not expose deprecated external payment-provider functionality', () => {
-    const adminPage = read('src/app/[locale]/(app)/admin/page.tsx');
-    const profilePage = read('src/app/[locale]/(app)/settings/page.tsx');
+    const adminPage = read('src/app/(app)/admin/page.tsx');
+    const profilePage = read('src/app/(app)/settings/page.tsx');
     const adminApi = read('src/server/trpc/routers/admin.ts');
     const guestApi = read('src/server/trpc/routers/guest.ts');
     for (const content of [adminPage, profilePage, adminApi, guestApi]) {

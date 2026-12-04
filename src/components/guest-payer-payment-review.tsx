@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { useLocale, useTranslations } from 'next-intl';
+import { useLocale, useTranslations } from 'use-intl';
 import { toast } from 'sonner';
 import { formatCents } from '@/lib/money';
 import { parseExactReceivedRub, type ReceiptOverpaymentChoice } from '@/lib/actual-receipt-payments';

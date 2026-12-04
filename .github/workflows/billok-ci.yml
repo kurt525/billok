@@ -366,7 +366,7 @@ jobs:
           echo "BILLOK_QA_PID=$qa_pid" >> "$GITHUB_ENV"
           status=""
           for attempt in $(seq 1 90); do
-            status="$(curl --silent --output /dev/null --max-time 5 --write-out '%{http_code}' "http://127.0.0.1:$qa_port/login" || true)"
+            status="$(curl --silent --output /dev/null --max-time 5 --write-out '%{http_code}' --resolve "localhost:$qa_port:127.0.0.1" "http://localhost:$qa_port/login" || true)"
             if [[ "$status" == "200" ]]; then break; fi
             sleep 1
           done
