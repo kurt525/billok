@@ -6,7 +6,7 @@ const read = (name: string) => readFileSync(resolve(process.cwd(), name), 'utf8'
 
 describe('BillOK manual-only customer journey', () => {
   it('creates Russian manual RUB claim receipts without image, OCR, or remote AI', () => {
-    const guest = read('src/app/[locale]/split/page.tsx');
+    const guest = read('src/app/split/page.tsx');
     expect(guest).toContain("useState<'people' | 'assign'>('people')");
     expect(guest).toContain("const currency = 'RUB'");
     expect(guest).toContain('manual-receipt-name');
@@ -21,8 +21,8 @@ describe('BillOK manual-only customer journey', () => {
   });
 
   it('does not offer AI provider administration or scanning as a new group expense', () => {
-    const admin = read('src/app/[locale]/(app)/admin/page.tsx');
-    const group = read('src/app/[locale]/(app)/groups/[groupId]/page.tsx');
+    const admin = read('src/app/(app)/admin/page.tsx');
+    const group = read('src/app/(app)/groups/[groupId]/page.tsx');
     for (const component of [
       'AIStatsSection',
       'AIProviderTestSection',
@@ -35,8 +35,8 @@ describe('BillOK manual-only customer journey', () => {
     expect(group).not.toContain('detail.scanReceipt');
     expect(group).not.toContain('<Camera');
     expect(group).toContain('/expenses/new');
-    expect(read('src/app/[locale]/(app)/groups/new/page.tsx')).toContain("currency: 'RUB'");
-    const legacy = read('src/app/[locale]/(app)/groups/[groupId]/scan/page.tsx');
+    expect(read('src/app/(app)/groups/new/page.tsx')).toContain("currency: 'RUB'");
+    const legacy = read('src/app/(app)/groups/[groupId]/scan/page.tsx');
     expect(legacy).toContain("router.replace('/groups/' + groupId + '/expenses/new')");
     expect(legacy).toContain('receipts.getReceiptItems.useQuery');
     expect(legacy).toContain('<ItemAssignment');

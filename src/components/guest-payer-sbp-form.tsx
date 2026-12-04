@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { useTranslations } from 'next-intl';
+import { useTranslations } from 'use-intl';
 import { toast } from 'sonner';
 import { trpc } from '@/lib/trpc';
 import { normalizeSbpPhone, searchSbpBanks, SBP_BANKS } from '@/lib/sbp-banks';
@@ -10,7 +10,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { SbpPhoneInput } from '@/components/sbp-phone-input';
 import { SbpBankLogo } from '@/components/sbp-bank-logo';
-import { Link } from '@/i18n/navigation';
+import Link from 'next/link';
 
 export function GuestPayerSbpForm({
   token,

@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { trpc } from '@/lib/trpc';
-import { Link } from '@/i18n/navigation';
+import Link from 'next/link';
 import { Button } from '@/components/ui/button';
 import { CryptoKeysPanel, ProtectedExchange } from './upstream-crypto-client';
 import { RecommendationIndicator } from './upstream-recommendation';

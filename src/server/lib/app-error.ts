@@ -1,6 +1,6 @@
 import { TRPCError } from '@trpc/server';
-import { createTranslator, type AbstractIntlMessages } from 'next-intl';
-import type { Locale } from '@/i18n/routing';
+import { createTranslator, type AbstractIntlMessages } from 'use-intl/core';
+import type { Locale } from '@/lib/russian-locale';
 import ru from '../../../messages/ru/errors.json';
 
 type ErrorCode = TRPCError['code'];

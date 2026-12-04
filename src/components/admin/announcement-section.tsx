@@ -4,7 +4,7 @@ import { useState, useRef } from 'react';
 import { toast } from 'sonner';
 import { approveOwnerPrivilegedAction } from '@/lib/owner-admin-approval';
 import { announcementApprovalTarget } from '@/lib/admin-setting-approval-target';
-import { useTranslations } from 'next-intl';
+import { useTranslations } from 'use-intl';
 import { trpc } from '@/lib/trpc';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-const receiptViews = ['src/components/receipts/item-assignment.tsx', 'src/app/[locale]/split/page.tsx'];
+const receiptViews = ['src/components/receipts/item-assignment.tsx', 'src/app/split/page.tsx'];
 
 const read = (path: string) => readFileSync(resolve(process.cwd(), path), 'utf8');
 
@@ -61,8 +61,8 @@ describe('Phone input and minimum touch targets for all group expense modes', ()
 
   it('currency and payer selectors are at least 44px tall on create and edit forms', () => {
     for (const file of [
-      'src/app/[locale]/(app)/groups/[groupId]/expenses/new/page.tsx',
-      'src/app/[locale]/(app)/groups/[groupId]/expenses/[expenseId]/edit/page.tsx',
+      'src/app/(app)/groups/[groupId]/expenses/new/page.tsx',
+      'src/app/(app)/groups/[groupId]/expenses/[expenseId]/edit/page.tsx',
     ]) {
       const ui = read(file);
       expect(ui).not.toContain('flex h-9 w-full rounded-md border');
@@ -88,8 +88,8 @@ describe('Expense split modes at narrow Android widths', () => {
 
   it('makes split mode selectors and save actions touch-size', () => {
     for (const path of [
-      'src/app/[locale]/(app)/groups/[groupId]/expenses/new/page.tsx',
-      'src/app/[locale]/(app)/groups/[groupId]/expenses/[expenseId]/edit/page.tsx',
+      'src/app/(app)/groups/[groupId]/expenses/new/page.tsx',
+      'src/app/(app)/groups/[groupId]/expenses/[expenseId]/edit/page.tsx',
     ]) {
       const ui = read(path);
       expect(ui).toContain('expense-split-mode-');
@@ -101,8 +101,8 @@ describe('Expense split modes at narrow Android widths', () => {
 
 describe('Guest participant name inputs stay within 40 characters', () => {
   it('limits creator-provided names, join name, guest self-rename and organizer correction in all forms', () => {
-    const create = read('src/app/[locale]/split/page.tsx');
-    const claim = read('src/app/[locale]/split/[token]/claim/page.tsx');
+    const create = read('src/app/split/page.tsx');
+    const claim = read('src/app/split/[token]/claim/page.tsx');
     // Creation now chooses an initial number of slots, not any guest names.
     // Full 40-character name validation lives in the subsequent claim form.
     expect(create).toContain('data-testid="guest-count-input"');
@@ -117,9 +117,9 @@ describe('Guest participant name inputs stay within 40 characters', () => {
 
 describe('Long participant names on mobile guest receipts', () => {
   it('keeps 40-character guest names and total amounts inside the screen', () => {
-    const split = read('src/app/[locale]/split/page.tsx');
-    const claim = read('src/app/[locale]/split/[token]/claim/page.tsx');
-    const result = read('src/app/[locale]/split/[token]/page.tsx');
+    const split = read('src/app/split/page.tsx');
+    const claim = read('src/app/split/[token]/claim/page.tsx');
+    const result = read('src/app/split/[token]/page.tsx');
     expect(split).toContain('min-w-0 font-semibold [overflow-wrap:anywhere]');
     expect(result).toContain('min-w-0 font-semibold [overflow-wrap:anywhere]');
     expect(claim).toContain('min-w-0 flex-wrap items-center gap-2 rounded-lg');
@@ -130,7 +130,7 @@ describe('Long participant names on mobile guest receipts', () => {
   });
 
   it('does not request full browser autofill identity for editable profile display name', () => {
-    const profile = read('src/app/[locale]/(app)/settings/page.tsx');
+    const profile = read('src/app/(app)/settings/page.tsx');
     expect(profile).not.toContain('autoComplete="name"');
     expect(profile).toContain('autoComplete="off"');
   });
@@ -138,7 +138,7 @@ describe('Long participant names on mobile guest receipts', () => {
 
 describe('Issue 3.8.4: creator personal-link rotation at narrow mobile widths', () => {
   it('requires explicit confirmation, keeps touch targets, and shows only the current link', () => {
-    const claim = read('src/app/[locale]/split/[token]/claim/page.tsx');
+    const claim = read('src/app/split/[token]/claim/page.tsx');
     const api = read('src/server/trpc/routers/guest.ts');
     expect(claim).toContain("data-testid={'creator-guest-link-rotate-' + idx}");
     expect(claim).toContain("data-testid={'creator-guest-link-rotate-confirm-' + idx}");
@@ -156,7 +156,7 @@ describe('Issue 3.8.4: creator personal-link rotation at narrow mobile widths', 
 
 describe('Guest claiming join screen Android keyboard and listed names', () => {
   it('offers numeric keyboard, 44px controls and wraps long free participant names', () => {
-    const claim = read('src/app/[locale]/split/[token]/claim/page.tsx');
+    const claim = read('src/app/split/[token]/claim/page.tsx');
     // The obsolete per-card company size is removed. Real claim links
     // contain only individual participants; numeric portions live in the
     // dedicated compact dish pencil editor.
@@ -174,7 +174,7 @@ describe('Guest claiming join screen Android keyboard and listed names', () => {
 
 describe('Guest claim item splitting on Android', () => {
   it('uses a numeric keyboard and touch-sized split, confirm and cancel controls', () => {
-    const claim = read('src/app/[locale]/split/[token]/claim/page.tsx');
+    const claim = read('src/app/split/[token]/claim/page.tsx');
     const split = claim.slice(claim.indexOf('{/* Split form */}'), claim.indexOf('{/* Other claimants */}'));
     expect(split).toContain('flex min-w-0 flex-wrap items-center gap-2');
     expect(split).toContain('inputMode="numeric"');
@@ -187,7 +187,7 @@ describe('Guest claim item splitting on Android', () => {
 describe('Android numeric allocation per independent family member', () => {
   it('uses a real numeric keyboard and 44px target for individual dish parts, not merged people', () => {
     const allocation = read('src/components/guest-item-allocations.tsx');
-    const claim = read('src/app/[locale]/split/[token]/claim/page.tsx');
+    const claim = read('src/app/split/[token]/claim/page.tsx');
     expect(allocation).toContain('inputMode="numeric"');
     expect(allocation).toContain('type="number"');
     expect(allocation).toContain('step={1}');

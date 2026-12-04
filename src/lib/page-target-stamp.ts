@@ -1,5 +1,5 @@
-// An internal target stamp conveys the original HTTP URL across Next.js
-// locale rewrites. It is NOT an authentication grant: SSR still verifies
+// An internal target stamp conveys the original HTTP URL to Next.js
+// Server Components. It is NOT an authentication grant: SSR still verifies
 // the JWT, browser signature, live session and consumes the proof nonce.
 const HEADER = 'x-billok-page-target';
 export const PAGE_TARGET_HEADER = HEADER;

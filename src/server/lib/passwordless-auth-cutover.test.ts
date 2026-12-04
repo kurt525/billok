@@ -32,7 +32,7 @@ describe('Issue #1 6.10.4: passwordless cutover must not leave a hidden sign-in 
     expect(auth).not.toContain('PrismaAdapter');
     expect(auth).not.toContain('sendVerificationRequest');
     expect(auth).toMatch(/session:\s*\{\s*strategy:\s*['"]jwt['"]/u);
-    const login = source('src/app/[locale]/(auth)/login/page.tsx');
+    const login = source('src/app/(auth)/login/page.tsx');
     expect(login).toContain('signInWithBrowserProof(proof.loginTicket');
     expect(login).not.toContain('type="password"');
     expect(login).not.toMatch(/signIn\(['"](?:google|oidc|email|nodemailer|credentials)['"]/iu);
@@ -59,16 +59,16 @@ describe('Issue #1 6.10.4: passwordless cutover must not leave a hidden sign-in 
   });
 
   it('has no undeclared login or password reset route, even if someone knows the old URL', () => {
-    const webRoutes = filesBelow('src/app/[locale]/(auth)').filter((file) => file.endsWith('/page.tsx'));
+    const webRoutes = filesBelow('src/app/(auth)').filter((file) => file.endsWith('/page.tsx'));
     expect(webRoutes).toEqual([
-      'src/app/[locale]/(auth)/login/page.tsx',
-      'src/app/[locale]/(auth)/recover-passkey/page.tsx',
-      'src/app/[locale]/(auth)/register/page.tsx',
-      'src/app/[locale]/(auth)/session-bootstrap/page.tsx',
-      'src/app/[locale]/(auth)/setup-owner/page.tsx',
-      'src/app/[locale]/(auth)/verify-email/page.tsx',
+      'src/app/(auth)/login/page.tsx',
+      'src/app/(auth)/recover-passkey/page.tsx',
+      'src/app/(auth)/register/page.tsx',
+      'src/app/(auth)/session-bootstrap/page.tsx',
+      'src/app/(auth)/setup-owner/page.tsx',
+      'src/app/(auth)/verify-email/page.tsx',
     ]);
-    const transportBootstrap = source('src/app/[locale]/(auth)/session-bootstrap/page.tsx');
+    const transportBootstrap = source('src/app/(auth)/session-bootstrap/page.tsx');
     expect(transportBootstrap).toContain("fetch('/api/auth/session'");
     expect(transportBootstrap).not.toMatch(/signIn\(|loginTicket|callback\/passkey|passkeyLoginTicket/u);
     const directAuthRoutes = filesBelow('src/app/api/auth').filter((file) => file.endsWith('/route.ts'));

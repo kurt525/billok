@@ -87,7 +87,7 @@ describe('BillOK does not ship OCR or AI service code', () => {
 
   test('the legacy receipt image-serving route cannot expose manual BillOK checks', () => {
     expect(existsSync(resolve(process.cwd(), 'src/app/api/uploads/[...path]/route.ts'))).toBe(false);
-    const historicalEditor = read('src/app/[locale]/(app)/groups/[groupId]/scan/page.tsx');
+    const historicalEditor = read('src/app/(app)/groups/[groupId]/scan/page.tsx');
     expect(historicalEditor).toContain("if (!receiptId) router.replace('/groups/' + groupId + '/expenses/new')");
     expect(historicalEditor).toContain('getReceiptItems');
   });

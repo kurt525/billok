@@ -1,4 +1,4 @@
-import { defaultLocale } from '@/i18n/routing';
+import { defaultLocale } from '@/lib/russian-locale';
 
 /** Maximum monetary value in cents — Postgres int4 max, the DB column type for all money fields. */
 export const MAX_MONEY_CENTS = 2_147_483_647;

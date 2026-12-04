@@ -1,15 +1,12 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextResponse, type NextRequest } from 'next/server';
 import { getToken } from 'next-auth/jwt';
-import createIntlMiddleware from 'next-intl/middleware';
-import { routing } from '@/i18n/routing';
 import { trustedApiMutation } from '@/lib/api-request-security';
 import { readBillokWebAuthnRelyingParty } from '@/server/lib/webauthn-relying-party';
 import { stripLocalePrefix } from '@/lib/locale-paths';
-import { PAGE_TARGET_HEADER, makePageTargetStamp, readPageTargetStamp } from '@/lib/page-target-stamp';
+import { PAGE_TARGET_HEADER, makePageTargetStamp } from '@/lib/page-target-stamp';
 import { BROWSER_PROOF_UUID } from '@/lib/browser-proof-contract';
 import { browserRequestTarget } from '@/lib/browser-request-target';
 
-const intlMiddleware = createIntlMiddleware(routing);
 const publicPages = [
   '/login',
   '/register',
@@ -62,21 +59,52 @@ export async function middleware(request: NextRequest) {
     return response;
   }
 
-  // The trusted original URL is stamped before locale rewrites. The stamp
-  // is never a session credential; SSR independently verifies the signature.
-  const internalRussianPath = pathname === '/ru' || pathname.startsWith('/ru/');
-  const canonicalPath = internalRussianPath ? stripLocalePrefix(pathname) : pathname;
+  // Bind the actual canonical HTTP target. A stamp is not a session
+  // credential; SSR independently verifies and consumes the signature.
+  const legacyRussianPath = pathname === '/ru' || pathname.startsWith('/ru/');
+  const canonicalPath = legacyRussianPath ? stripLocalePrefix(pathname) : pathname;
   const query = new URL(request.url);
   const target = query.pathname + query.search;
   const callback = new URL(request.url);
   callback.searchParams.delete('_rsc');
   const callbackUrl = canonicalPath + callback.search;
-  let loginBase = 'https://billok.ru';
-  let token;
-  const proof = request.headers.get('x-billok-browser-proof') ?? '';
+  let loginBase: string;
   try {
     const { origin } = readBillokWebAuthnRelyingParty(process.env);
     loginBase = origin;
+    const trusted = browserRequestTarget(request, origin);
+    if (trusted.pathname + trusted.search !== target) throw Error('PAGE_TARGET_INVALID');
+  } catch {
+    return new NextResponse('Недоверенный адрес запроса', {
+      status: 403,
+      headers: { 'Cache-Control': 'no-store, private' },
+    });
+  }
+  // A legacy Russian URL is only a same-origin GET/HEAD redirect. It
+  // never authorizes rendering or passes a signature to a different target.
+  if (legacyRussianPath) {
+    if (
+      !['GET', 'HEAD'].includes(request.method) ||
+      canonicalPath.startsWith('//') ||
+      canonicalPath.includes('\\') ||
+      canonicalPath === '/api' ||
+      canonicalPath.startsWith('/api/')
+    ) {
+      return new NextResponse('Страница не найдена', { status: 404, headers: { 'Cache-Control': 'no-store' } });
+    }
+    const destination = new URL(canonicalPath + query.search, loginBase);
+    if (destination.origin !== loginBase) {
+      return new NextResponse('Недоверенный адрес запроса', { status: 403, headers: { 'Cache-Control': 'no-store' } });
+    }
+    const response = NextResponse.redirect(destination, 307);
+    response.headers.set('Cache-Control', 'no-store, private');
+    return response;
+  }
+
+  let token;
+  const proof = request.headers.get('x-billok-browser-proof') ?? '';
+  try {
+    const origin = loginBase;
     const configured = new URL(origin);
     const secret = process.env.AUTH_SECRET ?? process.env.NEXTAUTH_SECRET;
     const cookieName = configured.protocol === 'https:' ? '__Secure-authjs.session-token' : 'authjs.session-token';
@@ -87,29 +115,9 @@ export async function middleware(request: NextRequest) {
       ...(secret ? { secret } : {}),
     });
     if (secret && proof && ['GET', 'HEAD'].includes(request.method)) {
-      // Validate the actual raw listener URL using the configured public
-      // origin and exact proxy authority, without normalizing the path.
-      const trusted = browserRequestTarget(request, origin);
-      if (trusted.pathname + trusted.search !== target) throw Error('PAGE_TARGET_INVALID');
-      // Next-intl's internal /ru rewrite can invoke middleware a second
-      // time. Preserve only a genuine server-issued stamp for the exact
-      // same path alias/query, method and proof. This metadata never grants
-      // authority itself: SSR must still verify/consume the browser proof.
-      const priorStamp = request.headers.get(PAGE_TARGET_HEADER) ?? '';
-      const prior =
-        internalRussianPath && priorStamp ? await readPageTargetStamp(secret, priorStamp, proof, origin) : null;
-      const sameRewrite =
-        prior && prior.method === request.method && prior.target === stripLocalePrefix(query.pathname) + query.search;
       forwardedHeaders.set(
         PAGE_TARGET_HEADER,
-        sameRewrite
-          ? priorStamp
-          : await makePageTargetStamp(secret, {
-              origin,
-              method: request.method,
-              target,
-              proof,
-            }),
+        await makePageTargetStamp(secret, { origin, method: request.method, target, proof }),
       );
     }
   } catch {
@@ -130,12 +138,8 @@ export async function middleware(request: NextRequest) {
     return response;
   }
 
-  // Never preserve a stamp supplied by the client. next-intl must forward
-  // exactly the server-stamped original target to Server Components.
-  const routed = new NextRequest(new URL(target, loginBase), { method: request.method, headers: forwardedHeaders });
-  const response = internalRussianPath
-    ? NextResponse.next({ request: { headers: forwardedHeaders } })
-    : intlMiddleware(routed);
+  // The only forwarded target stamp was created for this exact request.
+  const response = NextResponse.next({ request: { headers: forwardedHeaders } });
   response.headers.set('Cache-Control', 'no-store, private');
   return response;
 }

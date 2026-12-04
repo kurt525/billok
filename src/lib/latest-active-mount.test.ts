@@ -16,7 +16,7 @@ describe('payer review hydration safety', () => {
 
 describe('distinct React keys for guest payment cards', () => {
   it('does not reuse a person token as identical keys for adjacent private cards', () => {
-    const source = readFileSync(join(process.cwd(), 'src/app/[locale]/split/[token]/claim/page.tsx'), 'utf8');
+    const source = readFileSync(join(process.cwd(), 'src/app/split/[token]/claim/page.tsx'), 'utf8');
     expect(source).not.toContain('key={personToken}');
     const expected = [
       ['GuestPayerPaymentReview', 'payer-review'],

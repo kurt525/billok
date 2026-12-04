@@ -27,9 +27,9 @@ class VenmoRemovedTests(unittest.TestCase):
             [],
         )
         for p in (
-            "src/app/[locale]/(app)/groups/[groupId]/page.tsx",
-            "src/app/[locale]/split/[token]/page.tsx",
-            "src/app/[locale]/split/[token]/claim/page.tsx",
+            "src/app/(app)/groups/[groupId]/page.tsx",
+            "src/app/split/[token]/page.tsx",
+            "src/app/split/[token]/claim/page.tsx",
         ):
             self.assertNotIn("venmo", (ROOT / p).read_text().lower())
 

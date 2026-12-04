@@ -6,7 +6,7 @@ const source = (file: string) => readFileSync(resolve(process.cwd(), file), 'utf
 
 describe('Mobile authentication and verification forms', () => {
   it('keeps public auth pages scrollable when Android keyboard reduces visual viewport', () => {
-    const layout = source('src/app/[locale]/(auth)/layout.tsx');
+    const layout = source('src/app/(auth)/layout.tsx');
     expect(layout).toContain('min-h-dvh');
     expect(layout).toContain('items-start');
     expect(layout).toContain('overflow-x-clip');
@@ -14,7 +14,7 @@ describe('Mobile authentication and verification forms', () => {
   });
 
   it('uses a single 44px WebAuthn sign-in button without password fields', () => {
-    const login = source('src/app/[locale]/(auth)/login/page.tsx');
+    const login = source('src/app/(auth)/login/page.tsx');
     expect(login).toContain('startAuthentication({ optionsJSON: data.options })');
     expect(login).toContain('signInWithBrowserProof(proof.loginTicket');
     expect(login).toContain('data-testid="passkey-login"');
@@ -30,7 +30,7 @@ describe('Mobile authentication and verification forms', () => {
   });
 
   it('treats registration name as display name, not browser-supplied full name', () => {
-    const register = source('src/app/[locale]/(auth)/register/page.tsx');
+    const register = source('src/app/(auth)/register/page.tsx');
     expect(register).toContain('maxLength={100}');
     expect(register).toContain('autoComplete="off"');
     expect(register).not.toContain('autoComplete="name"');
@@ -62,8 +62,8 @@ describe('Mobile authentication and verification forms', () => {
   });
 
   it('offers the protected resend form only for invalid links and pending registration', () => {
-    const verify = source('src/app/[locale]/(auth)/verify-email/page.tsx');
-    const register = source('src/app/[locale]/(auth)/register/page.tsx');
+    const verify = source('src/app/(auth)/verify-email/page.tsx');
+    const register = source('src/app/(auth)/register/page.tsx');
     expect(verify).toContain(') : expired ? (');
     expect(verify).toContain('<RegistrationEmailResendForm />');
     expect(verify.indexOf('<RegistrationEmailResendForm />')).toBeLessThan(verify.indexOf("{t('backToLogin')}"));
@@ -82,7 +82,7 @@ describe('Mobile authentication and verification forms', () => {
   });
 
   it('has no old email-as-login waiting page', () => {
-    expect(existsSync(resolve(process.cwd(), 'src/app/[locale]/(auth)/verify-request/page.tsx'))).toBe(false);
+    expect(existsSync(resolve(process.cwd(), 'src/app/(auth)/verify-request/page.tsx'))).toBe(false);
     expect(source('src/middleware.ts')).not.toContain("'/verify-request'");
   });
 });

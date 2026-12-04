@@ -10,7 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = json.loads((ROOT / "public/manifest.json").read_text(encoding="utf-8"))
-LAYOUT = (ROOT / "src/app/[locale]/layout.tsx").read_text(encoding="utf-8")
+LAYOUT = (ROOT / "src/app/layout.tsx").read_text(encoding="utf-8")
 
 
 class BillokMobilePWATests(unittest.TestCase):

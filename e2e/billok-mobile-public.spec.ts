@@ -295,9 +295,15 @@ test('Russian login is canonical and removed foreign locale URLs cannot bypass a
   await expect(page.locator('html')).toHaveAttribute('lang', 'ru');
 });
 
-test('internal Russian legacy routes still enforce authentication', async ({ page }) => {
+test('historical Russian links redirect to canonical routes and still enforce authentication', async ({ page }) => {
+  const legacy = await page.request.get('/ru/admin?view=a%20b', { maxRedirects: 0 });
+  expect(legacy.status()).toBe(307);
+  const target = new URL(legacy.headers().location!, legacy.url());
+  expect(target.origin).toBe(new URL(legacy.url()).origin);
+  expect(target.pathname + target.search).toBe('/admin?view=a%20b');
   await page.goto('/ru/admin', { waitUntil: 'domcontentloaded' });
   await expect(page).toHaveURL(/\/login\?callbackUrl=/);
+  expect(new URL(page.url()).searchParams.get('callbackUrl')).toBe('/admin');
   await expect(page.locator('html')).toHaveAttribute('lang', 'ru');
 });
 

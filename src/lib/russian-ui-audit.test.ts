@@ -8,8 +8,8 @@ function source(path: string): string {
 
 describe('BillOK Russian-only user-facing fallbacks', () => {
   it('does not expose English errors or receipt titles in guest and group flows', () => {
-    const groupScan = source('src/app/[locale]/(app)/groups/[groupId]/scan/page.tsx');
-    const claim = source('src/app/[locale]/split/[token]/claim/page.tsx');
+    const groupScan = source('src/app/(app)/groups/[groupId]/scan/page.tsx');
+    const claim = source('src/app/split/[token]/claim/page.tsx');
     expect(groupScan).not.toContain("'Unknown'");
     expect(claim).not.toContain("'Bill split'");
     expect(claim).toContain("t('billSplit')");
@@ -18,8 +18,8 @@ describe('BillOK Russian-only user-facing fallbacks', () => {
   });
 
   it('shows Russian notifications rather than raw network exceptions when creating bills', () => {
-    const guest = source('src/app/[locale]/split/page.tsx');
-    const grouped = source('src/app/[locale]/(app)/groups/[groupId]/scan/page.tsx');
+    const guest = source('src/app/split/page.tsx');
+    const grouped = source('src/app/(app)/groups/[groupId]/scan/page.tsx');
     // 3.6: show server-localized name conflicts but retain safe Russian fallback
     // when the failure has no tRPC error data (e.g., offline or timeout).
     expect(guest).toContain('localizedTrpcError(error as { message: string; data?: { code?: string } }');
@@ -35,7 +35,7 @@ describe('BillOK Russian-only user-facing fallbacks', () => {
   });
 
   it('uses Russian fallback for settings mutations and inline errors', () => {
-    const settings = source('src/app/[locale]/(app)/groups/[groupId]/settings/page.tsx');
+    const settings = source('src/app/(app)/groups/[groupId]/settings/page.tsx');
     expect(settings).toContain("localizedTrpcError(e, tc('errors.generic'))");
     expect(settings).toContain("localizedTrpcError(updateGroup.error, tc('errors.generic'))");
     expect(settings).not.toContain('toast.error(e.message)');
@@ -44,7 +44,7 @@ describe('BillOK Russian-only user-facing fallbacks', () => {
   });
 
   it('does not show raw network errors in guest participant notifications', () => {
-    const claim = source('src/app/[locale]/split/[token]/claim/page.tsx');
+    const claim = source('src/app/split/[token]/claim/page.tsx');
     expect(claim).toContain("localizedTrpcError(err, tc('errors.generic'))");
     expect(claim).toContain("localizedTrpcError(error, tc('errors.generic'))");
     expect(claim).not.toContain('toast.error(err.message)');
@@ -71,14 +71,14 @@ describe('BillOK Russian-only user-facing fallbacks', () => {
   });
 
   it('redirects the landing page to canonical locale-free destinations', () => {
-    const root = source('src/app/[locale]/page.tsx');
+    const root = source('src/app/page.tsx');
     expect(root).toContain("'/dashboard'");
     expect(root).toContain("'/login'");
     expect(root).not.toContain('/${locale}/');
   });
 
   it('localizes administrator login errors and uses unprefixed redirects', () => {
-    const admin = source('src/app/[locale]/(app)/admin/page.tsx');
+    const admin = source('src/app/(app)/admin/page.tsx');
     expect(admin).not.toContain('MeridianAuthSection');
     expect(admin).not.toContain('OpenAICodexAuthSection');
     expect(admin).not.toContain('AIProviderTestSection');
@@ -109,14 +109,11 @@ describe('BillOK Russian-only user-facing fallbacks', () => {
 
 describe('Issue #1 1.2.12: Russian-only web/PWA and API error contracts', () => {
   it('offers only Russian with no browser-language negotiation or visible switcher', () => {
-    const routes = source('src/i18n/routing.ts');
-    expect(routes).toContain("locales = ['ru'] as const");
-    expect(routes).toContain("defaultLocale: Locale = 'ru'");
-    expect(routes).toContain('localeDetection: false');
-    expect(routes).toContain("localePrefix: 'never'");
-    const messages = source('src/i18n/request.ts');
-    expect(messages).toContain('locale = routing.defaultLocale');
-    expect(messages).not.toContain("defaultLocale: 'en'");
+    expect(source('src/lib/russian-locale.ts')).toContain("defaultLocale = 'ru' as const");
+    expect(source('src/app/layout.tsx')).toContain('lang={defaultLocale}');
+    expect(source('src/components/russian-messages-provider.tsx')).toContain('locale={defaultLocale}');
+    expect(source('src/middleware.ts')).not.toContain('NextResponse.rewrite');
+    expect(JSON.parse(source('package.json')).dependencies).not.toHaveProperty('next-intl');
     const manifest = JSON.parse(source('public/manifest.json')) as { lang: string };
     expect(manifest.lang).toBe('ru-RU');
   });
@@ -149,7 +146,7 @@ describe('Issue #1 1.2.12: Russian-only web/PWA and API error contracts', () => 
 
 describe('BillOK small Android viewport static contracts', () => {
   it('uses device viewport with keyboard resizing and safe-area support', () => {
-    const layout = source('src/app/[locale]/layout.tsx');
+    const layout = source('src/app/layout.tsx');
     expect(layout).toContain("width: 'device-width'");
     expect(layout).toContain("viewportFit: 'cover'");
     expect(layout).toContain("interactiveWidget: 'resizes-content'");
@@ -177,7 +174,7 @@ describe('BillOK small Android viewport static contracts', () => {
 
   it('keeps mobile navigation and guest header reachable without desktop-only layouts', () => {
     const header = source('src/components/layout/mobile-header.tsx');
-    const splitLayout = source('src/app/[locale]/split/layout.tsx');
+    const splitLayout = source('src/app/split/layout.tsx');
     expect(header).not.toContain('lg:hidden');
     expect(header).toContain('<Sheet');
     expect(splitLayout).toContain('min-h-[100dvh]');
