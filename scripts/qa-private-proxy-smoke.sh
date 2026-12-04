@@ -29,7 +29,14 @@ fi
 if ! awk -F: -v g="$gid" '$3==g {found=1} END{exit !found}' "$qa/group"; then
   printf 'billokqa:x:%s:\n' "$gid" >> "$qa/group"
 fi
-sudo -n docker run --rm --pull=never --network none --add-host billok.ru:127.0.0.1 \
+nginx_args=()
+qa_address=127.0.0.1
+if [[ -n "${BILLOK_QA_NGINX_BIN:-}" ]]; then
+  test -x "$BILLOK_QA_NGINX_BIN"
+  nginx_args=(-e BILLOK_QA_NGINX=1 -v "$(readlink -f "$BILLOK_QA_NGINX_BIN"):/qa-nginx:ro")
+  qa_address=127.0.0.3
+fi
+sudo -n docker run --rm --pull=never --network none --add-host "billok.ru:$qa_address" "${nginx_args[@]}" \
   --memory 3g --cpus 2 --pids-limit 256 --shm-size 512m --user "$uid:$gid" --cap-drop ALL \
   --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1024m,mode=1777 \
   -e HOME=/tmp -e BILLOK_QA_FIXTURES=1 -e PATH=/qa-node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
@@ -39,3 +46,8 @@ for marker in QA_ISOLATED_PG_PASSKEY QA_CANONICAL_HTTPS_LOGIN QA_LEGACY_REDIRECT
   grep -Fxq "$marker=PASS" "$qa/result"
 done
 echo ISSUE62_PRODUCTION_PROXY_SMOKE=PASS
+if [[ -n "${BILLOK_QA_NGINX_BIN:-}" ]]; then
+  grep -Fxq 'QA_NGINX_BOTH_ACCESS_MODES=PASS' "$qa/result"
+  grep -Fxq 'QA_NGINX_GUEST_SSE_ISOLATION_8_WIDTHS=PASS' "$qa/result"
+  echo ISSUE57_NGINX_PRODUCTION_PROXY_SMOKE=PASS
+fi
