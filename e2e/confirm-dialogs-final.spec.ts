@@ -1,14 +1,11 @@
+import { browserAccountMutation, browserAccountQuery } from './browser-account-api';
 import { expect, test, type Page } from '@playwright/test';
-import { authedPasskeyContext } from './passkey-auth';
-import { joinGuestSession, rememberClaimIdentity, trpcMutation, trpcQuery, trpcResult } from './helpers';
+import { loginWithQaZeroCounter } from './passkey-auth';
+import { trpcResult } from './helpers';
+import { browserGuestIdentity, joinBrowserGuest } from './guest-browser-api.mjs';
 
 async function signIn(page: Page) {
-  const ctx = await authedPasskeyContext('bob@qa.billok.ru');
-  try {
-    await page.context().addCookies((await ctx.storageState()).cookies);
-  } finally {
-    await ctx.dispose();
-  }
+  await loginWithQaZeroCounter(page, 'bob@qa.billok.ru');
 }
 
 function rejectNativeDialogs(page: Page) {
@@ -33,16 +30,16 @@ test.use({ viewport: { width: 320, height: 800 }, isMobile: true, hasTouch: true
 test('9.3: deleting a RUB group expense confirms its name, Cancel preserves it', async ({ page }) => {
   await signIn(page);
   const native = rejectNativeDialogs(page);
-  const response = await trpcMutation(page.request, 'groups.create', { name: 'Удаление расхода ' + Date.now() });
+  const response = await browserAccountMutation(page, 'groups.create', { name: 'Удаление расхода ' + Date.now() });
   const groupBody = await response.json();
   expect(response.ok(), JSON.stringify(groupBody)).toBe(true);
   const groupId = groupBody.result?.data?.json?.id as string;
   expect(groupId).toBeTruthy();
-  const profile = await trpcResult(await trpcQuery(page.request, 'auth.getProfile'));
+  const profile = await trpcResult(await browserAccountQuery(page, 'auth.getProfile'));
   const userId = profile.id as string;
   expect(userId).toBeTruthy();
   const title = 'Обед на двоих ' + Date.now();
-  const expense = await trpcMutation(page.request, 'expenses.create', {
+  const expense = await browserAccountMutation(page, 'expenses.create', {
     groupId,
     title,
     amount: 12500,
@@ -65,21 +62,21 @@ test('9.3: deleting a RUB group expense confirms its name, Cancel preserves it',
   await dialog.getByRole('button', { name: 'Отмена' }).click();
   await expect(dialog).toHaveCount(0);
   await expect(page.getByRole('heading', { name: title })).toBeVisible();
-  const stillThere = await trpcResult(await trpcQuery(page.request, 'expenses.get', { groupId, expenseId }));
+  const stillThere = await trpcResult(await browserAccountQuery(page, 'expenses.get', { groupId, expenseId }));
   expect(stillThere.id).toBe(expenseId);
 
   await remove.click();
   await dialog.getByRole('button', { name: 'Удалить', exact: true }).click();
   await expect(page).toHaveURL(new RegExp('/groups/' + groupId + '$'));
-  const list = await trpcResult(await trpcQuery(page.request, 'expenses.list', { groupId }));
+  const list = await trpcResult(await browserAccountQuery(page, 'expenses.list', { groupId }));
   expect((list.expenses as Array<{ id: string }>).some((e) => e.id === expenseId)).toBe(false);
   expect(native).toEqual([]);
 });
 
-test('9.3: organizer removes a joined person only after an in-page confirmation', async ({ page }) => {
+test('9.3: organizer removes a joined person only after an in-page confirmation', async ({ page, browser }) => {
   await signIn(page);
   const native = rejectNativeDialogs(page);
-  const created = await trpcMutation(page.request, 'guest.createClaimSession', {
+  const created = await browserAccountMutation(page, 'guest.createClaimSession', {
     receiptData: { merchantName: 'Семейный обед', subtotal: 1000, tax: 0, tip: 0, total: 1000, currency: 'RUB' },
     items: [{ name: 'Чай', quantity: 1, unitPrice: 1000, totalPrice: 1000 }],
     people: ['Анна', 'Борис', 'Катя'],
@@ -93,9 +90,18 @@ test('9.3: organizer removes a joined person only after an in-page confirmation'
   const creator = body.result?.data?.json?.creator as { name: string; personToken: string };
   expect(token).toBeTruthy();
   expect(creator?.personToken).toBeTruthy();
-  const guest = await joinGuestSession(page.request, { token, name: 'Борис' });
-  await rememberClaimIdentity(page.context(), token, creator);
+  const other = await browser.newContext();
+  try {
+    await joinBrowserGuest(await other.newPage(), token, 'Борис');
+  } finally {
+    await other.close();
+  }
+  const initial = await trpcResult(await browserAccountQuery(page, 'guest.getSession', { token }));
+  const guest = initial.people[1] as { id: string; name: string };
+  expect(guest.name).toBe('Борис');
+  await page.bringToFront();
   await page.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+  await browserGuestIdentity(page, token);
   await expect(page.getByTestId('claim-join-form')).toHaveCount(0, { timeout: 20_000 });
   await expect(page.getByTestId('claim-people-panel')).toBeAttached({ timeout: 20_000 });
 
@@ -114,15 +120,15 @@ test('9.3: organizer removes a joined person only after an in-page confirmation'
   await expect(dialog).toContainText('Борис');
   await dialog.getByRole('button', { name: 'Отмена' }).click();
   await expect(dialog).toHaveCount(0);
-  const before = await trpcResult(await trpcQuery(page.request, 'guest.getSession', { token }));
-  expect((before.people as Array<{ id: string }>).some((p) => p.id === guest.personId)).toBe(true);
+  const before = await trpcResult(await browserAccountQuery(page, 'guest.getSession', { token }));
+  expect((before.people as Array<{ id: string }>).some((p) => p.id === guest.id)).toBe(true);
 
   await remove.click();
   await dialog.getByRole('button', { name: 'Удалить', exact: true }).click();
   await expect
     .poll(async () => {
-      const session = await trpcResult(await trpcQuery(page.request, 'guest.getSession', { token }));
-      return (session.people as Array<{ id: string }>).some((p) => p.id === guest.personId);
+      const session = await trpcResult(await browserAccountQuery(page, 'guest.getSession', { token }));
+      return (session.people as Array<{ id: string }>).some((p) => p.id === guest.id);
     })
     .toBe(false);
   await expect(page.getByText('Участник удалён').first()).toBeVisible();

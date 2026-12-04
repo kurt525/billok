@@ -1,15 +1,10 @@
+import { browserAccountMutation } from './browser-account-api';
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { authedPasskeyContext } from './passkey-auth';
-import { trpcMutation } from './helpers';
+import { loginWithQaZeroCounter } from './passkey-auth';
 
-// Genuine CI-only signed Passkey cookie, not password auth or a session mock.
+// Real browser login with a signed, disposable zero-counter authenticator.
 async function signIn(page: Page) {
-  const context = await authedPasskeyContext('bob@qa.billok.ru');
-  try {
-    await page.context().addCookies((await context.storageState()).cookies);
-  } finally {
-    await context.dispose();
-  }
+  await loginWithQaZeroCounter(page, 'bob@qa.billok.ru');
 }
 
 // Move a real touch target into the uncovered viewport band. At 320px,
@@ -59,12 +54,12 @@ test.use({ viewport: { width: 320, height: 800 }, isMobile: true, hasTouch: true
 
 test('9.3: group manual receipt shows different names on assignment chips', async ({ page }) => {
   await signIn(page);
-  const created = await trpcMutation(page.request, 'groups.create', { name: 'Names ' + Date.now() });
+  const created = await browserAccountMutation(page, 'groups.create', { name: 'Names ' + Date.now() });
   expect(created.ok(), await created.text()).toBe(true);
   const groupId = (await created.json()).result.data.json.id as string;
   const ids: string[] = [];
   for (const name of ['Алексей', 'Алексей Иванов']) {
-    const added = await trpcMutation(page.request, 'groups.addPlaceholder', { groupId, name });
+    const added = await browserAccountMutation(page, 'groups.addPlaceholder', { groupId, name });
     expect(added.ok(), await added.text()).toBe(true);
     ids.push((await added.json()).result.data.json.id as string);
   }
@@ -105,6 +100,8 @@ test('TASK-BILLOK-002: creator can distinguish and rename long guest names on a 
   await page.getByTestId('guest-add-item-submit').click();
   await expect(page.getByTestId('receipt-item-name-0')).toHaveText('Пирог');
   await page.getByTestId('share-for-claiming-btn').click();
+  await expect(page).toHaveURL(/\/split\/[^/]+\/claim(?:\?.*)?$/);
+  await expect(page.getByTestId('dish-person-0-0')).toBeEnabled({ timeout: 20_000 });
   await page.getByTestId('claim-tab-people').click();
   await expect(page.getByTestId('creator-add-guest-place')).toBeVisible();
   const names = ['Алексей', 'Алексей Иванов', 'Анна Ли', 'Кристофер Александрович Петров'];

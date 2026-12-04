@@ -3,6 +3,13 @@ import { describe, expect, it, vi } from 'vitest';
 import type { PrismaClient } from '@/generated/prisma/client';
 import { normalizeOwnerPasskeyLabel, renameOwnerPasskey, revokeApprovedOwnerPasskey } from './owner-passkey-management';
 
+vi.mock('./owner-approval-session', () => ({ lockOwnerApprovalSession: vi.fn().mockResolvedValue(undefined) }));
+const account = {
+  id: '11111111-1111-4111-8111-111111111111',
+  userId: 'owner',
+  version: 2,
+  keyThumbprint: 'a'.repeat(64),
+};
 const now = new Date('2026-11-12T12:00:00Z');
 const sessionHash = createHash('sha256').update('session-owner-A').digest('hex');
 const token = 'p'.repeat(43);
@@ -80,6 +87,7 @@ function fixture(count = 3, action: 'RENAME' | 'REVOKE' = 'RENAME') {
     webAuthnChallenge: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
     passkeyLoginTicket: { deleteMany: vi.fn().mockResolvedValue({ count: 2 }) },
     session: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+    browserSession: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
     $queryRawUnsafe: vi.fn().mockResolvedValue([{ id: 'owner' }]),
     $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(db)),
   };
@@ -91,6 +99,7 @@ const rename = (db: ReturnType<typeof fixture>['db'], overrides: Record<string, 
     db: asDb(db),
     userId: 'owner',
     sessionHash,
+    account,
     targetId: 'key-1',
     approvalToken: token,
     label: '  Телефон   ',
@@ -102,6 +111,7 @@ const revoke = (db: ReturnType<typeof fixture>['db'], overrides: Record<string, 
     db: asDb(db),
     userId: 'owner',
     sessionHash,
+    account,
     targetId: 'key-1',
     approvalToken: token,
     now,

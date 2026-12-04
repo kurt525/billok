@@ -6,6 +6,8 @@ import {
 } from '@simplewebauthn/server';
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
 import { AppError } from './app-error';
+import { accountSessionBinding, verifiedAccountBinding, type AccountSessionAuthority } from './account-session-binding';
+import { lockOwnerApprovalSession } from './owner-approval-session';
 import { checkStagedUpstreamApproval, isUpstreamApproval } from './upstream-approval-policy';
 import { isAllowedRegistrationEmailDomain } from './registration-email-domain';
 import { hashWebAuthnBinding } from './webauthn-registration';
@@ -51,33 +53,24 @@ function isCredentialAction(action: OwnerPasskeyAction): boolean {
   return action === 'ADD' || action === 'RENAME' || action === 'REVOKE';
 }
 
-/** Bind an approval to the EXACT Auth.js JWT cookie, including cookie chunks.
- * Auth.js validates the JWT separately on every endpoint; this fingerprint
- * prevents using a one-time approval in another logged-in browser session.
- */
-export function ownerSessionFingerprint(headers: Headers): string {
-  const cookies = (headers.get('cookie') ?? '').split(';').map((part) => part.trim());
-  const matches: [string, string][] = [];
-  for (const cookie of cookies) {
-    const position = cookie.indexOf('=');
-    if (position < 0) continue;
-    const name = cookie.slice(0, position);
-    const value = cookie.slice(position + 1);
-    if (/^(?:__Secure-)?authjs\.session-token(?:\.\d+)?$/u.test(name)) {
-      if (!value || value.length > 4096 || matches.some(([other]) => other === name)) throw new AppError('FORBIDDEN');
-      matches.push([name, value]);
-    }
-  }
-  if (!matches.length || matches.length > 16) throw new AppError('FORBIDDEN');
-  const nameBase = matches[0]![0].replace(/\.\d+$/u, '');
-  if (matches.some(([name]) => name.replace(/\.\d+$/u, '') !== nameBase)) throw new AppError('FORBIDDEN');
-  const single = matches.length === 1 && matches[0]![0] === nameBase;
-  if (!single) {
-    // Sort chunk indices numerically; lexical sorting would reject chunk .10.
-    matches.sort(([a], [b]) => Number(a.slice(nameBase.length + 1)) - Number(b.slice(nameBase.length + 1)));
-    if (matches.some(([name], i) => name !== nameBase + '.' + i)) throw new AppError('FORBIDDEN');
-  }
-  return digest(matches.map(([name, value]) => name + '=' + value).join(';'));
+// Separate domain from upstream operations. Both schemes use the same
+// mandatory verified HTTP boundary and live logical browser session.
+export async function ownerSessionFingerprint(
+  db: Pick<PrismaClient, 'browserSession' | 'sessionSecurityCutover' | '$queryRaw'>,
+  request: Request | null | undefined,
+  userId: string,
+): Promise<string> {
+  return accountSessionBinding(db, request, userId, 'billok:owner-approval:v2');
+}
+
+export async function verifiedOwnerApproval(
+  db: Pick<PrismaClient, 'browserSession' | 'sessionSecurityCutover' | '$queryRaw'>,
+  request: Request | null | undefined,
+  userId: string,
+) {
+  const { account, binding } = await verifiedAccountBinding(db, request, 'billok:owner-approval:v2');
+  if (account.userId !== userId) throw new AppError('FORBIDDEN');
+  return { sessionHash: binding, account };
 }
 
 function validateBinding(sessionHash: string, secret: string) {
@@ -158,6 +151,7 @@ export async function beginOwnerPasskeyActionApproval(input: {
   db: PrismaClient;
   userId: string;
   sessionHash: string;
+  account: AccountSessionAuthority;
   bindingSecret: string;
   action: OwnerPasskeyAction;
   targetId?: string | null;
@@ -174,39 +168,44 @@ export async function beginOwnerPasskeyActionApproval(input: {
     throw new AppError('FORBIDDEN');
   const targetId = input.targetId ?? null;
   const bindingHash = validateBinding(input.sessionHash, input.bindingSecret);
-  const { keys } = await ownerStatus(input.db, input.userId);
-  const signers = allowedSigners(keys, input.action, targetId);
-  const rp = readBillokWebAuthnRelyingParty(input.env ?? process.env);
-  const options = await generateAuthenticationOptions({
-    rpID: rp.rpId,
-    userVerification: 'required',
-    timeout: WEBAUTHN_CHALLENGE_TTL_MS,
-    allowCredentials: signers.map((key) => ({
-      id: key.credentialId,
-      transports: key.transports as ('usb' | 'nfc' | 'ble' | 'internal' | 'hybrid')[],
-    })),
+  return input.db.$transaction(async (tx) => {
+    await lockOwnerApprovalSession(tx, input, isUpstreamApproval(input.action));
+    await tx.$queryRawUnsafe('SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE');
+    const { keys } = await ownerStatus(tx, input.userId);
+    const signers = allowedSigners(keys, input.action, targetId);
+    const rp = readBillokWebAuthnRelyingParty(input.env ?? process.env);
+    const options = await generateAuthenticationOptions({
+      rpID: rp.rpId,
+      userVerification: 'required',
+      timeout: WEBAUTHN_CHALLENGE_TTL_MS,
+      allowCredentials: signers.map((key) => ({
+        id: key.credentialId,
+        transports: key.transports as ('usb' | 'nfc' | 'ble' | 'internal' | 'hybrid')[],
+      })),
+    });
+    const now = input.now ?? new Date();
+    await tx.webAuthnChallenge.create({
+      data: {
+        purpose: 'OWNER_APPROVAL',
+        userId: input.userId,
+        ownerActionType: input.action,
+        targetCredentialRowId: isCredentialAction(input.action) ? targetId : null,
+        ...(!isCredentialAction(input.action) ? { ownerActionTargetId: targetId } : {}),
+        sessionBindingHash: input.sessionHash,
+        bindingHash,
+        challengeHash: digest(options.challenge),
+        expiresAt: new Date(now.getTime() + WEBAUTHN_CHALLENGE_TTL_MS),
+      },
+    });
+    return options;
   });
-  const now = input.now ?? new Date();
-  await input.db.webAuthnChallenge.create({
-    data: {
-      purpose: 'OWNER_APPROVAL',
-      userId: input.userId,
-      ownerActionType: input.action,
-      targetCredentialRowId: isCredentialAction(input.action) ? targetId : null,
-      ...(!isCredentialAction(input.action) ? { ownerActionTargetId: targetId } : {}),
-      sessionBindingHash: input.sessionHash,
-      bindingHash,
-      challengeHash: digest(options.challenge),
-      expiresAt: new Date(now.getTime() + WEBAUTHN_CHALLENGE_TTL_MS),
-    },
-  });
-  return options;
 }
 
 export async function finishOwnerPasskeyActionApproval(input: {
   db: PrismaClient;
   userId: string;
   sessionHash: string;
+  account: AccountSessionAuthority;
   resolveUpstreamSessionHash?: () => Promise<string>;
   bindingSecret: string;
   response: AuthenticationResponseJSON;
@@ -296,6 +295,7 @@ export async function finishOwnerPasskeyActionApproval(input: {
   const approvalToken = randomBytes(32).toString('base64url');
   await input.db.$transaction(async (tx) => {
     await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', input.userId);
+    await lockOwnerApprovalSession(tx, { ...input, sessionHash }, isUpstreamApproval(challenge.ownerActionType));
     // Lock the SINGLE owner identity while checking the signature and writing
     // the grant; a concurrent bootstrap/identity edit cannot interleave.
     await tx.$queryRawUnsafe('SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE');
@@ -327,6 +327,7 @@ export async function finishOwnerPasskeyActionApproval(input: {
     ) {
       throw new AppError('FORBIDDEN');
     }
+    const now = input.now ?? new Date();
     const consumed = await tx.webAuthnChallenge.updateMany({
       where: {
         id: challenge.id,
@@ -400,6 +401,7 @@ export async function consumeOwnerPasskeyActionProof(
   input: {
     userId: string;
     sessionHash: string;
+    account: AccountSessionAuthority;
     approvalToken: unknown;
     action: OwnerPasskeyAction;
     targetId?: string | null;
@@ -415,6 +417,8 @@ export async function consumeOwnerPasskeyActionProof(
   ) {
     throw new AppError('FORBIDDEN');
   }
+  await lockOwnerApprovalSession(tx, input, isUpstreamApproval(input.action));
+  await tx.$queryRawUnsafe('SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE');
   const now = input.now ?? new Date();
   const proof = await tx.ownerPasskeyActionProof.findUnique({
     where: { tokenHash: digest(input.approvalToken) },
@@ -435,8 +439,7 @@ export async function consumeOwnerPasskeyActionProof(
   // The caller already holds User FOR UPDATE. Lock OwnerBootstrap for the
   // remainder of this SAME transaction too, then re-read its current row,
   // user status, live keys and sessionSecurityVersion before spending the
-  // action + exact target + exact Auth.js-session-bound proof.
-  await tx.$queryRawUnsafe('SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE');
+  // action + exact target + exact logical browser-session-bound proof.
   const { user, keys } = await ownerStatus(tx, input.userId);
   if (
     user.sessionSecurityVersion !== proof.sessionSecurityVersion ||

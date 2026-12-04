@@ -40,11 +40,11 @@ const { authMock, ownerCheck, cookiesMock, fingerprint, proof, lock, writeAudit,
     };
   },
 );
-vi.mock('@/server/auth', () => ({ auth: authMock }));
+vi.mock('@/server/lib/verified-account-request', () => ({ verifiedAccountSession: authMock }));
 vi.mock('@/server/db', () => ({ db: { ...tx, $transaction: transaction } }));
 vi.mock('@/server/lib/owner-access', () => ({ requireOwner: ownerCheck }));
 vi.mock('@/server/lib/owner-passkey-action-approval', () => ({
-  ownerSessionFingerprint: fingerprint,
+  verifiedOwnerApproval: fingerprint,
   consumeOwnerPasskeyActionProof: proof,
 }));
 vi.mock('next/headers', () => ({ cookies: cookiesMock }));
@@ -66,7 +66,10 @@ beforeEach(() => {
   authMock.mockResolvedValue({ user: { id: 'owner', email: 'owner@mail.ru' } });
   ownerCheck.mockResolvedValue('owner');
   cookiesMock.mockResolvedValue({ get: vi.fn().mockReturnValue(undefined) });
-  fingerprint.mockReturnValue('a'.repeat(64));
+  fingerprint.mockReturnValue({
+    sessionHash: 'a'.repeat(64),
+    account: { id: '11111111-1111-4111-8111-111111111111', userId: 'owner', version: 2, keyThumbprint: 'a'.repeat(64) },
+  });
   proof.mockResolvedValue(undefined);
   lock.mockResolvedValue([{ id: 'owner' }]);
   writeAudit.mockResolvedValue({ id: 'audit-1' });
@@ -114,6 +117,12 @@ describe('Issue 6.12.4.5: each administrative JSON export needs an exact one-tim
       action: 'ADMIN_EXPORT',
       targetId: 'all-data:v1',
       sessionHash: 'a'.repeat(64),
+      account: {
+        id: '11111111-1111-4111-8111-111111111111',
+        userId: 'owner',
+        version: 2,
+        keyThumbprint: 'a'.repeat(64),
+      },
       approvalToken: token,
     });
     expect(proof.mock.invocationCallOrder[0]!).toBeLessThan(models.user!.findMany.mock.invocationCallOrder[0]!);

@@ -20,6 +20,24 @@ CONTAINER_ID = "c" * 64
 OLD = "2020-01-01T00:00:00Z"
 
 
+class OwnerTestOrderingTests(unittest.TestCase):
+    def test_owner_receipt_title_finishes_before_destructive_recovery(self):
+        workflow = (ROOT / ".github/workflows/billok-ci.yml").read_text(encoding="utf-8")
+        chromium = workflow.split("mcr.microsoft.com/playwright:v1.64.1-noble sh -ec '", 1)[1]
+        chromium = chromium.split("      - name: Clean up isolated browser test resources", 1)[0]
+        commands = chromium.split("node /work/node_modules/@playwright/test/cli.js test")
+        self.assertEqual(len(commands), 4)
+        self.assertIn("e2e/billok-mobile-authenticated.spec.ts", commands[1])
+        self.assertIn("e2e/billok-mobile-receipt-title.spec.ts", commands[2])
+        self.assertIn("e2e/billok-owner-passkey-recovery.spec.ts", commands[3])
+        self.assertEqual(chromium.count("e2e/billok-mobile-receipt-title.spec.ts"), 1)
+        for command in commands[1:]:
+            self.assertIn("--project=parallel --no-deps --workers=2 --retries=0", command)
+            self.assertNotIn("--grep", command)
+            self.assertNotIn("|| true", command)
+            self.assertNotIn(" &\n", command)
+
+
 class FakeDocker:
     def __init__(self):
         self.container = None

@@ -6,6 +6,8 @@ import {
 } from '@simplewebauthn/server';
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
 import { AppError } from './app-error';
+import { resolveAccountBrowserSession } from './account-browser-session';
+import { BROWSER_PROOF_UUID } from '@/lib/browser-proof-contract';
 import { normalizeAllowedRegistrationEmail } from './registration-email-domain';
 import { readBillokWebAuthnRelyingParty, WEBAUTHN_CHALLENGE_TTL_MS } from './webauthn-relying-party';
 import { revokeAccountAuthenticationStateInTransaction } from './revoke-account-auth';
@@ -20,7 +22,13 @@ export const EMAIL_CHANGE_TTL_MS = 30 * 60_000;
 const SECRET = /^[A-Za-z0-9_-]{43}$/u;
 export const emailChangeDigest = (value: string) =>
   createHash('sha256').update('billok:email-change:v1\0').update(value).digest('hex');
-export type EmailChangeSession = { userId: string; version: number; binding: string };
+export type EmailChangeSession = {
+  userId: string;
+  version: number;
+  binding: string;
+  browserSessionId: string;
+  keyThumbprint: string;
+};
 type Store = Prisma.TransactionClient;
 type Env = Record<string, string | undefined>;
 type Input = { db: PrismaClient; session: EmailChangeSession; now?: Date; env?: Env };
@@ -28,6 +36,15 @@ type Input = { db: PrismaClient; session: EmailChangeSession; now?: Date; env?: 
 async function account(tx: Store, session: EmailChangeSession) {
   // Same lock order as recovery, login and privileged actions.
   await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${session.userId} FOR UPDATE`;
+  if (!BROWSER_PROOF_UUID.test(session.browserSessionId) || !/^[a-f0-9]{64}$/u.test(session.keyThumbprint))
+    throw new AppError('FORBIDDEN');
+  await tx.$queryRaw`SELECT id FROM "BrowserSession" WHERE id = ${session.browserSessionId}::uuid FOR UPDATE`;
+  const live = await resolveAccountBrowserSession(tx, {
+    id: session.userId,
+    browserSessionId: session.browserSessionId,
+    sessionSecurityVersion: session.version,
+  });
+  if (live.keyThumbprint !== session.keyThumbprint) throw new AppError('FORBIDDEN');
   const owner = await tx.ownerBootstrap.findUnique({ where: { id: 1 }, select: { userId: true } });
   const user = await tx.user.findUnique({
     where: { id: session.userId },

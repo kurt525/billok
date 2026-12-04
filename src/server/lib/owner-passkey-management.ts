@@ -1,3 +1,4 @@
+import type { AccountSessionAuthority } from './account-session-binding';
 import type { PrismaClient } from '@/generated/prisma/client';
 import { AppError } from './app-error';
 import { consumeOwnerPasskeyActionProof } from './owner-passkey-action-approval';
@@ -25,6 +26,7 @@ export async function renameOwnerPasskey(input: {
   db: PrismaClient;
   userId: string;
   sessionHash: string;
+  account: AccountSessionAuthority;
   targetId: string;
   approvalToken: unknown;
   label: unknown;
@@ -32,7 +34,6 @@ export async function renameOwnerPasskey(input: {
 }): Promise<{ renamed: true; label: string }> {
   validateInput(input);
   const label = normalizeOwnerPasskeyLabel(input.label);
-  const now = input.now ?? new Date();
   return input.db.$transaction(async (tx) => {
     // Lock the user before consuming the one-time proof; recovery, revocation
     // and additional enrollment use the same lock order.
@@ -42,10 +43,11 @@ export async function renameOwnerPasskey(input: {
     await consumeOwnerPasskeyActionProof(tx, {
       userId: input.userId,
       sessionHash: input.sessionHash,
+      account: input.account,
       action: 'RENAME',
       targetId: input.targetId,
       approvalToken: input.approvalToken,
-      now,
+      ...(input.now ? { now: input.now } : {}),
     });
     const changed = await tx.passkeyCredential.updateMany({
       where: { id: input.targetId, userId: input.userId, revokedAt: null },
@@ -67,12 +69,12 @@ export async function revokeApprovedOwnerPasskey(input: {
   db: PrismaClient;
   userId: string;
   sessionHash: string;
+  account: AccountSessionAuthority;
   targetId: string;
   approvalToken: unknown;
   now?: Date;
 }): Promise<{ revoked: true; activeRemaining: number }> {
   validateInput(input);
-  const now = input.now ?? new Date();
   return input.db.$transaction(async (tx) => {
     await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', input.userId);
     const [target, activeCount] = await Promise.all([
@@ -84,11 +86,13 @@ export async function revokeApprovedOwnerPasskey(input: {
     await consumeOwnerPasskeyActionProof(tx, {
       userId: input.userId,
       sessionHash: input.sessionHash,
+      account: input.account,
       action: 'REVOKE',
       targetId: input.targetId,
       approvalToken: input.approvalToken,
-      now,
+      ...(input.now ? { now: input.now } : {}),
     });
+    const now = input.now ?? new Date();
     const revoked = await tx.passkeyCredential.updateMany({
       where: { id: input.targetId, userId: input.userId, revokedAt: null },
       data: { revokedAt: now },

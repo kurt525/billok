@@ -6,8 +6,12 @@ import { httpBatchLink, httpLink, splitLink } from '@trpc/client';
 import superjson from 'superjson';
 import { trpc } from '@/lib/trpc';
 import { localeHeaders } from '@/lib/locale-header';
+import { browserRequestKey } from '@/lib/browser-enrollment-client';
+import { guestRequestHeaders } from '@/lib/guest-request-headers';
 import { SessionProvider } from 'next-auth/react';
 import { ThemeProvider } from 'next-themes';
+import { BrowserViewBoundary } from '@/components/layout/browser-view-boundary';
+import { BrowserSecurityGate } from '@/components/layout/browser-security-gate';
 
 function getBaseUrl() {
   if (typeof window !== 'undefined') return '';
@@ -19,12 +23,26 @@ export function Providers({ children }: { children: React.ReactNode }) {
   const [trpcClient] = useState(() =>
     trpc.createClient({
       links: [
-        // Keep unbatched guest.claimItems for historical receipt clients.
-        // Current per-dish allocation uses guest.setReceiptItemParts with server idempotency.
+        // Guest selectors belong to one physical operation. Never mix
+        // different receipt identities in a client-generated tRPC batch.
         splitLink({
-          condition: (op) => op.path === 'guest.claimItems',
-          // The page's language, so errors come back in it (#266)
-          true: httpLink({ url: `${getBaseUrl()}/api/trpc`, transformer: superjson, headers: localeHeaders }),
+          condition: (op) => op.path.startsWith('guest.'),
+          true: httpLink({
+            url: `${getBaseUrl()}/api/trpc`,
+            transformer: superjson,
+            headers: async ({ op }) => {
+              if (
+                [
+                  'guest.joinSession',
+                  'guest.joinGuestSlot',
+                  'guest.createClaimSession',
+                  'guest.recoverCreatorSession',
+                ].includes(op.path)
+              )
+                await browserRequestKey();
+              return guestRequestHeaders(op.input);
+            },
+          }),
           false: httpBatchLink({ url: `${getBaseUrl()}/api/trpc`, transformer: superjson, headers: localeHeaders }),
         }),
       ],
@@ -35,7 +53,11 @@ export function Providers({ children }: { children: React.ReactNode }) {
     <trpc.Provider client={trpcClient} queryClient={queryClient}>
       <QueryClientProvider client={queryClient}>
         <ThemeProvider attribute="class" defaultTheme="system" enableSystem>
-          <SessionProvider>{children}</SessionProvider>
+          <BrowserSecurityGate>
+            <SessionProvider>
+              <BrowserViewBoundary>{children}</BrowserViewBoundary>
+            </SessionProvider>
+          </BrowserSecurityGate>
         </ThemeProvider>
       </QueryClientProvider>
     </trpc.Provider>

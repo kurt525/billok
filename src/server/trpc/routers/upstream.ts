@@ -36,14 +36,14 @@ import {
 import { cryptoEnabled } from '@/server/lib/upstream-crypto-client';
 import { readActiveGeneration } from '@/server/lib/upstream-generation';
 import { withGenerationLease } from '@/server/lib/upstream-generation-lease';
-import { upstreamSessionFingerprint } from '@/server/lib/upstream-session-binding';
+import { verifiedUpstreamActor } from '@/server/lib/upstream-session-binding';
 import type { PrismaClient } from '@/generated/prisma/client';
 import { checkRateLimit } from '@/server/lib/rate-limit';
 
-async function cryptoActor(ctx: { db: PrismaClient; user: { id: string }; headers: Headers }, rate = true) {
+async function cryptoActor(ctx: { db: PrismaClient; user: { id: string }; request: Request | null }, rate = true) {
   if (rate && !checkRateLimit('upstream-crypto:' + ctx.user.id, 8, 2000).allowed)
     throw new AppError('TOO_MANY_REQUESTS');
-  return { ownerId: ctx.user.id, sessionHash: await upstreamSessionFingerprint(ctx.db, ctx.headers, ctx.user.id) };
+  return verifiedUpstreamActor(ctx.db, ctx.request, ctx.user.id);
 }
 const operationId = z.string().regex(/^[a-f0-9]{32}$/u);
 const proof = z.string().regex(/^[A-Za-z0-9_-]{43}$/u);

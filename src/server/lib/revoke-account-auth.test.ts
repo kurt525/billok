@@ -11,6 +11,7 @@ function fixture(count = 1) {
     ownerPasskeyActionProof: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
     passkeyRecoveryRequest: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
     session: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+    browserSession: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
   };
   const db = {
     $transaction: vi.fn(async (fn: (transaction: unknown) => Promise<unknown>) => fn(tx)),
@@ -30,6 +31,10 @@ describe('Issue #1 6.8.1.1 — internal account recovery revocation', () => {
     for (const action of [tx.webAuthnChallenge.deleteMany, tx.passkeyLoginTicket.deleteMany, tx.session.deleteMany]) {
       expect(action).toHaveBeenCalledWith({ where: { userId: 'user-1' } });
     }
+    expect(tx.browserSession.updateMany).toHaveBeenCalledWith({
+      where: { userId: 'user-1', kind: 'ACCOUNT', revokedAt: null },
+      data: { revokedAt: expect.any(Date) },
+    });
     expect(tx.ownerPasskeyActionProof.deleteMany).toHaveBeenCalledWith({
       where: { userId: 'user-1', consumedAt: null },
     });

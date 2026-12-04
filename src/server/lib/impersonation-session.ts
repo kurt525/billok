@@ -1,9 +1,11 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { getToken } from 'next-auth/jwt';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import type { PrismaClient } from '@/generated/prisma/client';
+import { accountSessionBinding } from './account-session-binding';
 import { verifyAndParse } from './signed-cookie';
+import { requireOwner } from './owner-access';
+import { isAllowedRegistrationEmailDomain } from './registration-email-domain';
 
-// Issue 6.12.3: each verified Passkey login has its own private JWT nonce.
-// Neither a new login by the same owner nor a stale signed cookie may reuse it.
+// Signed mode cookie remains bound to one verified logical login.
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const IMPERSONATION_MAX_AGE_MS = 60 * 60_000;
 
@@ -27,33 +29,18 @@ export function issueAuthSessionNonce(): string {
   return randomBytes(32).toString('base64url');
 }
 
-/** Only a server-verified Auth.js JWT (not body/header claims) proves this Passkey session. */
-export async function currentImpersonationSessionBinding(request: Request, userId: string): Promise<string | null> {
-  const secret = process.env.AUTH_SECRET ?? process.env.NEXTAUTH_SECRET;
-  if (!secret || secret.length < 32 || !userId) return null;
-  const rawCookie = request.headers.get('cookie') ?? '';
-  // Explicitly refuse ambiguous regular+Secure cookie combinations. Auth.js
-  // chunked cookies are supported by getToken after selecting the proper name.
-  const secure = /(?:^|;\s*)__Secure-authjs\.session-token(?:\.\d+)?=/.test(rawCookie);
-  const regular = /(?:^|;\s*)authjs\.session-token(?:\.\d+)?=/.test(rawCookie);
-  if (secure === regular) return null;
+// No transferable cookie can establish the mode binding independently
+// of the physical signed HTTP request and the live account session.
+export async function currentImpersonationSessionBinding(
+  db: Pick<PrismaClient, 'browserSession' | 'sessionSecurityCutover' | '$queryRaw'>,
+  request: Request,
+  userId: string,
+): Promise<string | null> {
   try {
-    const token = await getToken({
-      req: request,
-      secret,
-      cookieName: secure ? '__Secure-authjs.session-token' : 'authjs.session-token',
-    });
-    if (
-      token?.id !== userId ||
-      token.sessionSecurityValid !== true ||
-      !canonicalNonce(token.impersonationSessionNonce)
-    ) {
-      return null;
-    }
-    return createHmac('sha256', secret)
-      .update('billok:impersonation-session:v1:')
-      .update(token.impersonationSessionNonce)
-      .digest('base64url');
+    return Buffer.from(
+      await accountSessionBinding(db, request, userId, 'billok:impersonation-session:v2'),
+      'hex',
+    ).toString('base64url');
   } catch {
     return null;
   }
@@ -89,4 +76,52 @@ export function verifiedImpersonationSession(
   const current = Buffer.from(sessionBinding, 'base64url');
   if (!timingSafeEqual(saved, current)) return null;
   return data as unknown as ImpersonationSession;
+}
+
+// Interpret the exact physical request, including an empty or ambiguous
+// cookie as a restrictive marker. Never infer mode from an unrelated
+// framework cookie context. Next encodes cookie values with encodeURIComponent.
+export function readImpersonationCookie(headers: Headers): { value: string | null } | null {
+  let result: { value: string | null } | null = null;
+  for (const segment of (headers.get('cookie') ?? '').split(';')) {
+    const equal = segment.indexOf('=');
+    const name = (equal < 0 ? segment : segment.slice(0, equal)).trim();
+    if (name !== 'sharetab-impersonate') continue;
+    if (result) return { value: null };
+    const raw = equal < 0 ? '' : segment.slice(equal + 1).trim();
+    try {
+      result = { value: raw && raw.length <= 4096 ? decodeURIComponent(raw) : null };
+    } catch {
+      result = { value: null };
+    }
+  }
+  return result;
+}
+
+// A valid signed mode is not a permanent entitlement to a target. Always
+// resolve the current owner and target, and use current display data.
+export async function resolveLiveImpersonation(
+  db: Pick<PrismaClient, 'ownerBootstrap' | 'user'>,
+  mode: ImpersonationSession,
+): Promise<ImpersonationSession | null> {
+  try {
+    await requireOwner(db, mode.adminId);
+    const target = await db.user.findUnique({
+      where: { id: mode.targetId },
+      select: { id: true, name: true, email: true, emailVerified: true, suspendedAt: true, isPlaceholder: true },
+    });
+    if (
+      !target ||
+      target.id !== mode.targetId ||
+      !target.emailVerified ||
+      target.suspendedAt ||
+      target.isPlaceholder ||
+      !isAllowedRegistrationEmailDomain(target.email) ||
+      target.email !== mode.targetEmail
+    )
+      return null;
+    return { ...mode, targetName: target.name, targetEmail: target.email };
+  } catch {
+    return null;
+  }
 }

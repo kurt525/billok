@@ -55,6 +55,16 @@ describe('deleteExpiredSplits', () => {
     expect(tx.receipt.deleteMany).not.toHaveBeenCalled();
   });
 
+  test('rejects a revoked caller before selecting or deleting records', async () => {
+    const { tx, db } = fakeDb();
+    const guard = vi.fn().mockRejectedValue(Error('revoked'));
+    const { deleteExpiredSplits } = await import('./receipt-cleanup');
+    await expect(deleteExpiredSplits(db as never, 500, guard)).rejects.toThrow('revoked');
+    expect(guard).toHaveBeenCalledWith(tx);
+    expect(tx.guestSplit.findMany).not.toHaveBeenCalled();
+    expect(tx.guestSplit.deleteMany).not.toHaveBeenCalled();
+  });
+
   test('with nothing expired, deletes nothing', async () => {
     const { tx, db } = fakeDb();
     tx.guestSplit.findMany.mockResolvedValue([]);
@@ -133,6 +143,20 @@ describe('unused receipts', () => {
 
     expect(await deleteUnusedReceipts(db as never, 500)).toBe(1);
     expect(db.$transaction).toHaveBeenCalledTimes(3);
+    expect(tx.receipt.deleteMany).toHaveBeenCalledTimes(1);
+  });
+
+  test('checks authority in every batch, and stops after the first committed batch on revocation', async () => {
+    const { tx, db } = fakeDb([[{ id: 'r1' }], [{ id: 'r2' }]]);
+    tx.receipt.findMany.mockResolvedValue([{ id: 'r1' }]);
+    const guard = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('revoked'));
+    const committed = vi.fn();
+    const { deleteUnusedReceipts } = await import('./receipt-cleanup');
+    await expect(deleteUnusedReceipts(db as never, 500, guard, committed)).rejects.toThrow('revoked');
+    expect(guard).toHaveBeenCalledTimes(2);
+    expect(guard).toHaveBeenCalledWith(tx);
+    expect(committed).toHaveBeenCalledTimes(1);
+    expect(committed).toHaveBeenCalledWith(1);
     expect(tx.receipt.deleteMany).toHaveBeenCalledTimes(1);
   });
 

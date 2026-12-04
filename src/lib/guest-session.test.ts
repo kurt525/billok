@@ -3,15 +3,20 @@ import {
   CLAIM_POLL_MS,
   CLAIM_POLL_RETRY_MS,
   canAdoptAnswer,
+  sameStoredClaimIdentity,
   canStoreClaimIdentity,
   claimPollInterval,
   claimLivePollInterval,
   isGuestSessionToken,
+  getStoredClaimIdentity,
+  setStoredClaimIdentity,
+  claimStorageKey,
   normalizeGuestName,
   hasDuplicateGuestNames,
   isSessionLost,
   joinKeyFor,
   needsMembershipCheck,
+  claimNameFromFreshSnapshot,
   newRequestKey,
   personalLinkHash,
   readPersonalLinkToken,
@@ -363,5 +368,71 @@ describe('canStoreClaimIdentity', () => {
 
   test('is false on the server', () => {
     expect(canStoreClaimIdentity()).toBe(false);
+  });
+});
+
+describe('V2 guest selector storage', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  test('discards legacy bearer and refuses to persist link secrets or extra fields', () => {
+    const items = new Map<string, string>();
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (key: string) => items.get(key) ?? null,
+        setItem: (key: string, value: string) => items.set(key, value),
+        removeItem: (key: string) => items.delete(key),
+      },
+    });
+    const key = claimStorageKey('qa');
+    items.set(key, JSON.stringify({ name: 'QA', personToken: TOKEN }));
+    expect(getStoredClaimIdentity('qa')).toBeNull();
+    expect(items.has(key)).toBe(false);
+    setStoredClaimIdentity('qa', { name: 'QA', personToken: TOKEN });
+    expect(items.has(key)).toBe(false);
+    setStoredClaimIdentity('qa', { name: 'QA', personToken: OTHER });
+    expect(getStoredClaimIdentity('qa')).toEqual({ name: 'QA', personToken: OTHER });
+    expect(items.get(key)).not.toContain(TOKEN);
+    expect(() => personalLinkHash(OTHER)).toThrow('INVALID_PERSONAL_LINK');
+    expect(readPersonalLinkToken('#me=' + OTHER)).toBeNull();
+  });
+});
+
+describe('TASK-BILLOK-021 personal-link confirmation snapshot', () => {
+  test('requires renewed consent when the displayed identity changes before confirmation', () => {
+    const displayed = { name: 'Guest A', personToken: OTHER };
+    expect(sameStoredClaimIdentity(displayed, { ...displayed })).toBe(true);
+    expect(sameStoredClaimIdentity(displayed, { name: 'Guest B', personToken: THIRD })).toBe(false);
+    expect(sameStoredClaimIdentity(displayed, { ...displayed, name: 'renamed' })).toBe(false);
+    expect(sameStoredClaimIdentity(null, displayed)).toBe(false);
+    expect(sameStoredClaimIdentity(displayed, null)).toBe(false);
+    expect(sameStoredClaimIdentity(null, null)).toBe(true);
+  });
+});
+
+describe('TASK-BILLOK-021 names are reconciled only from fresh joined snapshots', () => {
+  const identity = { personId: THIRD, personToken: OTHER };
+  const input = {
+    identity,
+    stored: { name: 'Анна', personToken: OTHER },
+    person: { id: THIRD, name: 'Анна П.', hasJoined: true },
+    adoptedAt: 100,
+    loadedAt: 101,
+  };
+  test('an old cached placeholder cannot replace the newly joined name', () => {
+    expect(
+      claimNameFromFreshSnapshot({
+        ...input,
+        person: { ...input.person, name: 'Гость 1', hasJoined: false },
+        loadedAt: 99,
+      }),
+    ).toBeNull();
+    expect(claimNameFromFreshSnapshot({ ...input, loadedAt: 100 })).toBeNull();
+    expect(claimNameFromFreshSnapshot({ ...input, person: { ...input.person, hasJoined: false } })).toBeNull();
+  });
+  test('fresh authorized identity can receive a real later rename', () => {
+    expect(claimNameFromFreshSnapshot(input)).toBe('Анна П.');
+    expect(claimNameFromFreshSnapshot({ ...input, stored: { ...input.stored, personToken: THIRD } })).toBeNull();
+    expect(claimNameFromFreshSnapshot({ ...input, person: { ...input.person, id: OTHER } })).toBeNull();
+    expect(claimNameFromFreshSnapshot({ ...input, stored: null })).toBeNull();
+    expect(claimNameFromFreshSnapshot({ ...input, person: { ...input.person, name: 'Анна' } })).toBeNull();
   });
 });

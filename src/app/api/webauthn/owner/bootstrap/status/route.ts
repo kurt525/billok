@@ -1,10 +1,10 @@
-import { auth } from '@/server/auth';
+import { verifiedAccountSession } from '@/server/lib/verified-account-request';
 import { db } from '@/server/db';
 import { NextResponse } from 'next/server';
 import { OWNER_BOOTSTRAP_SINGLETON_ID } from '@/server/lib/owner-bootstrap';
 
-export async function GET() {
-  const session = await auth();
+export async function GET(request: Request) {
+  const session = await verifiedAccountSession(db, request);
   if (!session?.user?.id) return new Response(null, { status: 401 });
   const owner = await db.ownerBootstrap.findUnique({
     where: { id: OWNER_BOOTSTRAP_SINGLETON_ID },

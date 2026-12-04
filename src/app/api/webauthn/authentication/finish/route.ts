@@ -1,3 +1,4 @@
+import { verifyBrowserEnrollmentRequest } from '@/server/lib/browser-enrollment';
 import { NextResponse } from 'next/server';
 import type { AuthenticationResponseJSON } from '@simplewebauthn/server';
 import { db } from '@/server/db';
@@ -22,10 +23,9 @@ export async function POST(request: Request) {
   const bindingSecret = binding?.slice(WEBAUTHN_LOGIN_BINDING_COOKIE.length + 1);
   if (!bindingSecret) return rejected();
   try {
-    const body = await request.text();
-    if (body.length > 24_576) return rejected();
-    const response = JSON.parse(body) as AuthenticationResponseJSON;
-    const result = await finishPasskeyLogin({ db, bindingSecret, response });
+    const { enrollment, body } = await verifyBrowserEnrollmentRequest(db, request);
+    const response = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body)) as AuthenticationResponseJSON;
+    const result = await finishPasskeyLogin({ db, bindingSecret, response, enrollment });
     const ok = NextResponse.json(result);
     ok.cookies.set(WEBAUTHN_LOGIN_BINDING_COOKIE, '', {
       path: '/api/webauthn/authentication',

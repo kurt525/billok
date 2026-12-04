@@ -1,3 +1,4 @@
+import type { AccountSessionAuthority } from './account-session-binding';
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
 import { AppError } from './app-error';
 import { requireOwner } from './owner-access';
@@ -94,12 +95,12 @@ export async function changeRegisteredUserSuspension(input: {
   userId: string;
   suspend: boolean;
   sessionHash: string;
+  account: AccountSessionAuthority;
   approvalToken: string;
   now?: Date;
 }): Promise<{ suspended: boolean; userId: string }> {
   if (!input.ownerId || !input.userId || input.userId === input.ownerId || !input.approvalToken || !input.sessionHash)
     throw new AppError('FORBIDDEN');
-  const now = input.now ?? new Date();
   return input.db.$transaction(async (tx) => {
     // Serialize owner privilege/proof checks and target mutations. All paths
     // lock owner first, target second, to avoid opposite-order deadlocks.
@@ -136,9 +137,11 @@ export async function changeRegisteredUserSuspension(input: {
       action: input.suspend ? 'USER_SUSPEND' : 'USER_UNSUSPEND',
       targetId: input.userId,
       sessionHash: input.sessionHash,
+      account: input.account,
       approvalToken: input.approvalToken,
-      now,
+      ...(input.now ? { now: input.now } : {}),
     });
+    const now = input.now ?? new Date();
     const result = await tx.user.updateMany({
       where: {
         id: input.userId,

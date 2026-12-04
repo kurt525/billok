@@ -6,7 +6,7 @@ import type {
   PublicKeyCredentialCreationOptionsJSON,
   PublicKeyCredentialRequestOptionsJSON,
 } from '@simplewebauthn/browser';
-import { signIn } from 'next-auth/react';
+import { postBrowserEnrollmentJson, signInWithBrowserProof } from '@/lib/browser-enrollment-client';
 import { useSearchParams } from 'next/navigation';
 import { KeyRound, ShieldCheck } from 'lucide-react';
 import { Link } from '@/i18n/navigation';
@@ -82,18 +82,16 @@ function OwnerSetup() {
 
   function loginWithFirst() {
     void run(async () => {
-      const start = await postJson<{ options: PublicKeyCredentialRequestOptionsJSON }>(
+      const start = await postBrowserEnrollmentJson<{ options: PublicKeyCredentialRequestOptionsJSON }>(
         '/api/webauthn/authentication/start',
         {},
       );
       const assertion = await startAuthentication({ optionsJSON: start.options });
-      const proof = await postJson<{ loginTicket: string }>('/api/webauthn/authentication/finish', assertion);
-      const session = await signIn('passkey', {
-        ticket: proof.loginTicket,
-        redirect: false,
-        callbackUrl: '/setup-owner',
-      });
-      if (session?.error) throw new Error('Не удалось завершить вход. Повторите попытку.');
+      const proof = await postBrowserEnrollmentJson<{ loginTicket: string }>(
+        '/api/webauthn/authentication/finish',
+        assertion,
+      );
+      await signInWithBrowserProof(proof.loginTicket, '/setup-owner');
       const status = await fetch('/api/webauthn/owner/bootstrap/status', {
         credentials: 'same-origin',
         cache: 'no-store',

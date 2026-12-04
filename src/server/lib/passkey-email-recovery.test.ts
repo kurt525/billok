@@ -116,6 +116,7 @@ function fixture() {
     ownerPasskeyActionProof: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
     passkeyLoginTicket: { deleteMany: vi.fn().mockResolvedValue({ count: 2 }) },
     session: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+    browserSession: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
     adminAuditLog: { create: vi.fn().mockResolvedValue({ id: 'audit' }) },
     $queryRawUnsafe: vi.fn().mockResolvedValue([{ id: account.id }]),
     $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) => callback(db)),

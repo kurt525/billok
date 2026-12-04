@@ -8,9 +8,10 @@ import { writeFileSync } from 'node:fs';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../src/generated/prisma/client';
 import { assertDisposableQaDatabase } from '../scripts/qa-fixture-database';
+import { initializeFreshQaSessionSecurity } from '../scripts/qa-fresh-session-security';
 import { hashEmailVerificationToken } from '../src/server/lib/email-verification-token';
 import { SYSTEM_INVITE_TTL_MS } from '../src/server/lib/system-invite-lifetime';
-import { ACTUAL_RECEIPTS_PASSKEY_RESERVE } from './qa-passkey-reserve';
+import { EXTRA_MOBILE_PASSKEY_RESERVE } from './qa-passkey-reserve';
 import { decisionCardId } from '../src/server/lib/upstream-review-decisions';
 
 async function main() {
@@ -25,6 +26,7 @@ async function main() {
   if (!passkeyFile) throw new Error('Disposable passkey fixture file is required');
 
   try {
+    await initializeFreshQaSessionSecurity(db, process.env);
     await db.systemSetting.upsert({
       where: { key: 'registrationMode' },
       update: { value: 'invite-only' },
@@ -66,9 +68,9 @@ async function main() {
       }
     > = {};
     for (const [alias, email, count] of [
-      ['alice', 'alice@qa.billok.ru', 150 + ACTUAL_RECEIPTS_PASSKEY_RESERVE],
-      ['bob', 'bob@qa.billok.ru', 70 + ACTUAL_RECEIPTS_PASSKEY_RESERVE],
-      ['charlie', 'charlie@qa.billok.ru', 40 + ACTUAL_RECEIPTS_PASSKEY_RESERVE],
+      ['alice', 'alice@qa.billok.ru', 150 + EXTRA_MOBILE_PASSKEY_RESERVE],
+      ['bob', 'bob@qa.billok.ru', 70 + EXTRA_MOBILE_PASSKEY_RESERVE],
+      ['charlie', 'charlie@qa.billok.ru', 40 + EXTRA_MOBILE_PASSKEY_RESERVE],
       ['recovery', 'recovery@mail.ru', 1],
       ['owner-qa', 'owner-qa@mail.ru', 3],
       ['login-probe', 'login-probe@mail.ru', 1],

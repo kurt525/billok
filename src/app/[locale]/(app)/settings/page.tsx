@@ -9,7 +9,8 @@ import {
   type PublicKeyCredentialRequestOptionsJSON,
 } from '@simplewebauthn/browser';
 import { cn } from '@/lib/utils';
-import { signOut, useSession } from 'next-auth/react';
+import { getSession, signOut, useSession } from 'next-auth/react';
+import { normalizedViewScope, viewScopeChanged } from '@/lib/browser-view-lifecycle';
 import { useTranslations } from 'next-intl';
 import { useRouter } from '@/i18n/navigation';
 import { trpc } from '@/lib/trpc';
@@ -39,7 +40,8 @@ function ProfileForm({
 }) {
   const t = useTranslations('settings');
   const tc = useTranslations('common');
-  const { update } = useSession();
+  const { data: session } = useSession();
+  const utils = trpc.useUtils();
   const router = useRouter();
   const [name, setName] = useState(initialName);
   const [sbpPhone, setSbpPhone] = useState(initialSbpPhone);
@@ -55,9 +57,18 @@ function ProfileForm({
       : matchingSbpBanks;
 
   const updateProfile = trpc.auth.updateProfile.useMutation({
-    onSuccess: async () => {
+    onSuccess: async (saved) => {
+      // SessionProvider.update() switches the status to loading and the
+      // protected view boundary deliberately unmounts private children.
+      // Refresh from the real signed session endpoint without that temporary
+      // transition; the broadcast also revalidates the provider/other tabs.
+      const current = await getSession();
+      if (!current || viewScopeChanged(normalizedViewScope(session), normalizedViewScope(current))) {
+        window.location.reload();
+        return;
+      }
+      utils.auth.getProfile.setData(undefined, saved);
       setPhoneRejected(null);
-      await update();
       router.refresh();
     },
   });

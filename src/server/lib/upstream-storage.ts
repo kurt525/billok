@@ -1,3 +1,5 @@
+import { lockUpstreamSessionActor } from './upstream-session-binding';
+import type { AccountSessionAuthority } from './account-session-binding';
 import { createHash } from 'node:crypto';
 import { redeemUpstreamImportApproval, type VerifiedImportBinding } from './upstream-import-approval';
 import type {
@@ -733,6 +735,7 @@ async function persistValidatedAnalysis(
 export type VerifiedAnalysisCommit = {
   ownerId: string;
   sessionHash: string;
+  account: AccountSessionAuthority;
   approvalToken: string;
   binding: VerifiedImportBinding;
   verifiedJson: Uint8Array;
@@ -760,6 +763,7 @@ export async function commitVerifiedUpstreamAnalysisInTransaction(tx: Store, inp
   await redeemUpstreamImportApproval(tx, {
     ownerId: input.ownerId,
     sessionHash: input.sessionHash,
+    account: input.account,
     token: input.approvalToken,
     binding,
   });
@@ -786,6 +790,7 @@ export async function commitVerifiedUpstreamAnalysisInTransaction(tx: Store, inp
 export async function commitVerifiedUpstreamAnalysis(db: PrismaClient, input: VerifiedAnalysisCommit) {
   return db.$transaction(
     async (tx) => {
+      await lockUpstreamSessionActor(tx, input);
       await lockUpdatesOwner(tx, input.ownerId);
       return commitVerifiedUpstreamAnalysisInTransaction(tx, input);
     },

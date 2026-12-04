@@ -92,10 +92,10 @@ test('invited mobile signup waits for email confirmation without automatic sign-
   let credentialsSignIns = 0;
 
   page.on('request', (request) => {
-    if (request.url().includes('/api/auth/callback/credentials')) credentialsSignIns++;
+    if (/\/api\/auth\/callback\//.test(new URL(request.url()).pathname)) credentialsSignIns++;
   });
 
-  await page.route('**/api/trpc/auth.getRegistrationMode*', async (route) => {
+  await page.context().route('**/api/trpc/auth.getRegistrationMode*', async (route) => {
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -103,7 +103,7 @@ test('invited mobile signup waits for email confirmation without automatic sign-
     });
   });
 
-  await page.route('**/api/trpc/auth.register*', async (route) => {
+  await page.context().route('**/api/trpc/auth.register*', async (route) => {
     registrations++;
     expect(route.request().method()).toBe('POST');
     await route.fulfill({
@@ -145,7 +145,7 @@ test('invited mobile signup waits for email confirmation without automatic sign-
   }
 
   let resendRequests = 0;
-  await page.route('**/api/trpc/auth.resendRegistrationVerification*', async (route) => {
+  await page.context().route('**/api/trpc/auth.resendRegistrationVerification*', async (route) => {
     resendRequests++;
     expect(route.request().method()).toBe('POST');
     await route.fulfill({
@@ -287,7 +287,8 @@ test('registration email link needs a tap and never retries a rejected Passkey s
 
 test('Russian login is canonical and removed foreign locale URLs cannot bypass authentication', async ({ page }) => {
   await page.goto('/', { waitUntil: 'domcontentloaded' });
-  await expect(page).toHaveURL(/\/login$/);
+  await expect(page).toHaveURL(/\/login\?callbackUrl=/);
+  expect(new URL(page.url()).searchParams.get('callbackUrl')).toBe('/dashboard');
   await page.goto('/en/login', { waitUntil: 'domcontentloaded' });
   await expect(page).toHaveURL(/\/login\?callbackUrl=/);
   expect(new URL(page.url()).searchParams.get('callbackUrl')).toBe('/en/login');
@@ -315,7 +316,7 @@ test('mobile confirmation recovery handles concurrent taps and network errors at
     await route.abort();
   });
   const resendPattern = '**/api/trpc/auth.resendRegistrationVerification*';
-  await page.route(resendPattern, async (route) => {
+  await page.context().route(resendPattern, async (route) => {
     requestCount++;
     expect(route.request().method()).toBe('POST');
     await deliveryGate;
@@ -335,7 +336,7 @@ test('mobile confirmation recovery handles concurrent taps and network errors at
   await submit.click();
   await expect(form.getByRole('button', { name: 'Отправляем запрос…' })).toBeDisabled();
   await email.press('Enter');
-  expect(requestCount).toBe(1);
+  await expect.poll(() => requestCount).toBe(1);
 
   releaseDelivery();
   await expect(form.getByRole('status')).toContainText('Если для этого адреса доступно подтверждение');
@@ -345,8 +346,8 @@ test('mobile confirmation recovery handles concurrent taps and network errors at
 
   // A failed connection is distinct from a generic success acknowledgement,
   // and does not reveal whether the address is registered.
-  await page.unroute(resendPattern);
-  await page.route(resendPattern, async (route) => {
+  await page.context().unroute(resendPattern);
+  await page.context().route(resendPattern, async (route) => {
     requestCount++;
     await route.abort('failed');
   });
@@ -458,14 +459,14 @@ test.describe('Keyboard-sized BillOK login on six mobile widths', () => {
 test('invite-only form fits keyboard-sized viewport at six widths', async ({ page }) => {
   test.setTimeout(170_000);
   let registrations = 0;
-  await page.route('**/api/trpc/auth.getRegistrationMode*', (route) =>
+  await page.context().route('**/api/trpc/auth.getRegistrationMode*', (route) =>
     route.fulfill({
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify([{ result: { data: { json: { mode: 'invite-only' } } } }]),
     }),
   );
-  await page.route('**/api/trpc/auth.register*', async (route) => {
+  await page.context().route('**/api/trpc/auth.register*', async (route) => {
     registrations++;
     await route.abort();
   });

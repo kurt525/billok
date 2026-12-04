@@ -5,7 +5,7 @@ const { authMock, cookieMock, bootstrapMock, userMock } = vi.hoisted(() => ({
   bootstrapMock: vi.fn(),
   userMock: vi.fn(),
 }));
-vi.mock('@/server/auth', () => ({ auth: authMock }));
+vi.mock('@/server/lib/verified-page-session', () => ({ verifiedPageSession: authMock }));
 vi.mock('@/server/db', () => ({
   db: {
     ownerBootstrap: { findUnique: bootstrapMock },

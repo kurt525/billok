@@ -399,6 +399,13 @@ jobs:
                 --project=parallel --no-deps --workers=2 --retries=0 \
                 --reporter=line --output=/tmp/billok-mobile-playwright-admin
 
+              # Receipt rename uses the original owner keys. Complete it before
+              # the destructive owner recovery changes the singleton credentials.
+              node /work/node_modules/@playwright/test/cli.js test \
+                e2e/billok-mobile-receipt-title.spec.ts \
+                --project=parallel --no-deps --workers=2 --retries=0 \
+                --reporter=line --output=/tmp/billok-mobile-playwright-receipt-title
+
               node /work/node_modules/@playwright/test/cli.js test \
                 e2e/billok-passkey-smoke.spec.ts \
                 e2e/billok-passkey-login-security.spec.ts \
@@ -421,7 +428,6 @@ jobs:
                 e2e/confirm-dialogs-final.spec.ts \
                 e2e/billok-mobile-guest-split.spec.ts \
                 e2e/billok-mobile-actual-receipts.spec.ts \
-                e2e/billok-mobile-receipt-title.spec.ts \
                 --project=parallel --no-deps --workers=2 --retries=0 \
                 --reporter=line --output=/tmp/billok-mobile-playwright-results
             '

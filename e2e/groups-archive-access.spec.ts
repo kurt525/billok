@@ -1,14 +1,9 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { authedPasskeyContext } from './passkey-auth';
+import { authedPasskeyContext, loginWithQaZeroCounter } from './passkey-auth';
 import { trpcMutation, trpcQuery, trpcResult } from './helpers';
 
 async function signedPage(page: Page, email: string) {
-  const api = await authedPasskeyContext(email);
-  try {
-    await page.context().addCookies((await api.storageState()).cookies);
-  } finally {
-    await api.dispose();
-  }
+  await loginWithQaZeroCounter(page, email);
 }
 
 async function newGroup(owner: APIRequestContext) {

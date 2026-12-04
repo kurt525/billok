@@ -1,18 +1,14 @@
+import { browserAccountMutation, browserAccountQuery } from './browser-account-api';
 import { expect, test, type Page } from '@playwright/test';
-import { authedPasskeyContext } from './passkey-auth';
-import { trpcMutation, trpcQuery, trpcResult } from './helpers';
+import { loginWithQaZeroCounter } from './passkey-auth';
+import { trpcResult } from './helpers';
 
 // Uses signed, isolated QA WebAuthn credentials.
 async function signIn(page: Page) {
-  const api = await authedPasskeyContext('bob@qa.billok.ru');
-  try {
-    await page.context().addCookies((await api.storageState()).cookies);
-  } finally {
-    await api.dispose();
-  }
+  await loginWithQaZeroCounter(page, 'bob@qa.billok.ru');
 }
 async function createGroup(page: Page, name: string) {
-  const response = await trpcMutation(page.request, 'groups.create', { name: name + Date.now() });
+  const response = await browserAccountMutation(page, 'groups.create', { name: name + Date.now() });
   const body = await response.json();
   expect(response.ok(), JSON.stringify(body)).toBe(true);
   const id = body.result?.data?.json?.id as string;
@@ -20,12 +16,12 @@ async function createGroup(page: Page, name: string) {
   return id;
 }
 async function manualReceipt(page: Page, groupId: string) {
-  const created = await trpcMutation(page.request, 'receipts.createManual', { groupId });
+  const created = await browserAccountMutation(page, 'receipts.createManual', { groupId });
   const body = await created.json();
   expect(created.ok(), JSON.stringify(body)).toBe(true);
   const receiptId = body.result?.data?.json?.receiptId as string;
   expect(receiptId).toBeTruthy();
-  const item = await trpcMutation(page.request, 'receipts.addItem', {
+  const item = await browserAccountMutation(page, 'receipts.addItem', {
     receiptId,
     name: 'Салат',
     quantity: 1,
@@ -73,7 +69,7 @@ test('9.3: manual pending receipt survives cancellation and is deleted after con
   const native = browserDialogs(page);
   const groupId = await createGroup(page, 'Диалог чека ');
   const receiptId = await manualReceipt(page, groupId);
-  const saved = await trpcMutation(page.request, 'receipts.saveForLater', { groupId, receiptId });
+  const saved = await browserAccountMutation(page, 'receipts.saveForLater', { groupId, receiptId });
   expect(saved.ok(), await saved.text()).toBe(true);
   await page.goto('/groups/' + groupId);
   const trigger = page.getByRole('button', { name: 'Удалить чек' });
@@ -83,12 +79,12 @@ test('9.3: manual pending receipt survives cancellation and is deleted after con
   await expect(dialog).toBeVisible();
   await dialog.getByRole('button', { name: 'Отмена' }).click();
   await expect(trigger).toBeVisible();
-  const before = await trpcResult(await trpcQuery(page.request, 'receipts.listPending', { groupId }));
+  const before = await trpcResult(await browserAccountQuery(page, 'receipts.listPending', { groupId }));
   expect((before as { id: string }[]).some((r) => r.id === receiptId)).toBe(true);
   await trigger.click();
   await dialog.getByRole('button', { name: 'Удалить' }).click();
   await expect(trigger).toHaveCount(0);
-  const after = await trpcResult(await trpcQuery(page.request, 'receipts.listPending', { groupId }));
+  const after = await trpcResult(await browserAccountQuery(page, 'receipts.listPending', { groupId }));
   expect((after as { id: string }[]).some((r) => r.id === receiptId)).toBe(false);
   expect(native).toEqual([]);
 });
@@ -110,7 +106,7 @@ test('9.3: removing a manual receipt item names the item and requires confirmati
   await remove.click();
   await dialog.getByRole('button', { name: 'Удалить' }).click();
   await expect(card).toHaveCount(0);
-  const result = await trpcResult(await trpcQuery(page.request, 'receipts.getReceiptItems', { receiptId }));
+  const result = await trpcResult(await browserAccountQuery(page, 'receipts.getReceiptItems', { receiptId }));
   expect(result.items).toHaveLength(0);
   expect(native).toEqual([]);
 });

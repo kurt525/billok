@@ -27,7 +27,10 @@ class NoLegacyPhotoAdminTests(unittest.TestCase):
         self.assertIn("getStorageStats: adminProcedure.query", admin)
         self.assertIn("countUnusedReceipts(ctx.db)", admin)
         self.assertIn("cleanupUnusedReceipts: adminProcedure.mutation", admin)
-        self.assertIn("deleteUnusedReceipts(ctx.db, 500)", admin)
+        self.assertRegex(admin, r"deleteUnusedReceipts\(\s*ctx\.db,\s*500,")
+        self.assertIn("ownerMutationAccount(ctx.db, ctx.request, ctx.user.id)", admin)
+        self.assertIn("await lockOwnerMutation(tx, account)", admin)
+        self.assertIn("await requireOwner(tx, account.userId)", admin)
         self.assertIn("requireOwner(ctx.db, ctx.user.id)", admin)
 
     def test_mobile_admin_keeps_db_receipts_and_single_confirmed_delete(self):

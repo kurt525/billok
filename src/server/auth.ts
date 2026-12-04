@@ -1,7 +1,9 @@
 import NextAuth from 'next-auth';
 import Credentials from 'next-auth/providers/credentials';
 import { db } from './db';
+import { currentBrowserEnrollment, rememberIssuedBrowserSession } from './lib/browser-enrollment';
 import { logger } from './lib/logger';
+import { currentVerifiedAuthHttpAccount, revokeFromVerifiedAuthEvent } from './lib/verified-account-request';
 import { consumePasskeyLoginTicket } from './lib/passkey-login';
 import { issueAuthSessionNonce } from './lib/impersonation-session';
 import { isAllowedRegistrationEmailDomain } from './lib/registration-email-domain';
@@ -20,18 +22,43 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       id: 'passkey',
       name: 'BillOK Passkey',
       credentials: { ticket: { label: 'Passkey proof', type: 'text' } },
-      authorize: (credentials) => consumePasskeyLoginTicket({ db, token: credentials?.ticket }),
+      authorize: async (credentials) => {
+        const enrollment = currentBrowserEnrollment();
+        if (!enrollment) return null;
+        const user = await consumePasskeyLoginTicket({ db, token: credentials?.ticket, enrollment });
+        if (user) rememberIssuedBrowserSession(user.browserSessionId);
+        return user;
+      },
     }),
   ],
+  events: {
+    async signOut(event) {
+      await revokeFromVerifiedAuthEvent(db, 'token' in event ? event.token : null);
+    },
+  },
   callbacks: {
     async jwt({ token, user }) {
       if (user?.id) {
         // The passkey login ticket is already verified and single-use.
         token.id = user.id;
+        token.browserSessionId = user.browserSessionId;
         token.impersonationSessionNonce = issueAuthSessionNonce();
         token.sessionSecurityVersion = user.sessionSecurityVersion; // proven under the ticket transaction lock
       }
       if (typeof token.id !== 'string') return token;
+      // A raw Auth.js HTTP callback must refer to the same logical session
+      // already verified by the outer route, not a second cookie interpretation.
+      const verified = currentVerifiedAuthHttpAccount();
+      if (
+        verified &&
+        (token.id !== verified.userId ||
+          token.browserSessionId !== verified.id ||
+          token.sessionSecurityVersion !== verified.version)
+      ) {
+        token.sessionSecurityValid = false;
+        return token;
+      }
+
       try {
         const fresh = await db.user.findUnique({
           where: { id: token.id },

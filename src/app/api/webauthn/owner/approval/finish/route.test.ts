@@ -6,12 +6,12 @@ const { authMock, finishMock, rateMock, sessionFingerprintMock } = vi.hoisted(()
   rateMock: vi.fn(),
   sessionFingerprintMock: vi.fn(),
 }));
-vi.mock('@/server/auth', () => ({ auth: authMock }));
+vi.mock('@/server/lib/verified-account-request', () => ({ verifiedAccountSession: authMock }));
 vi.mock('@/server/db', () => ({ db: {} }));
 vi.mock('@/server/lib/owner-access', () => ({ requireOwner: vi.fn().mockResolvedValue('owner') }));
 vi.mock('@/server/lib/owner-passkey-action-approval', () => ({
   finishOwnerPasskeyActionApproval: finishMock,
-  ownerSessionFingerprint: sessionFingerprintMock,
+  verifiedOwnerApproval: sessionFingerprintMock,
   OWNER_APPROVAL_BINDING_COOKIE: 'billok-owner-approval',
 }));
 vi.mock('@/server/lib/webauthn-relying-party', () => ({
@@ -32,7 +32,10 @@ beforeEach(() => {
   authMock.mockResolvedValue({ user: { id: 'owner' } });
   finishMock.mockResolvedValue({ approvalToken: 'p'.repeat(43), expiresInSeconds: 120 });
   rateMock.mockReturnValue({ allowed: true });
-  sessionFingerprintMock.mockReturnValue('a'.repeat(64));
+  sessionFingerprintMock.mockReturnValue({
+    sessionHash: 'a'.repeat(64),
+    account: { id: '11111111-1111-4111-8111-111111111111', userId: 'owner', version: 2, keyThumbprint: 'a'.repeat(64) },
+  });
 });
 
 describe('Issue #1 6.10.2.2: approval/finish does not mutate keys or create a session', () => {

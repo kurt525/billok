@@ -7,7 +7,6 @@ import {
   beginOwnerPasskeyActionApproval,
   finishOwnerPasskeyActionApproval,
   consumeOwnerPasskeyActionProof,
-  ownerSessionFingerprint,
   OWNER_APPROVAL_TICKET_TTL_MS,
   type OwnerPasskeyAction,
 } from './owner-passkey-action-approval';
@@ -18,12 +17,19 @@ vi.mock('@simplewebauthn/server', () => ({
   verifyAuthenticationResponse: vi.fn(),
 }));
 
+vi.mock('./owner-approval-session', () => ({ lockOwnerApprovalSession: vi.fn().mockResolvedValue(undefined) }));
+const account = {
+  id: '11111111-1111-4111-8111-111111111111',
+  userId: 'owner',
+  version: 2,
+  keyThumbprint: 'a'.repeat(64),
+};
 const now = new Date('2026-11-12T12:00:00.000Z');
 const secret = 'b'.repeat(43);
 const challenge = 'q'.repeat(43);
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
-const sessionHash = hash('authjs.session-token=owner-A');
-const otherSession = hash('authjs.session-token=owner-B');
+const sessionHash = hash('verified logical session A');
+const otherSession = hash('verified logical session B');
 const bindingHash = hash(sessionHash + ':' + hashWebAuthnBinding(secret));
 const env = { NODE_ENV: 'production' };
 const signed = {
@@ -180,6 +186,7 @@ function begin(
     db: asDb(db),
     userId: 'owner',
     sessionHash: sess,
+    account,
     bindingSecret: secret,
     action,
     targetId,
@@ -198,6 +205,7 @@ function finish(
     db: asDb(db),
     userId,
     sessionHash: sess,
+    account,
     bindingSecret: secretOverride,
     response,
     env,
@@ -227,35 +235,6 @@ beforeEach(() => {
 });
 
 describe('Issue #1 6.10.2.2: fresh owner WebAuthn approval', () => {
-  it('fingerprints Auth.js JWT cookies including chunks, rejecting mixed or missing cookies', () => {
-    expect(ownerSessionFingerprint(new Headers({ cookie: 'authjs.session-token=owner-A; next=ok' }))).toBe(sessionHash);
-    expect(ownerSessionFingerprint(new Headers({ cookie: '__Secure-authjs.session-token=owner-B' }))).toMatch(
-      /^[a-f0-9]{64}$/u,
-    );
-    expect(
-      ownerSessionFingerprint(
-        new Headers({
-          cookie: 'authjs.session-token.1=bar;authjs.session-token.0=foo',
-        }),
-      ),
-    ).toBe(
-      ownerSessionFingerprint(
-        new Headers({
-          cookie: 'authjs.session-token.0=foo;authjs.session-token.1=bar',
-        }),
-      ),
-    );
-    for (const cookie of [
-      '',
-      'sharetab-impersonate=abc',
-      'authjs.session-token=one;authjs.session-token=two',
-      'authjs.session-token.1=only',
-      'authjs.session-token=plain;__Secure-authjs.session-token=other',
-    ]) {
-      expect(() => ownerSessionFingerprint(new Headers({ cookie }))).toThrow();
-    }
-  });
-
   it('issues an action-specific challenge for ADD, RENAME and REVOKE without login tickets', async () => {
     for (const action of ['ADD', 'RENAME', 'REVOKE'] as const) {
       const { db } = fixture(2, action);
@@ -459,6 +438,7 @@ describe('Issue #1 6.10.2.2: fresh owner WebAuthn approval', () => {
       consumeOwnerPasskeyActionProof(asTx(db), {
         userId: 'owner',
         sessionHash,
+        account,
         approvalToken,
         action: 'REVOKE',
         targetId: 'key-lost',
@@ -488,6 +468,7 @@ describe('Issue #1 6.10.2.2: fresh owner WebAuthn approval', () => {
       consumeOwnerPasskeyActionProof(asTx(db), {
         userId: 'owner',
         sessionHash,
+        account,
         approvalToken: token,
         action: 'REVOKE',
         targetId: 'key-lost',
@@ -512,6 +493,7 @@ describe('Issue #1 6.10.2.2: fresh owner WebAuthn approval', () => {
       action: 'REVOKE',
       targetId: 'key-lost',
       sessionHash,
+      account,
       approvalToken: ticket,
       now,
     });
@@ -531,6 +513,7 @@ describe('Issue #1 6.10.2.2: fresh owner WebAuthn approval', () => {
         action: 'REVOKE',
         targetId: 'key-lost',
         sessionHash,
+        account,
         approvalToken: ticket,
         now,
       }),
@@ -549,6 +532,7 @@ describe('Issue #1 6.10.2.2: fresh owner WebAuthn approval', () => {
         consumeOwnerPasskeyActionProof(asTx(db), {
           userId: 'owner',
           sessionHash,
+          account,
           approvalToken: token,
           action: 'REVOKE',
           targetId: 'key-lost',
@@ -607,6 +591,7 @@ describe('Issue #1 6.12.4.1: strict owner-approved administrative action scope',
         action: 'USER_SUSPEND',
         targetId: 'user-2',
         sessionHash,
+        account,
         approvalToken: token,
         now,
         ...patch,
@@ -637,6 +622,7 @@ describe('Issue #1 6.12.4.1: strict owner-approved administrative action scope',
         action: 'USER_SUSPEND',
         targetId: 'user-2',
         sessionHash,
+        account,
         approvalToken: token,
         now,
       }),

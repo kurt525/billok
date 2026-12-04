@@ -126,7 +126,11 @@ describe('Issue 6.12.6: same-origin CSRF and untrusted Host/Forwarded defense', 
     ).toBe(true);
     expect(
       trustedApiMutation(request('/api/guest/token/events', 'POST', { origin: 'https://evil.ru' }), expected),
-    ).toBe(true); // unrelated public event endpoint, not owner API
+    ).toBe(false); // guest event enrollment also requires a trusted origin
+    expect(
+      trustedApiMutation(request('/api/guest/session/exchange', 'POST', { origin: 'https://evil.ru' }), expected),
+    ).toBe(false);
+    expect(trustedApiMutation(request('/api/guest/session/resume', 'POST', { origin: expected }), expected)).toBe(true);
     expect(
       trustedApiMutation(
         request('/api/admin/impersonate', 'DELETE', {

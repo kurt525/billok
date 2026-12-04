@@ -13,7 +13,7 @@ export type DelegatedReceiptAudit = {
 };
 
 /**
- * Server-side authorization, using the caller's private person token and the
+ * Server-side authorization, using the caller's verified stable person ID and the
  * current receipt snapshot, not the public share link or editable display name.
  * A representative can edit another person only within their own validated
  * group. Ordinary self-edit continues to work for every diner.
@@ -25,13 +25,18 @@ export type DelegatedReceiptAudit = {
 export function authorizeReceiptPersonEdit(
   people: readonly GuestSessionPerson[],
   paidByIndex: number,
-  actorToken: string,
+  actorId: string,
   targetId: string,
   allowCreatorClaims = false,
 ): { actorIndex: number; targetIndex: number; delegated: boolean } {
-  const actorIndex = people.findIndex((person) => person.personToken === actorToken);
+  const actorIndex = people.findIndex((person) => person.id === actorId);
   const targetIndex = people.findIndex((person) => person.id === targetId);
-  if (actorIndex < 0 || targetIndex < 0) {
+  if (
+    actorIndex < 0 ||
+    targetIndex < 0 ||
+    people.filter((person) => person.id === actorId).length !== 1 ||
+    people.filter((person) => person.id === targetId).length !== 1
+  ) {
     throw new AppError('FORBIDDEN', 'invalidPersonToken');
   }
   if (actorIndex === targetIndex) return { actorIndex, targetIndex, delegated: false };

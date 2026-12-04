@@ -4,9 +4,11 @@ import {
   enableVirtualPasskey,
   installSelectedQaPasskey,
   loginWithPasskey,
+  loginWithQaZeroCounter,
   qaPasskey,
   signedQaAssertion,
 } from './passkey-auth';
+import { browserAccountRequest } from './browser-account-api';
 
 // All three owner keys and the owner singleton exist ONLY in disposable QA
 // PostgreSQL; WebAuthn assertions are real ES256 signatures, no auth bypass.
@@ -56,7 +58,7 @@ async function signSensitiveOwnerAction(
 }
 
 async function expectNoSession(page: Page) {
-  const response = await page.request.get('/api/auth/session');
+  const response = await browserAccountRequest(page, '/api/auth/session');
   expect(response.ok()).toBe(true);
   const state = (await response.json()) as { user?: unknown } | null;
   expect(state?.user ?? null).toBeNull();
@@ -80,10 +82,10 @@ test('owner mobile Passkey lifecycle: signed rename, revoke, email reset, add 2/
   try {
     const initial = await oldSession.get('/api/auth/session');
     expect((await initial.json()) as { user?: { email?: string } }).toMatchObject({ user: { email } });
-    await page.context().addCookies((await oldSession.storageState()).cookies);
     // Real Chromium authenticator signs fresh WebAuthn confirmations for
     // owner block/unblock. QA credential #0 is later revoked in this suite.
     await installSelectedQaPasskey(page, email, 0);
+    await loginWithPasskey(page);
     await page.goto('/settings', { waitUntil: 'networkidle' });
     await expect(page.getByTestId('passkey-limit')).toContainText('3 из 3');
     await expect(page.getByTestId('passkey-items').getByTestId('passkey-item')).toHaveCount(3);
@@ -394,7 +396,8 @@ test('owner mobile Passkey lifecycle: signed rename, revoke, email reset, add 2/
     // Both surviving registered keys still work; specifically re-login
     // using a different credential from the key that signed the revoke.
     twoKeySession = await authedPasskeyContext(email, 2);
-    await page.context().addCookies((await twoKeySession.storageState()).cookies);
+    await page.context().clearCookies();
+    await loginWithQaZeroCounter(page, email, 2);
     await page.goto('/settings', { waitUntil: 'networkidle' });
     await expect(page.getByTestId('passkey-limit')).toContainText('2 из 3');
 
@@ -433,7 +436,8 @@ test('owner mobile Passkey lifecycle: signed rename, revoke, email reset, add 2/
 
     // Last-key protection is enforced at both UI and real API.
     lastKeySession = await authedPasskeyContext(email, 2);
-    await page.context().addCookies((await lastKeySession.storageState()).cookies);
+    await page.context().clearCookies();
+    await loginWithQaZeroCounter(page, email, 2);
     await page.goto('/settings', { waitUntil: 'networkidle' });
     await expect(page.getByTestId('passkey-limit')).toContainText('1 из 3');
     await expect(page.getByText('Последний действующий Passkey отозвать нельзя.', { exact: false })).toBeVisible();
@@ -529,7 +533,7 @@ test('owner mobile Passkey lifecycle: signed rename, revoke, email reset, add 2/
       // each signed owner approval and BEFORE navigator.credentials.create().
       const virtual = await enableVirtualPasskey(replacement);
       let cleared = 0;
-      await replacement.route('**/api/webauthn/owner/add/start', async (route) => {
+      await replacement.context().route('**/api/webauthn/owner/add/start', async (route) => {
         const response = await route.fetch();
         if (response.ok()) {
           await virtual.cdp.send('WebAuthn.clearCredentials', { authenticatorId: virtual.id });
@@ -554,8 +558,8 @@ test('owner mobile Passkey lifecycle: signed rename, revoke, email reset, add 2/
       expect(cleared).toBe(2);
       await expect(replacement.getByTestId('owner-passkey-full')).toBeVisible();
       await expect(replacement.getByTestId('owner-add-passkey')).toHaveCount(0);
-      const fourth = await replacement.request.post('/api/webauthn/owner/approval/start', {
-        data: { action: 'ADD' },
+      const fourth = await browserAccountRequest(replacement, '/api/webauthn/owner/approval/start', 'POST', {
+        action: 'ADD',
       });
       expect(fourth.status()).toBe(403);
 

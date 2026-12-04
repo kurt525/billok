@@ -3,21 +3,20 @@
 import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslations } from 'next-intl';
-import { useRouter } from '@/i18n/navigation';
 import { trpc } from '@/lib/trpc';
 import { UserCheck } from 'lucide-react';
 
 export function ImpersonationBanner() {
   const t = useTranslations('admin.impersonation');
-  const router = useRouter();
   const queryClient = useQueryClient();
   const { data } = trpc.admin.getImpersonationStatus.useQuery(undefined, {
     staleTime: 0,
     refetchOnWindowFocus: true,
+    refetchInterval: (query) => (query.state.data?.isImpersonating || query.state.data?.requiresExit ? 30_000 : false),
   });
   const [stopping, setStopping] = useState(false);
 
-  if (!data?.isImpersonating) return null;
+  if (!data?.isImpersonating && !data?.requiresExit) return null;
 
   const handleStop = async () => {
     setStopping(true);
@@ -25,8 +24,7 @@ export function ImpersonationBanner() {
       const res = await fetch('/api/admin/impersonate', { method: 'DELETE' });
       if (!res.ok) return;
       queryClient.clear();
-      router.push('/admin');
-      router.refresh();
+      window.location.assign(data.requiresExit ? '/' : '/admin');
     } catch {
       // network error — button re-enables via finally
     } finally {
@@ -39,10 +37,12 @@ export function ImpersonationBanner() {
       <div className="mx-auto flex max-w-5xl items-center gap-3">
         <UserCheck className="h-4 w-4 shrink-0" />
         <span className="flex-1">
-          {t.rich('impersonating', {
-            name: data.targetName ?? data.targetEmail ?? '',
-            strong: (chunks) => <strong>{chunks}</strong>,
-          })}
+          {data.requiresExit
+            ? t('invalidMode')
+            : t.rich('impersonating', {
+                name: data.targetName ?? data.targetEmail ?? '',
+                strong: (chunks) => <strong>{chunks}</strong>,
+              })}
           {data.targetName && <span className="text-red-100"> ({data.targetEmail})</span>}
         </span>
         <button

@@ -1,10 +1,14 @@
+import { bindingForAccount } from '../src/server/lib/account-session-binding';
+import { createAccountBrowserSession } from '../src/server/lib/account-browser-session';
+import { parseBrowserPublicKey } from '../src/server/lib/browser-request-proof';
+import type { VerifiedBrowserEnrollment } from '../src/server/lib/browser-enrollment';
 /** Real transaction/lease regressions on the disposable local QA database only.
  * Cryptographic verification is NOT simulated as a production endpoint. Here
  * an isolated test inserts a synthetic approval row solely to test redemption,
  * exact binding, rollback and decision preservation in PostgreSQL.
  */
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, generateKeyPairSync } from 'node:crypto';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../src/generated/prisma/client';
 import { assertDisposableQaDatabase } from './qa-fixture-database';
@@ -49,6 +53,36 @@ async function main() {
       },
     });
     await db.ownerBootstrap.create({ data: { id: 1, userId: owner.id, completedAt: new Date() } });
+    // Only the disposable QA database passed the explicit gate above.
+    if (!process.env.AUTH_SECRET && !process.env.NEXTAUTH_SECRET)
+      process.env.AUTH_SECRET = randomBytes(32).toString('hex');
+    await db.sessionSecurityCutover.upsert({
+      where: { id: 1 },
+      update: {},
+      create: { id: 1, protocolVersion: 2, migrationId: randomUUID(), auditCounts: {}, invariantHash: 'a'.repeat(64) },
+    });
+    const publicKey = parseBrowserPublicKey(
+      generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).publicKey.export({ format: 'jwk' }),
+    );
+    const enrollment = {
+      keyX: publicKey.jwk.x,
+      keyY: publicKey.jwk.y,
+      keyThumbprint: publicKey.thumbprint,
+    } as VerifiedBrowserEnrollment;
+    const browserSessionId = await db.$transaction((tx) =>
+      createAccountBrowserSession(tx, {
+        userId: owner.id,
+        version: owner.sessionSecurityVersion,
+        enrollment,
+        now: new Date(),
+      }),
+    );
+    const account = {
+      id: browserSessionId,
+      userId: owner.id,
+      version: owner.sessionSecurityVersion,
+      keyThumbprint: publicKey.thumbprint,
+    };
     stage = 'initial_release';
     await initializeUpstreamStorage(db);
     await initializeUpstreamStorage(db);
@@ -171,7 +205,7 @@ async function main() {
         envelopeVersion: 1 as const,
       };
       const token = randomBytes(32).toString('base64url');
-      const sessionHash = '1'.repeat(64);
+      const sessionHash = bindingForAccount(account, 'billok:upstream-session:v2');
       await db.ownerPasskeyActionProof.create({
         data: {
           userId: owner.id,
@@ -187,6 +221,7 @@ async function main() {
       return {
         ownerId: owner.id,
         sessionHash,
+        account,
         approvalToken: token,
         binding,
         verifiedJson: json,

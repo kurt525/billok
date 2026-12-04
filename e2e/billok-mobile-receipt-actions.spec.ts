@@ -1,6 +1,7 @@
+import { browserAccountQuery } from './browser-account-api';
 import { loginWithPasskey } from './passkey-auth';
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { trpcQuery, trpcResult } from './helpers';
+import { trpcResult } from './helpers';
 
 /**
  * Real mobile interaction and persistence (no AI/OCR, no production accounts).
@@ -241,7 +242,7 @@ test('Issue 2.20.3: group known original portions, creator reapproval, exact RUB
     'Осталось нераспределённых частей: 2',
   );
   const data = await trpcResult(
-    await trpcQuery(page.request, 'receipts.getReceiptItems', { receiptId: createdReceiptId }),
+    await browserAccountQuery(page, 'receipts.getReceiptItems', { receiptId: createdReceiptId }),
   );
   expect(Object.values(data.receipt.extractedData.declaredTotalPartsByItem)).toEqual([10]);
   expect(data.items).toHaveLength(1);
@@ -276,7 +277,7 @@ test('Issue 2.20.3: group known original portions, creator reapproval, exact RUB
   await page.reload({ waitUntil: 'networkidle' });
   await expect(item(page, 'Пицца 8 частей').locator('[data-testid^="item-total-parts-input-"]')).toHaveValue('');
   const cleared = await trpcResult(
-    await trpcQuery(page.request, 'receipts.getReceiptItems', { receiptId: createdReceiptId }),
+    await browserAccountQuery(page, 'receipts.getReceiptItems', { receiptId: createdReceiptId }),
   );
   expect(cleared.receipt.extractedData.declaredTotalPartsByItem).toEqual({});
   expect(cleared.items[0].totalPrice).toBe(8000);
@@ -302,7 +303,7 @@ test('Issue 2.20.3: group known original portions, creator reapproval, exact RUB
   await expect(approve).toBeEnabled();
   await finishGroupReceipt(page);
   await expect(page).toHaveURL(new RegExp('/groups/' + groupId + '$'), { timeout: 20_000 });
-  const { expenses } = await trpcResult(await trpcQuery(page.request, 'expenses.list', { groupId, limit: 100 }));
+  const { expenses } = await trpcResult(await browserAccountQuery(page, 'expenses.list', { groupId, limit: 100 }));
   const finalized = (
     expenses as { receiptId: string; amount: number; currency: string; shares: { amount: number }[] }[]
   ).find((expense) => expense.receiptId === createdReceiptId);
@@ -406,7 +407,7 @@ test('Issue 2.16.3: manual group receipt balances two dishes and persists exact 
   await expect(page.getByTestId('per-person-totals')).toContainText('1,35');
 
   const response = await trpcResult(
-    await trpcQuery(page.request, 'receipts.getReceiptItems', { receiptId: createdReceiptId }),
+    await browserAccountQuery(page, 'receipts.getReceiptItems', { receiptId: createdReceiptId }),
   );
   expect(response.items).toHaveLength(2);
   expect(response.items.reduce((sum: number, entry: { totalPrice: number }) => sum + entry.totalPrice, 0)).toBe(202);
@@ -419,7 +420,7 @@ test('Issue 2.16.3: manual group receipt balances two dishes and persists exact 
   await expect
     .poll(
       async () => {
-        const result = await trpcResult(await trpcQuery(page.request, 'expenses.list', { groupId }));
+        const result = await trpcResult(await browserAccountQuery(page, 'expenses.list', { groupId }));
         return (result.expenses as { receiptId: string | null }[]).some(
           (expense) => expense.receiptId === createdReceiptId,
         );
@@ -427,7 +428,7 @@ test('Issue 2.16.3: manual group receipt balances two dishes and persists exact 
       { timeout: 15_000 },
     )
     .toBe(true);
-  const result = await trpcResult(await trpcQuery(page.request, 'expenses.list', { groupId }));
+  const result = await trpcResult(await browserAccountQuery(page, 'expenses.list', { groupId }));
   const stored = (
     result.expenses as {
       receiptId: string | null;
@@ -495,7 +496,7 @@ test('two registered group members independently save voluntary RUB tips on a mo
     await noDocumentOverflow(alicePage);
 
     const receipt = await trpcResult(
-      await trpcQuery(page.request, 'receipts.getReceiptItems', {
+      await browserAccountQuery(page, 'receipts.getReceiptItems', {
         receiptId: newReceiptId,
       }),
     );
@@ -519,7 +520,7 @@ test('two registered group members independently save voluntary RUB tips on a mo
     await expect(aliceTip).toHaveValue('1.50');
     await noDocumentOverflow(page);
     const updated = await trpcResult(
-      await trpcQuery(page.request, 'receipts.getReceiptItems', {
+      await browserAccountQuery(page, 'receipts.getReceiptItems', {
         receiptId: newReceiptId,
       }),
     );
@@ -557,7 +558,7 @@ test('two registered group members independently save voluntary RUB tips on a mo
     await finishGroupReceipt(page);
     await expect(page).toHaveURL(new RegExp('/groups/' + groupId + '$'), { timeout: 20_000 });
 
-    const response = await trpcResult(await trpcQuery(page.request, 'expenses.list', { groupId, limit: 100 }));
+    const response = await trpcResult(await browserAccountQuery(page, 'expenses.list', { groupId, limit: 100 }));
     const finalized = response.expenses.find((expense: { receiptId?: string }) => expense.receiptId === newReceiptId);
     expect(finalized).toBeTruthy();
     expect(finalized.amount).toBe(1151);
@@ -759,7 +760,7 @@ test('Issue 2.19.3: original portions unknown, organizer re-approves current cla
 
   await finishGroupReceipt(page);
   await expect(page).toHaveURL(new RegExp('/groups/' + groupId + '$'), { timeout: 20_000 });
-  const { expenses } = await trpcResult(await trpcQuery(page.request, 'expenses.list', { groupId, limit: 100 }));
+  const { expenses } = await trpcResult(await browserAccountQuery(page, 'expenses.list', { groupId, limit: 100 }));
   const saved = (
     expenses as {
       receiptId: string | null;

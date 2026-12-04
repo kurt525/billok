@@ -3,10 +3,12 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 /** Issue #1 6.9: external provider absence is the security boundary.
  * Passkey one-time tickets are the only sign-in credentials.
  */
-const { nextAuth, authMock, consumeTicket, db, logger } = vi.hoisted(() => ({
+const { nextAuth, authMock, consumeTicket, enrollment, verifiedHttp, db, logger } = vi.hoisted(() => ({
   nextAuth: vi.fn(),
   authMock: vi.fn(),
   consumeTicket: vi.fn(),
+  enrollment: vi.fn(),
+  verifiedHttp: vi.fn(),
   db: { user: { findUnique: vi.fn() } },
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
@@ -16,6 +18,14 @@ vi.mock('next-auth/providers/credentials', () => ({
 }));
 vi.mock('./db', () => ({ db }));
 vi.mock('./lib/logger', () => ({ logger }));
+vi.mock('./lib/browser-enrollment', () => ({
+  currentBrowserEnrollment: enrollment,
+  rememberIssuedBrowserSession: vi.fn(),
+}));
+vi.mock('./lib/verified-account-request', () => ({
+  currentVerifiedAuthHttpAccount: verifiedHttp,
+  revokeFromVerifiedAuthEvent: vi.fn(),
+}));
 vi.mock('./lib/passkey-login', () => ({ consumePasskeyLoginTicket: consumeTicket }));
 
 interface AuthConfig {
@@ -68,6 +78,8 @@ async function loadAuth(overrides: Record<string, string> = {}): Promise<AuthCon
 
 beforeEach(() => {
   vi.clearAllMocks();
+  enrollment.mockReset();
+  verifiedHttp.mockReset();
   db.user.findUnique.mockResolvedValue({
     name: 'Анна',
     email: 'anna@mail.ru',
@@ -112,16 +124,20 @@ describe('Issue #1 6.9: no hidden provider can be enabled by configuration', () 
     expect(Object.keys((passkey?.credentials ?? {}) as object)).toEqual(['ticket']);
     const authorize = passkey?.authorize as (credentials: { ticket?: string; email?: string }) => Promise<unknown>;
     expect(typeof authorize).toBe('function');
+    expect(await authorize({ ticket: 'stolen-ticket' })).toBeNull();
+    expect(consumeTicket).not.toHaveBeenCalled();
+    const verified = { keyThumbprint: 'a'.repeat(64), keyX: 'x', keyY: 'y' };
+    enrollment.mockReturnValue(verified);
     consumeTicket.mockResolvedValueOnce({
       id: 'verified-user',
       email: 'anna@example.ru',
       name: 'Анна',
     });
     expect(await authorize({ ticket: 'signed-and-consumed-proof' })).toMatchObject({ id: 'verified-user' });
-    expect(consumeTicket).toHaveBeenCalledWith({ db, token: 'signed-and-consumed-proof' });
+    expect(consumeTicket).toHaveBeenCalledWith({ db, token: 'signed-and-consumed-proof', enrollment: verified });
     consumeTicket.mockResolvedValueOnce(null);
     expect(await authorize({ email: 'anna@example.ru' })).toBeNull();
-    expect(consumeTicket).toHaveBeenCalledWith({ db, token: undefined });
+    expect(consumeTicket).toHaveBeenCalledWith({ db, token: undefined, enrollment: verified });
   });
 
   test('profile refresh remains supported without an external linking callback', async () => {
@@ -170,6 +186,20 @@ describe('Issue #1 6.8.1.1: JWT revocation after recovery', () => {
       expect(revoked.sessionSecurityValid).toBe(false);
       expect(config.callbacks.session({ session: { user: {} }, token: revoked }).user).toBeUndefined();
     }
+  });
+
+  test('rejects a JWT from another logical session in a verified HTTP callback', async () => {
+    const config = await loadAuth();
+    const id = 'a4d126f9-2bb1-4da9-8be8-a9fbbbe2fa13';
+    const token = { id: 'user-1', browserSessionId: id, sessionSecurityVersion: 0, sessionSecurityValid: true };
+    verifiedHttp.mockReturnValue({ userId: 'user-1', id: '2c12937b-21bd-48c6-ae93-bd382686a965', version: 0 });
+    const rejected = await config.callbacks.jwt({ token: { ...token } });
+    expect(rejected.sessionSecurityValid).toBe(false);
+    expect(config.callbacks.session({ session: { user: {} }, token: rejected }).user).toBeUndefined();
+    verifiedHttp.mockReturnValue({ userId: 'user-1', id, version: 0 });
+    const valid = await config.callbacks.jwt({ token: { ...token } });
+    expect(valid.sessionSecurityValid).toBe(true);
+    expect(valid.browserSessionId).toBe(id);
   });
 
   test('rejects all prior sessions after the database security version rotates', async () => {

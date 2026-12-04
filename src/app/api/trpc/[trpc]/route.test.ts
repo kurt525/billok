@@ -8,6 +8,22 @@ vi.mock('@trpc/server/adapters/fetch', () => ({ fetchRequestHandler: fetchHandle
 vi.mock('@/server/trpc/router', () => ({ appRouter: {} }));
 vi.mock('@/server/trpc/init', () => ({ createTRPCContext: createContext }));
 
+const { enroll, accountProof, guestProof } = vi.hoisted(() => ({
+  enroll: vi.fn(),
+  accountProof: vi.fn(),
+  guestProof: vi.fn(),
+}));
+vi.mock('@/server/lib/browser-enrollment', async (original) => ({
+  ...(await original<typeof import('@/server/lib/browser-enrollment')>()),
+  verifyBrowserEnrollmentRequest: enroll,
+}));
+vi.mock('@/server/lib/verified-account-request', () => ({ verifiedAccountRequest: accountProof }));
+vi.mock('@/server/lib/verified-guest-request', () => ({
+  verifiedGuestRequest: guestProof,
+  GUEST_SELECTOR_HEADER: 'x-billok-guest-session',
+  GUEST_PROOF_HEADER: 'x-billok-guest-proof',
+}));
+vi.mock('@/server/lib/rate-limit', () => ({ checkTokenRateLimit: vi.fn().mockReturnValue({ allowed: true }) }));
 const base = 'https://billok.ru/api/trpc/auth.updateProfile';
 
 function post(chunks: Uint8Array[]) {
@@ -75,5 +91,40 @@ describe('Issue 6.12.6: bounded tRPC mutations cannot bypass limits using chunke
     const req = new Request(base);
     expect((await GET(req)).status).toBe(200);
     expect(fetchHandler.mock.calls[0]![0].req).toBe(req);
+  });
+});
+
+describe('TASK-BILLOK-021 explicit enrollment authority', () => {
+  const path = 'https://billok.ru/api/trpc/guest.joinGuestSlot';
+  const request = (headers: Record<string, string>) =>
+    new Request(path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: '{}' });
+  beforeEach(() => {
+    enroll.mockResolvedValue({ enrollment: { keyThumbprint: 'a'.repeat(64) } });
+    accountProof.mockReset().mockResolvedValue(null);
+    guestProof.mockReset().mockResolvedValue(null);
+  });
+  test('permits a genuinely anonymous join without optional proofs', async () => {
+    const { POST } = await import('./route');
+    expect((await POST(request({}))).status).toBe(200);
+  });
+  test.each([
+    { 'x-billok-browser-proof': 'invalid' },
+    { 'x-billok-guest-session': 'invalid' },
+    { 'x-billok-guest-proof': 'invalid' },
+    { 'x-billok-guest-session': '', 'x-billok-guest-proof': '' },
+  ])('refuses submitted invalid authority: %j', async (headers) => {
+    const { POST } = await import('./route');
+    expect((await POST(request(headers))).status).toBe(403);
+    expect(fetchHandler).not.toHaveBeenCalled();
+  });
+  test('rejects impersonated account-assisted enrollment and cross-key substitution', async () => {
+    const { POST } = await import('./route');
+    accountProof.mockResolvedValue({ keyThumbprint: 'a'.repeat(64) });
+    expect(
+      (await POST(request({ cookie: 'sharetab-impersonate=invalid', 'x-billok-browser-proof': 'mock' }))).status,
+    ).toBe(403);
+    accountProof.mockResolvedValue({ keyThumbprint: 'b'.repeat(64) });
+    expect((await POST(request({ 'x-billok-browser-proof': 'mock' }))).status).toBe(403);
+    expect(fetchHandler).not.toHaveBeenCalled();
   });
 });

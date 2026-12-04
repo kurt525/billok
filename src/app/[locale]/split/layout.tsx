@@ -1,9 +1,9 @@
 import { Link } from '@/i18n/navigation';
 import { Receipt } from 'lucide-react';
-import { auth } from '@/server/auth';
+import { verifiedPageSession } from '@/server/lib/verified-page-session';
 
 export default async function SplitLayout({ children }: { children: React.ReactNode }) {
-  const session = await auth();
+  const session = await verifiedPageSession();
 
   return (
     <div className="min-h-[100dvh] flex flex-col bg-background">

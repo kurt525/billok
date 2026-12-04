@@ -1,4 +1,5 @@
 import { expect, request, test, type APIRequestContext } from '@playwright/test';
+import { newQaProofContext, qaAccountSelector, qaProofHeaders, rawQaApiContext } from './browser-proof-api';
 import { signedQaAssertion } from './passkey-auth';
 
 // An isolated, invitation-verified QA identity. The ONLY usable private key
@@ -8,7 +9,7 @@ const BASE = process.env.BASE_URL || 'http://localhost:3001';
 type ChallengeOptions = { options: { challenge: string; rpId: string; userVerification: string } };
 
 async function newBrowser() {
-  return request.newContext({ baseURL: BASE });
+  return newQaProofContext();
 }
 async function begin(ctx: APIRequestContext) {
   const start = await ctx.post('/api/webauthn/authentication/start', { data: {} });
@@ -103,17 +104,38 @@ test('signed WebAuthn: origin, RP ID, UV, browser binding, concurrency and singl
     const { csrfToken } = (await csrf.json()) as { csrfToken: string };
     const loggedIn = await browser.post('/api/auth/callback/passkey', {
       form: { csrfToken, ticket: loginTicket, callbackUrl: BASE + '/dashboard' },
+      headers: { 'X-Auth-Return-Redirect': '1' },
       maxRedirects: 0,
     });
     expect(loggedIn.status()).toBeLessThan(400);
     const current = await browser.get('/api/auth/session');
     expect((await current.json()) as { user?: { email?: string } }).toMatchObject({ user: { email: EMAIL } });
 
+    // A cookie without the originating proof key is not a session grant.
+    const copied = await request.newContext({ baseURL: BASE, storageState: await browser.storageState() });
+    try {
+      await noSession(copied);
+      const id = qaAccountSelector(browser);
+      expect(id).toBeTruthy();
+      const path = '/api/auth/session';
+      const wrongKey = qaProofHeaders(outsider, path, 'GET', '', { kind: 'ACCOUNT', id: id! });
+      expect(await (await copied.get(path, { headers: wrongKey })).json()).toBeNull();
+      const proof = qaProofHeaders(browser, path, 'GET', '', { kind: 'ACCOUNT', id: id! });
+      const raw = rawQaApiContext(browser);
+      const valid = await raw.get(path, { headers: proof });
+      expect((await valid.json()).user.email).toBe(EMAIL);
+      expect(await (await raw.get(path, { headers: proof })).json()).toBeNull();
+      expect((await (await browser.get(path)).json()).user.email).toBe(EMAIL);
+    } finally {
+      await copied.dispose();
+    }
+
     // No browser, including an outsider, can consume the same ticket twice.
     const secondCsrf = await outsider.get('/api/auth/csrf');
     const other = (await secondCsrf.json()) as { csrfToken: string };
     await outsider.post('/api/auth/callback/passkey', {
       form: { csrfToken: other.csrfToken, ticket: loginTicket, callbackUrl: BASE + '/dashboard' },
+      headers: { 'X-Auth-Return-Redirect': '1' },
       maxRedirects: 0,
     });
     await noSession(outsider);

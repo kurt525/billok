@@ -16,7 +16,7 @@ describe('Mobile authentication and verification forms', () => {
   it('uses a single 44px WebAuthn sign-in button without password fields', () => {
     const login = source('src/app/[locale]/(auth)/login/page.tsx');
     expect(login).toContain('startAuthentication({ optionsJSON: data.options })');
-    expect(login).toContain("signIn('passkey'");
+    expect(login).toContain('signInWithBrowserProof(proof.loginTicket');
     expect(login).toContain('data-testid="passkey-login"');
     expect(login).not.toContain('type="password"');
     // SMTP email is only for account verification, never for login.

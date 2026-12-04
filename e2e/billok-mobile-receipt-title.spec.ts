@@ -1,7 +1,8 @@
 import { expect, test, type Page, type APIResponse } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
-import { authedPasskeyContext } from './passkey-auth';
-import { rememberClaimIdentity, trpcMutation, trpcQuery, trpcResult, users } from './helpers';
+import { authedPasskeyContext, loginWithPasskey, loginWithQaZeroCounter } from './passkey-auth';
+import { trpcMutation, trpcQuery, trpcResult, users } from './helpers';
+import { browserGuestIdentity, guestBrowserMutation, joinBrowserGuest } from './guest-browser-api.mjs';
 
 const widths = [320, 360, 393, 412, 430, 480, 600, 720];
 const mobile = { viewport: { width: 320, height: 760 }, isMobile: true, hasTouch: true };
@@ -34,8 +35,8 @@ test('Issue #19 section 20: author and system owner rename a paid receipt from p
   test.setTimeout(240_000);
   const author = await authedPasskeyContext(users.alice.email);
   const owner = await authedPasskeyContext('owner-qa@mail.ru');
-  const authorContext = await browser.newContext({ ...mobile, storageState: await author.storageState() });
-  const ownerContext = await browser.newContext({ ...mobile, storageState: await owner.storageState() });
+  const authorContext = await browser.newContext(mobile);
+  const ownerContext = await browser.newContext(mobile);
   const guestContext = await browser.newContext(mobile);
   const stranger = await authedPasskeyContext(users.bob.email);
   let id: string | undefined;
@@ -57,22 +58,15 @@ test('Issue #19 section 20: author and system owner rename a paid receipt from p
     const initial = await trpcResult(await trpcQuery(author, 'guest.getSession', { token }));
     id = initial.id;
     const path = '/split/' + token + '/claim';
-    const guest = await mutationResult(
-      await trpcMutation(guestContext.request, 'guest.joinGuestSlot', {
-        token,
-        slotId: initial.people[1].id,
-        name: 'Плательщик QA',
-        joinKey: randomUUID(),
-      }),
-    );
-    await rememberClaimIdentity(authorContext, token, created.creator);
-    await rememberClaimIdentity(guestContext, token, guest);
-    const authorPage = await authorContext.newPage();
     const guestPage = await guestContext.newPage();
+    const guestIdentity = await joinBrowserGuest(guestPage, token, 'Плательщик QA', 1);
+    const guest = { personId: initial.people[1].id as string, personToken: guestIdentity.personToken };
+    const authorPage = await authorContext.newPage();
     const ownerPage = await ownerContext.newPage();
     const listPage = await authorContext.newPage();
+    await loginWithPasskey(authorPage, users.alice.email);
     await authorPage.goto(path);
-    await guestPage.goto(path);
+    await browserGuestIdentity(authorPage, token);
     await expect(guestPage.getByTestId('receipt-title')).toHaveText(initialTitle);
     await expect(guestPage.getByTestId('receipt-rename-open')).toHaveCount(0);
 
@@ -113,9 +107,9 @@ test('Issue #19 section 20: author and system owner rename a paid receipt from p
     expect(during.receiptData.merchantName).toBe('Во время распределения');
     expect(during.assignments).toHaveLength(2);
     await expect(authorPage.getByTestId('receipt-title')).toHaveText('Во время распределения', { timeout: 20000 });
-    for (const ctx of [guestContext.request, stranger]) {
-      expect((await trpcMutation(ctx, 'guest.renameReceipt', { id, title: 'Чужое имя' })).ok()).toBe(false);
-    }
+    const anonymousRename = await guestBrowserMutation(guestPage, 'guest.renameReceipt', { id, title: 'Чужое имя' });
+    expect(anonymousRename.status).toBe(401);
+    expect((await trpcMutation(stranger, 'guest.renameReceipt', { id, title: 'Чужое имя' })).ok()).toBe(false);
     const approved = await trpcMutation(author, 'guest.confirmSessionParts', { token });
     expect(approved.ok(), await approved.text()).toBe(true);
     const finalized = await trpcMutation(author, 'guest.finalizeSession', { token });
@@ -130,29 +124,29 @@ test('Issue #19 section 20: author and system owner rename a paid receipt from p
       personToken: guest.personToken,
       debtorId: created.creator.personId,
     };
-    const first = await trpcMutation(guestContext.request, 'guest.recordGuestPaymentReceived', {
+    const first = await guestBrowserMutation(guestPage, 'guest.recordGuestPaymentReceived', {
       ...payer,
       requestId: randomUUID(),
       receivedAmountCents: 60000,
     });
-    expect(first.ok(), await first.text()).toBe(true);
+    expect(first.status).toBe(200);
     await authorPage.getByTestId('receipt-rename-open').click();
     await rename(authorPage, 'Частично оплачено');
-    const second = await trpcMutation(guestContext.request, 'guest.recordGuestPaymentReceived', {
+    const second = await guestBrowserMutation(guestPage, 'guest.recordGuestPaymentReceived', {
       ...payer,
       requestId: randomUUID(),
       receivedAmountCents: 40500,
       overpaymentChoice: 'tip',
     });
-    expect(second.ok(), await second.text()).toBe(true);
+    expect(second.status).toBe(200);
     const before = await trpcResult(await trpcQuery(author, 'guest.getSession', { token }));
-    const privateBefore = await mutationResult(
-      await trpcMutation(guestContext.request, 'guest.getMyPayerPaymentReview', {
-        token,
-        personId: guest.personId,
-        personToken: guest.personToken,
-      }),
-    );
+    const reviewBefore = await guestBrowserMutation(guestPage, 'guest.getMyPayerPaymentReview', {
+      token,
+      personId: guest.personId,
+      personToken: guest.personToken,
+    });
+    expect(reviewBefore.status).toBe(200);
+    const privateBefore = reviewBefore.body.result.data.json;
 
     // Direct rename from the list, without opening the receipt.
     await listPage.goto('/splits');
@@ -186,6 +180,8 @@ test('Issue #19 section 20: author and system owner rename a paid receipt from p
     }
 
     // The actual system owner is not a participant, but has this metadata right.
+    await ownerPage.bringToFront();
+    await loginWithQaZeroCounter(ownerPage, 'owner-qa@mail.ru');
     await ownerPage.goto('/splits');
     await expect(ownerPage.getByRole('heading', { name: 'Все чеки' })).toBeVisible();
     const ownerCard = ownerPage.getByTestId('split-card-' + id);
@@ -199,7 +195,8 @@ test('Issue #19 section 20: author and system owner rename a paid receipt from p
     await ownerPage.getByTestId('receipt-rename-open').click();
     await rename(ownerPage, 'Проверено владельцем');
     await expect(authorPage.getByTestId('receipt-title')).toHaveText('Проверено владельцем', { timeout: 25000 });
-    await guestPage.reload();
+    await guestPage.bringToFront();
+    await guestPage.reload({ waitUntil: 'domcontentloaded' });
     await expect(guestPage.getByTestId('receipt-title')).toHaveText('Проверено владельцем');
     const after = await trpcResult(await trpcQuery(author, 'guest.getSession', { token }));
     for (const field of [
@@ -217,15 +214,13 @@ test('Issue #19 section 20: author and system owner rename a paid receipt from p
       expect(after[field], field).toEqual(before[field]);
     }
     expect(after.receiptData).toEqual({ ...before.receiptData, merchantName: 'Проверено владельцем' });
-    expect(
-      await mutationResult(
-        await trpcMutation(guestContext.request, 'guest.getMyPayerPaymentReview', {
-          token,
-          personId: guest.personId,
-          personToken: guest.personToken,
-        }),
-      ),
-    ).toEqual(privateBefore);
+    const reviewAfter = await guestBrowserMutation(guestPage, 'guest.getMyPayerPaymentReview', {
+      token,
+      personId: guest.personId,
+      personToken: guest.personToken,
+    });
+    expect(reviewAfter.status).toBe(200);
+    expect(reviewAfter.body.result.data.json).toEqual(privateBefore);
 
     // Expiry leaves authorized list rename available, without public access.
     const expired = await trpcMutation(author, 'guest.expireSession', { token });

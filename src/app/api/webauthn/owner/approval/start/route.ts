@@ -1,17 +1,17 @@
 import { NextResponse } from 'next/server';
 import type { Session } from 'next-auth';
-import { auth } from '@/server/auth';
+import { verifiedAccountSession } from '@/server/lib/verified-account-request';
 import { recordOwnerSecurityEvent } from '@/server/lib/security-event-audit';
 import { db } from '@/server/db';
 import { validateUpstreamApprovalTarget } from '@/server/lib/upstream-crypto-operations';
 import { isUpstreamApproval } from '@/server/lib/upstream-approval-policy';
-import { upstreamSessionFingerprint } from '@/server/lib/upstream-session-binding';
+import { verifiedUpstreamActor } from '@/server/lib/upstream-session-binding';
 import { requireOwner } from '@/server/lib/owner-access';
 import { allowOwnerWebAuthnRequest } from '@/server/lib/owner-webauthn-burst';
 import { newWebAuthnBindingSecret } from '@/server/lib/webauthn-registration';
 import {
   beginOwnerPasskeyActionApproval,
-  ownerSessionFingerprint,
+  verifiedOwnerApproval,
   OWNER_APPROVAL_BINDING_COOKIE,
   isOwnerPasskeyAction,
 } from '@/server/lib/owner-passkey-action-approval';
@@ -38,19 +38,15 @@ async function performAuditedOwnerPost(request: Request, session: Session | null
     if (!isOwnerPasskeyAction(data.action)) return denied();
     if (data.targetId !== undefined && data.targetId !== null && typeof data.targetId !== 'string') return denied();
     const upstream = isUpstreamApproval(data.action);
-    const sessionHash = upstream
-      ? await upstreamSessionFingerprint(db, request.headers, session.user.id)
-      : ownerSessionFingerprint(request.headers);
-    if (
-      upstream &&
-      !(await validateUpstreamApprovalTarget(db, { ownerId: session.user.id, sessionHash }, data.action, data.targetId))
-    )
-      return denied();
+    const actor = upstream ? await verifiedUpstreamActor(db, request, session.user.id) : null;
+    const { sessionHash, account } = actor ?? (await verifiedOwnerApproval(db, request, session.user.id));
+    if (actor && !(await validateUpstreamApprovalTarget(db, actor, data.action, data.targetId))) return denied();
     const bindingSecret = newWebAuthnBindingSecret();
     const options = await beginOwnerPasskeyActionApproval({
       db,
       userId: session.user.id,
       sessionHash,
+      account,
       bindingSecret,
       action: data.action,
       targetId: (data.targetId as string | null | undefined) ?? null,
@@ -70,7 +66,7 @@ async function performAuditedOwnerPost(request: Request, session: Session | null
 }
 
 export async function POST(request: Request) {
-  const session = await auth().catch(() => null);
+  const session = await verifiedAccountSession(db, request).catch(() => null);
   let response: Response;
   try {
     response = await performAuditedOwnerPost(request, session);
