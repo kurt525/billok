@@ -5,7 +5,7 @@ const { authMock, finishMock, rateMock, fingerprintMock } = vi.hoisted(() => ({
   rateMock: vi.fn(),
   fingerprintMock: vi.fn(),
 }));
-vi.mock('@/server/auth', () => ({ auth: authMock }));
+vi.mock('@/server/lib/verified-account-request', () => ({ verifiedAccountSession: authMock }));
 vi.mock('@/server/db', () => ({ db: {} }));
 vi.mock('@/server/lib/owner-access', () => ({ requireOwner: vi.fn().mockResolvedValue('owner') }));
 vi.mock('@/server/lib/owner-passkey-add', () => ({
@@ -13,7 +13,7 @@ vi.mock('@/server/lib/owner-passkey-add', () => ({
   OWNER_ADD_BINDING_COOKIE: 'billok-owner-passkey-add',
 }));
 vi.mock('@/server/lib/owner-passkey-action-approval', () => ({
-  ownerSessionFingerprint: fingerprintMock,
+  verifiedOwnerApproval: fingerprintMock,
 }));
 vi.mock('@/server/lib/webauthn-relying-party', () => ({
   readBillokWebAuthnRelyingParty: () => ({ origin: 'https://billok.ru' }),
@@ -34,7 +34,10 @@ beforeEach(() => {
   vi.resetAllMocks();
   authMock.mockResolvedValue({ user: { id: 'owner' } });
   rateMock.mockReturnValue({ allowed: true });
-  fingerprintMock.mockReturnValue('a'.repeat(64));
+  fingerprintMock.mockReturnValue({
+    sessionHash: 'a'.repeat(64),
+    account: { id: '11111111-1111-4111-8111-111111111111', userId: 'owner', version: 2, keyThumbprint: 'a'.repeat(64) },
+  });
   finishMock.mockResolvedValue({ registered: true, activePasskeys: 2 });
 });
 describe('6.10.2.3: additional Passkey finish is not an auth bypass', () => {

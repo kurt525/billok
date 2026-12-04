@@ -1,3 +1,4 @@
+import { AppError } from './app-error';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PrismaClient } from '@/generated/prisma/client';
 import type { AuthenticationResponseJSON } from '@simplewebauthn/server';
@@ -18,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   encrypt: vi.fn(),
   rotate: vi.fn(),
   limit: vi.fn(),
+  resolveSession: vi.fn(),
 }));
 vi.mock('@simplewebauthn/server', () => ({
   generateAuthenticationOptions: mocks.generate,
@@ -29,13 +31,20 @@ vi.mock('./email-change-notification', () => ({
   emailChangeNotificationExpiry: (now: Date) => new Date(now.getTime() + 7 * 86400_000),
 }));
 vi.mock('./revoke-account-auth', () => ({ revokeAccountAuthenticationStateInTransaction: mocks.rotate }));
+vi.mock('./account-browser-session', () => ({ resolveAccountBrowserSession: mocks.resolveSession }));
 vi.mock('./rate-limit', () => ({ checkTokenRateLimit: mocks.limit }));
 
 const now = new Date('2026-11-28T09:00:00Z');
 const oldEmail = 'old@mail.ru';
 const newEmail = 'new@mail.su';
 const challenge = 'C'.repeat(43);
-const session = { userId: 'ordinary', version: 4, binding: 'b'.repeat(64) };
+const session = {
+  userId: 'ordinary',
+  version: 4,
+  binding: 'b'.repeat(64),
+  browserSessionId: '11111111-1111-4111-8111-111111111111',
+  keyThumbprint: 'a'.repeat(64),
+};
 const assertion = { id: 'credential', response: {} } as AuthenticationResponseJSON;
 const env = { NODE_ENV: 'production', AUTH_SECRET: 'a'.repeat(48) };
 
@@ -122,6 +131,7 @@ beforeEach(() => {
   mocks.encrypt.mockReturnValue('encrypted-old-address');
   mocks.rotate.mockResolvedValue({ revoked: true });
   mocks.limit.mockReturnValue({ allowed: true });
+  mocks.resolveSession.mockResolvedValue({ id: session.browserSessionId, keyThumbprint: session.keyThumbprint });
 });
 
 async function pending(f: ReturnType<typeof fixture>) {
@@ -306,24 +316,33 @@ describe('TASK-BILLOK-012 — dedicated email change', () => {
     expect(f.db.user.update).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['wrong-token', 'wrong-session', 'expired', 'old-email-changed', 'signer-removed', 'unapproved'])(
-    'rejects completion: %s',
-    async (reason) => {
-      const f = fixture();
-      const { token } = await pending(f);
-      const input = { ...f.input, token };
-      if (reason === 'wrong-token') input.token = 'X'.repeat(43);
-      if (reason === 'wrong-session') input.session = { ...session, binding: 'c'.repeat(64) };
-      if (reason === 'expired') input.now = new Date(now.getTime() + EMAIL_CHANGE_TTL_MS);
-      if (reason === 'old-email-changed') f.user.email = 'different@mail.ru';
-      if (reason === 'signer-removed')
-        f.user.passkeyCredentials = [{ id: 'different', credentialId: 'different', transports: [] }];
-      if (reason === 'unapproved') f.saved = { ...f.saved, approvedAt: null };
-      await expect(completeEmailChange(input)).rejects.toMatchObject({ code: 'FORBIDDEN' });
-      expect(f.db.user.update).not.toHaveBeenCalled();
-      expect(f.db.emailChangeNotification.create).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    'wrong-token',
+    'wrong-session',
+    'expired',
+    'old-email-changed',
+    'signer-removed',
+    'unapproved',
+    'revoked-browser',
+    'replaced-browser-key',
+  ])('rejects completion: %s', async (reason) => {
+    const f = fixture();
+    const { token } = await pending(f);
+    const input = { ...f.input, token };
+    if (reason === 'wrong-token') input.token = 'X'.repeat(43);
+    if (reason === 'wrong-session') input.session = { ...session, binding: 'c'.repeat(64) };
+    if (reason === 'expired') input.now = new Date(now.getTime() + EMAIL_CHANGE_TTL_MS);
+    if (reason === 'old-email-changed') f.user.email = 'different@mail.ru';
+    if (reason === 'signer-removed')
+      f.user.passkeyCredentials = [{ id: 'different', credentialId: 'different', transports: [] }];
+    if (reason === 'revoked-browser') mocks.resolveSession.mockRejectedValue(new AppError('FORBIDDEN'));
+    if (reason === 'replaced-browser-key')
+      mocks.resolveSession.mockResolvedValue({ id: session.browserSessionId, keyThumbprint: 'd'.repeat(64) });
+    if (reason === 'unapproved') f.saved = { ...f.saved, approvedAt: null };
+    await expect(completeEmailChange(input)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(f.db.user.update).not.toHaveBeenCalled();
+    expect(f.db.emailChangeNotification.create).not.toHaveBeenCalled();
+  });
 
   it('SMTP failure leaves old identity unchanged; fresh approval replaces token; cancellation invalidates it', async () => {
     const f = fixture();

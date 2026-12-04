@@ -46,5 +46,9 @@ export async function revokeAccountAuthenticationStateInTransaction(
   });
   // NextAuth currently uses JWT, but invalidate old DB-backed sessions too.
   await tx.session.deleteMany({ where: { userId } });
+  await tx.browserSession.updateMany({
+    where: { userId, kind: 'ACCOUNT', revokedAt: null },
+    data: { revokedAt: new Date() },
+  });
   return { revoked: true };
 }

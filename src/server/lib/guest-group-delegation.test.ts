@@ -17,12 +17,12 @@ const family = [
 
 describe('Issue 3.24.1.3: representative authorizes edits within a single group', () => {
   test('wife can edit for husband and child without their login or phone', () => {
-    expect(authorizeReceiptPersonEdit(family, 0, 'wife-secret', child)).toEqual({
+    expect(authorizeReceiptPersonEdit(family, 0, wife, child)).toEqual({
       actorIndex: 1,
       targetIndex: 3,
       delegated: true,
     });
-    expect(authorizeReceiptPersonEdit(family, 0, 'wife-secret', husband)).toMatchObject({
+    expect(authorizeReceiptPersonEdit(family, 0, wife, husband)).toMatchObject({
       actorIndex: 1,
       targetIndex: 2,
       delegated: true,
@@ -30,26 +30,26 @@ describe('Issue 3.24.1.3: representative authorizes edits within a single group'
   });
 
   test('husband and ungrouped guest retain self edits but cannot represent anyone else', () => {
-    expect(authorizeReceiptPersonEdit(family, 0, 'husband-secret', husband)).toMatchObject({
+    expect(authorizeReceiptPersonEdit(family, 0, husband, husband)).toMatchObject({
       targetIndex: 2,
       delegated: false,
     });
-    expect(authorizeReceiptPersonEdit(family, 0, 'other-secret', stranger)).toMatchObject({
+    expect(authorizeReceiptPersonEdit(family, 0, stranger, stranger)).toMatchObject({
       targetIndex: 4,
       delegated: false,
     });
-    for (const token of ['husband-secret', 'other-secret', 'payer-secret', 'unknown-token']) {
+    for (const token of [husband, stranger, payer, 'unknown-token']) {
       expect(() => authorizeReceiptPersonEdit(family, 0, token, child)).toThrow();
     }
-    expect(() => authorizeReceiptPersonEdit(family, 0, 'wife-secret', stranger)).toThrow();
+    expect(() => authorizeReceiptPersonEdit(family, 0, wife, stranger)).toThrow();
   });
 
   test('leader revoked by reassignment cannot use old token to edit the family', () => {
     const changed = family.map((person) =>
       person.paymentGroupRepresentativeId === wife ? { ...person, paymentGroupRepresentativeId: husband } : person,
     );
-    expect(() => authorizeReceiptPersonEdit(changed, 0, 'wife-secret', child)).toThrow();
-    expect(authorizeReceiptPersonEdit(changed, 0, 'husband-secret', child)).toMatchObject({
+    expect(() => authorizeReceiptPersonEdit(changed, 0, wife, child)).toThrow();
+    expect(authorizeReceiptPersonEdit(changed, 0, husband, child)).toMatchObject({
       actorIndex: 2,
       targetIndex: 3,
       delegated: true,
@@ -60,7 +60,7 @@ describe('Issue 3.24.1.3: representative authorizes edits within a single group'
     const invalid = family.map((person) =>
       person.id === wife ? { ...person, paymentGroupRepresentativeId: payer } : person,
     );
-    expect(() => authorizeReceiptPersonEdit(invalid, 0, 'wife-secret', child)).toThrow();
+    expect(() => authorizeReceiptPersonEdit(invalid, 0, wife, child)).toThrow();
   });
 
   test('ungrouped receipts allow delegated claims only when the caller has verified creator rights', () => {
@@ -68,12 +68,12 @@ describe('Issue 3.24.1.3: representative authorizes edits within a single group'
       void unused;
       return person;
     });
-    expect(authorizeReceiptPersonEdit(individual, 0, 'wife-secret', child, true)).toMatchObject({
+    expect(authorizeReceiptPersonEdit(individual, 0, wife, child, true)).toMatchObject({
       actorIndex: 1,
       targetIndex: 3,
       delegated: false,
     });
-    expect(() => authorizeReceiptPersonEdit(individual, 0, 'wife-secret', child)).toThrow();
+    expect(() => authorizeReceiptPersonEdit(individual, 0, wife, child)).toThrow();
   });
 
   test('audits actor, target, action and timestamp without tokens, bounded to 20 entries', () => {

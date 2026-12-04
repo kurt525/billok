@@ -378,12 +378,14 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
         suite = source("e2e/assignment-chip-names.spec.ts")
         for old in ("/api/upload", "receipts.processReceipt", "guest-file-input", "FAKE_JPEG", "/en/split"):
             self.assertNotIn(old, suite)
-        self.assertIn("authedPasskeyContext", suite)
+        self.assertIn("loginWithQaZeroCounter", suite)
         self.assertIn("create-manual-group-receipt", suite)
         self.assertNotIn("workflow-manual", suite)
         self.assertIn("guest-count-input", suite)
         self.assertIn("share-for-claiming-btn", suite)
         self.assertIn("e2e/assignment-chip-names.spec.ts", source(".github/workflows/billok-ci.yml"))
+        self.assertIn("browserAccountMutation", suite)
+        self.assertNotIn(".addCookies(", suite)
 
     def test_split_item_uses_only_manual_receipts_and_signed_passkey(self):
         suite = source("e2e/split-item.spec.ts")
@@ -396,7 +398,7 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
 
     def test_confirm_dialogs_people_and_splits_migrated(self):
         mobile = source("e2e/confirm-dialogs-people-splits.spec.ts")
-        for required in ("authedPasskeyContext", "groups.addPlaceholder", "guest.createClaimSession",
+        for required in ("loginWithQaZeroCounter", "groups.addPlaceholder", "guest.createClaimSession",
                          "getByRole('alertdialog')", "currency: 'RUB'"):
             self.assertIn(required, mobile)
         for obsolete in ("/en/", "/api/upload", "receipts.processReceipt", "users.alice.password"):
@@ -404,28 +406,34 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
         self.assertNotIn("guest.createSplit", mobile)
         self.assertEqual(mobile.count("test('9.3:"), 2)
         self.assertIn("e2e/confirm-dialogs-people-splits.spec.ts", source(".github/workflows/billok-ci.yml"))
+        self.assertIn("browserAccountMutation", mobile)
+        self.assertNotIn(".addCookies(", mobile)
 
     def test_confirm_dialogs_manual_passkey(self):
         suite = source("e2e/confirm-dialogs-manual.spec.ts")
-        for required in ("authedPasskeyContext", "receipts.createManual", "receipts.saveForLater",
+        for required in ("loginWithQaZeroCounter", "receipts.createManual", "receipts.saveForLater",
                          "receipts.getReceiptItems", "getByRole('alertdialog')"):
             self.assertIn(required, suite)
         for dead in ("/en/", "FAKE_JPEG", "processReceipt", "password"):
             self.assertNotIn(dead, suite)
         self.assertEqual(suite.count("test('9.3:"), 3)
         self.assertIn("e2e/confirm-dialogs-manual.spec.ts", source(".github/workflows/billok-ci.yml"))
+        self.assertIn("browserAccountMutation", suite)
+        self.assertNotIn(".addCookies(", suite)
 
     def test_obsolete_confirm_dialog_suite_is_replaced_and_signed(self):
         self.assertFalse((ROOT / "e2e/confirm-dialogs.spec.ts").exists())
         last = source("e2e/confirm-dialogs-final.spec.ts")
-        for key in ("authedPasskeyContext", "expenses.create", "expenses.get",
-                    "guest.createClaimSession", "joinGuestSession", "rememberClaimIdentity",
+        for key in ("loginWithQaZeroCounter", "expenses.create", "expenses.get",
+                    "guest.createClaimSession", "joinBrowserGuest", "browserGuestIdentity",
                     "guest.getSession", "getByRole('alertdialog')", "currency: 'RUB'"):
             self.assertIn(key, last)
         for dead in ("/en/", "FAKE_JPEG", "/api/upload", "receipts.processReceipt", "users.alice.password"):
             self.assertNotIn(dead, last)
         self.assertEqual(last.count("test('9.3:"), 2)
         self.assertIn("e2e/confirm-dialogs-final.spec.ts", source(".github/workflows/billok-ci.yml"))
+        self.assertIn("browserAccountMutation", last)
+        self.assertNotIn(".addCookies(", last)
 
     def test_archive_receipt_only_uses_manual_qa_flow(self):
         self.assertFalse((ROOT / "e2e/groups-archive.spec.ts").exists())
@@ -454,7 +462,7 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
     def test_archive_legacy_ui_routes_migrated_to_russian_mobile(self):
         self.assertFalse((ROOT / "e2e/groups-archive.spec.ts").exists())
         modern = source("e2e/groups-archive-ui.spec.ts")
-        for key in ("authedPasskeyContext", "mobile-groups-search",
+        for key in ("loginWithQaZeroCounter", "mobile-groups-search",
                     "mobile-groups-archived-toggle", "getByRole('alertdialog')",
                     "groups.archive", "Восстановить из архива", "Группа в архиве"):
             self.assertIn(key, modern)
@@ -462,6 +470,8 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
             self.assertNotIn(dead, modern)
         self.assertEqual(modern.count("test('9.3:"), 2)
         self.assertIn("e2e/groups-archive-ui.spec.ts", source(".github/workflows/billok-ci.yml"))
+        self.assertIn("browserAccountMutation", modern)
+        self.assertNotIn(".addCookies(", modern)
 
     def test_archive_access_ui_replaces_five_obsolete_cases(self):
         self.assertFalse((ROOT / "e2e/groups-archive.spec.ts").exists())
@@ -592,7 +602,7 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
         for obsolete in ("guest-file-input", "scan-file-input", "test-receipt.png", "/en/", "FAKE_PNG", "FAKE_JPEG"):
             self.assertNotIn(obsolete, suite)
         self.assertFalse((ROOT / "e2e/test-receipt.png").exists())
-        self.assertIn("authedPasskeyContext", suite)
+        self.assertIn("loginWithQaZeroCounter", suite)
         self.assertIn("receipts.createManual", suite)
         # The original three cases remain covered, but two now exercise the
         # single TASK-BILLOK-002 creation flow instead of a removed switch.
@@ -603,6 +613,8 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
         self.assertEqual(suite.count("test('TASK-BILLOK-002:"), 2)
         self.assertEqual(suite.count("test('9.3:"), 1)
         self.assertIn("e2e/claim-share-link.spec.ts", source(".github/workflows/billok-ci.yml"))
+        self.assertIn("browserAccountMutation", suite)
+        self.assertNotIn(".addCookies(", suite)
 
     def test_only_russian_internal_locale_rewrite_remains(self):
         paths = source("src/lib/locale-paths.ts")
@@ -612,7 +624,10 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
             self.assertNotIn(obsolete, paths + middleware)
         self.assertIn("pathname !== '/ru' && !pathname.startsWith('/ru/')", paths)
         self.assertIn("stripLocalePrefix(pathname)", middleware)
-        self.assertIn("internalRussianPath ? NextResponse.next()", middleware)
+        self.assertRegex(middleware, r"internalRussianPath\s*\? NextResponse\.next\(\{ request: \{ headers: forwardedHeaders \} \}\)")
+        self.assertIn("forwardedHeaders.delete(PAGE_TARGET_HEADER)", middleware)
+        self.assertIn("readPageTargetStamp", middleware)
+        self.assertIn("makePageTargetStamp", middleware)
         self.assertNotIn("NextResponse.redirect(url, 308)", middleware)
         self.assertIn("trustedApiMutation", middleware)
         self.assertIn("getToken", middleware)
@@ -629,7 +644,14 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
             self.assertNotIn("useLocale()", component)
         self.assertIn("signOut({ callbackUrl: '/login' })", login)
         self.assertIn("startAuthentication", login)
-        self.assertIn("signIn('passkey'", login)
+        self.assertIn("signInWithBrowserProof(proof.loginTicket, callbackPath)", login)
+        proof = source("src/lib/browser-enrollment-client.ts")
+        self.assertIn("getCsrfToken()", proof)
+        self.assertIn("'/api/auth/callback/passkey'", proof)
+        self.assertIn("new URLSearchParams({ ticket, csrfToken, callbackUrl: target.href })", proof)
+        self.assertIn("signedHeaders(path, body, 'POST', { kind: 'ENROLL', id: null })", proof)
+        self.assertIn("target.origin !== window.location.origin", proof)
+        self.assertIn("result.origin !== window.location.origin", proof)
         self.assertIn("registerMutation.mutateAsync", registration)
 
 

@@ -1,12 +1,12 @@
 import { NextResponse } from 'next/server';
 import type { RegistrationResponseJSON } from '@simplewebauthn/server';
 import type { Session } from 'next-auth';
-import { auth } from '@/server/auth';
+import { verifiedAccountSession } from '@/server/lib/verified-account-request';
 import { recordOwnerSecurityEvent } from '@/server/lib/security-event-audit';
 import { db } from '@/server/db';
 import { requireOwner } from '@/server/lib/owner-access';
 import { allowOwnerWebAuthnRequest } from '@/server/lib/owner-webauthn-burst';
-import { ownerSessionFingerprint } from '@/server/lib/owner-passkey-action-approval';
+import { verifiedOwnerApproval } from '@/server/lib/owner-passkey-action-approval';
 import { finishAdditionalOwnerPasskey, OWNER_ADD_BINDING_COOKIE } from '@/server/lib/owner-passkey-add';
 import { readBillokWebAuthnRelyingParty } from '@/server/lib/webauthn-relying-party';
 
@@ -41,7 +41,7 @@ async function performAuditedOwnerPost(request: Request, session: Session | null
     const result = await finishAdditionalOwnerPasskey({
       db,
       userId: session.user.id,
-      sessionHash: ownerSessionFingerprint(request.headers),
+      ...(await verifiedOwnerApproval(db, request, session.user.id)),
       bindingSecret: secret,
       approvalToken: payload.approvalToken,
       response: payload.response,
@@ -61,7 +61,7 @@ async function performAuditedOwnerPost(request: Request, session: Session | null
 }
 
 export async function POST(request: Request) {
-  const session = await auth().catch(() => null);
+  const session = await verifiedAccountSession(db, request).catch(() => null);
   let response: Response;
   try {
     response = await performAuditedOwnerPost(request, session);

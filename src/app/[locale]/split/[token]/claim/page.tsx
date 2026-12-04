@@ -7,6 +7,13 @@ import { use, useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { useSession } from 'next-auth/react';
 import { useLocale, useTranslations } from 'next-intl';
 import { trpc } from '@/lib/trpc';
+import { connectReceiptEvents } from '@/lib/receipt-event-stream';
+import {
+  exchangeGuestLink,
+  previewGuestLink,
+  resumeGuestBrowserSession,
+  GuestLinkRequestError,
+} from '@/lib/browser-enrollment-client';
 import { MAX_GUEST_NAME_LENGTH } from '@/lib/guest-name-limit';
 import { GUEST_PRESENCE_HEARTBEAT_MS } from '@/lib/guest-presence';
 import { guestPresenceSummary } from '@/lib/guest-presence-summary';
@@ -14,16 +21,18 @@ import { formatCents, centsToDecimal, isValidMoneyInput, parseToCents, MAX_MONEY
 import { copyToClipboard } from '@/lib/clipboard';
 import {
   canAdoptAnswer,
+  sameStoredClaimIdentity,
+  type StoredClaimIdentity,
   claimLivePollInterval,
   getStoredClaimIdentity,
   isSessionLost,
   joinKeyFor,
   needsMembershipCheck,
+  claimNameFromFreshSnapshot,
   newRequestKey,
   personalLinkHash,
   readPersonalLinkToken,
   removeStoredClaimIdentity,
-  resumeOutcome,
   setStoredClaimIdentity,
   shouldRetryResume,
   type ClaimIdentity,
@@ -218,7 +227,6 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
   const [knownPartsDrafts, setKnownPartsDrafts] = useState<Record<number, string>>({});
   const [finalizationOrganizerEmail, setFinalizationOrganizerEmail] = useState('');
   const [presenceConnectionLost, setPresenceConnectionLost] = useState(false);
-  const presenceDeviceId = useRef<string | null>(null);
   // People are tracked by id, not index: someone's index changes when anyone listed before them
   // is removed, on any device. Indexes are looked up in the session as last loaded (below).
   // This device's person, once it joined or resumed
@@ -270,7 +278,10 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
     url: string;
     rotationCount: number;
   } | null>(null);
-  const [rotateLinkFor, setRotateLinkFor] = useState<{ personId: string; name: string } | null>(null);
+  const [rotateLinkFor, setRotateLinkFor] = useState<{
+    personId: string;
+    name: string;
+  } | null>(null);
   // Reuse the same request key after a lost response, otherwise a second click
   // could accidentally invalidate the already minted replacement link.
   const pendingRotation = useRef<{ personId: string; requestKey: string } | null>(null);
@@ -321,84 +332,22 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
     refreshLiveSession.current = () => void utils.guest.getSession.invalidate({ token });
   }, [token, utils]);
   useEffect(() => {
-    if (session.data?.status === 'FINALIZED' || session.error?.data?.httpStatus === 404) return;
-    if (typeof EventSource === 'undefined') return;
-    // Possessing only an invitation/share URL is NOT sufficient to receive
-    // live notifications. An authenticated creator or a verified guest with
-    // this device's personal token may establish a receipt-scoped SSE ticket.
-    if (!identity && !authSession?.user?.id) return;
-    const url = '/api/guest/' + encodeURIComponent(token) + '/events';
-    const credential = identity ? { personId: identity.personId, personToken: identity.personToken } : {};
-    const controller = new AbortController();
-    let closed = false;
-    let stopped = false;
-    let attempts = 0;
-    let events: EventSource | null = null;
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    let renewalTimer: ReturnType<typeof setTimeout> | null = null;
-    const refresh = () => refreshLiveSession.current();
-    const retry = () => {
-      if (closed || stopped || controller.signal.aborted) return;
-      setLiveStreamConnected(false);
-      events?.close();
-      events = null;
-      if (renewalTimer) clearTimeout(renewalTimer);
-      renewalTimer = null;
-      if (retryTimer) clearTimeout(retryTimer);
-      // Reissue credentials over POST on each reconnect; an expired cookie
-      // never becomes an unbounded bearer credential.
-      retryTimer = setTimeout(() => void connect(), Math.min(30_000, 2000 * 2 ** Math.min(attempts++, 4)));
-    };
-    const connect = async () => {
-      if (closed || stopped || controller.signal.aborted) return;
-      try {
-        const ticket = await fetch(url, {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(credential),
-          cache: 'no-store',
-          signal: controller.signal,
-        });
-        if (!ticket.ok) {
-          // Invalid/rotated credentials: keep polling instead of leaking SSE.
-          return retry();
-        }
-        if (closed || stopped || controller.signal.aborted) return;
-        events?.close();
-        const source = new EventSource(url);
-        events = source;
-        source.addEventListener('ready', () => {
-          attempts = 0;
-          setLiveStreamConnected(true);
-          refresh();
-          // Refresh short-lived HttpOnly authorization while this tab stays
-          // open, without putting any personal token into a GET URL.
-          if (renewalTimer) clearTimeout(renewalTimer);
-          renewalTimer = setTimeout(() => {
-            source.close();
-            void connect();
-          }, 4 * 60_000);
-        });
-        source.addEventListener('changed', refresh);
-        source.addEventListener('gone', () => {
-          stopped = true;
-          setLiveStreamConnected(false);
-          source.close();
-          refresh();
-        });
-        source.onerror = retry;
-      } catch {
-        retry();
-      }
-    };
-    void connect();
+    if (
+      session.data?.status === 'FINALIZED' ||
+      session.error?.data?.httpStatus === 404 ||
+      (!identity && !authSession?.user?.id)
+    )
+      return;
+    const disconnect = connectReceiptEvents(token, identity?.personToken, {
+      ready: () => {
+        setLiveStreamConnected(true);
+        refreshLiveSession.current();
+      },
+      changed: () => refreshLiveSession.current(),
+      disconnected: () => setLiveStreamConnected(false),
+    });
     return () => {
-      closed = true;
-      controller.abort();
-      events?.close();
-      if (retryTimer) clearTimeout(retryTimer);
-      if (renewalTimer) clearTimeout(renewalTimer);
+      disconnect();
       setLiveStreamConnected(false);
     };
   }, [token, identity, authSession?.user?.id, session.data?.status, session.error?.data?.httpStatus]);
@@ -488,18 +437,25 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
     );
   };
 
+  const identityAdoptedAt = useRef(0);
   // 3.6.1: when the verified BillOK owner joins after a guest named Илья,
   // the server changes only that guest's label. Inform the holder on their
   // next session poll; never alter their token, person ID or assigned shares.
   // This also reports a creator's later correction of the guest's name.
   useEffect(() => {
     if (!identity || !session.data) return;
-    const current = session.data.people.find((person) => person.id === identity.personId);
-    const stored = getStoredClaimIdentity(token);
-    if (!current || !stored || stored.personToken !== identity.personToken || stored.name === current.name) return;
-    setStoredClaimIdentity(token, { name: current.name, personToken: identity.personToken });
-    toast.info(t('nameChangedNotice', { name: current.name }));
-  }, [identity, session.data, token, t]);
+    const person = session.data.people.find((person) => person.id === identity.personId);
+    const freshName = claimNameFromFreshSnapshot({
+      identity,
+      stored: getStoredClaimIdentity(token),
+      person,
+      adoptedAt: identityAdoptedAt.current,
+      loadedAt: session.dataUpdatedAt,
+    });
+    if (freshName === null) return;
+    setStoredClaimIdentity(token, { name: freshName, personToken: identity.personToken });
+    toast.info(t('nameChangedNotice', { name: freshName }));
+  }, [identity, session.data, session.dataUpdatedAt, token, t]);
 
   function setIdentity(next: { personId: string; personToken: string } | null) {
     identityRef.current = next;
@@ -574,14 +530,12 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
     !!identity?.personId &&
     !!session.data?.people.some((person) => person.id === identity.personId && person.hasJoined);
   // No heartbeat from hidden tabs: only a visible connected page counts as online.
-  // One stable device ID per open tab; reloading creates a new device, while
-  // a second tab keeps its own heartbeat. TTL resolves lost network/closed pages.
+  // The server binds presence to this verified browser session. TTL
+  // resolves lost network/closed pages; a reload does not create another device.
   useEffect(() => {
     if (!identity?.personId || !identity.personToken || !myPresenceReady || session.data?.status !== 'CLAIMING') {
       return;
     }
-    if (presenceDeviceId.current === null) presenceDeviceId.current = newRequestKey();
-    const deviceId = presenceDeviceId.current;
     let disposed = false;
     let sending = false;
     const beat = async () => {
@@ -597,7 +551,6 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
           token,
           personId: identity.personId,
           personToken: identity.personToken,
-          deviceId,
         });
         if (!disposed) setPresenceConnectionLost(false);
       } catch {
@@ -675,6 +628,7 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
   });
 
   const autoRejoinAttempted = useRef(false);
+  const membershipCheckedThrough = useRef(0);
   // Set synchronously when a join or resume starts. `joining` below comes from React state,
   // which only updates after a render, so a fast double tap could otherwise send two joins.
   // The server would return the same person for both (same join key), but the second spends
@@ -683,12 +637,14 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
   // Person token from a personal link (#me=...) this page was opened with, if any
   const linkedToken = useRef<string | null>(null);
   // The person a personal link names, waiting for the user to confirm it's them
-  const [linkOffer, setLinkOffer] = useState<ClaimIdentity | null>(null);
+  const [linkOffer, setLinkOffer] = useState<{
+    personId: string;
+    name: string;
+    replaces: StoredClaimIdentity | null;
+  } | null>(null);
+  const [linkBusy, setLinkBusy] = useState(false);
   // A temporary failed lookup must not discard the only recovery credential.
   const [linkRecoveryFailed, setLinkRecoveryFailed] = useState(false);
-  // A personal link the user accepted, while it's looked up again: the card may have been open
-  // while its person was removed
-  const confirmedLinkToken = useRef<string | null>(null);
   // The join this page sent and hasn't seen succeed (see startJoin). Kept in memory, not in
   // storage: a stored pending key could be read and redeemed for the person before this device
   // holds their token. A reload therefore can't replay a lost join.
@@ -705,10 +661,10 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
     setLinkRecoveryFailed(false);
     setLinkOffer(null);
     linkedToken.current = null;
-    confirmedLinkToken.current = null;
     // A link left in the address bar (e.g. its lookup failed and the user joined instead) is
     // settled too, so a reload doesn't offer it again
     removePersonalLinkFromAddressBar();
+    identityAdoptedAt.current = Date.now();
     setIdentity({ personId: adopted.personId, personToken: adopted.personToken });
     setStoredClaimIdentity(token, { name: adopted.name, personToken: adopted.personToken });
     pendingJoin.current = null;
@@ -746,61 +702,23 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
       joinInFlight.current = false;
     },
   });
-  // A returning device finds its person by token (names can be edited by anyone): the token
-  // this device stored, or one from a personal link. See resumeOutcome for what each answer
-  // does, and shouldRetryResume for which failures are retried.
+  // Resume a stored selector with the browser key. A link secret never
+  // enters this mutation, and a stale response cannot clear another tab.
   const resumeSession = trpc.guest.resumeSession.useMutation({
     retry: (failureCount, error) => shouldRetryResume(failureCount, error.data?.httpStatus),
     onSuccess: (data, variables) => {
-      const confirmed = variables.personToken === confirmedLinkToken.current;
-      const fromLink = variables.personToken === linkedToken.current;
-      // The link got a definite answer (someone holds its token, or nobody does), so it can
-      // leave the address bar. After an error it stays, so a reload can try it again.
-      if (fromLink) {
-        removePersonalLinkFromAddressBar();
-        setLinkRecoveryFailed(false);
-      }
-      const outcome = resumeOutcome({
-        found: data !== null,
-        fromLink,
-        confirmed,
-        personToken: variables.personToken,
-        storedToken: getStoredClaimIdentity(token)?.personToken,
-        storedAtStart: storedWhenSent.current,
-      });
-      if (data && outcome === 'confirm') {
-        // Don't silently become someone else (a personal link can be mis-shared). Also asks again
-        // when the user accepted but another tab became someone else meanwhile: the card now
-        // says who continuing replaces.
-        confirmedLinkToken.current = null;
-        setLinkOffer({ ...data, personToken: variables.personToken });
-      } else if (data && outcome === 'adopt') {
-        adoptIdentity({ ...data, personToken: variables.personToken });
-        if (confirmed) toast.success(t('continuingAs', { name: data.name }));
-      } else if (outcome === 'linkInvalid') {
-        // The user opened a personal link on purpose, so say why it didn't work
-        toast.error(t('personalLinkInvalid'));
-        setLinkOffer(null);
+      if (getStoredClaimIdentity(token)?.personToken !== variables.personToken) {
         setTimeout(resumeStoredIdentity, 0);
-      } else if (outcome === 'forget') {
-        removeStoredClaimIdentity(token);
-      } else if (outcome === 'stale') {
-        setTimeout(resumeStoredIdentity, 0);
-      }
-    },
-    onError: (error, variables) => {
-      if (variables.personToken !== linkedToken.current) return;
-      // No definite server answer: leave the #me credential in the URL.
-      setLinkRecoveryFailed(true);
-      toast.error(localizedTrpcError(error, tc('errors.generic')));
-      if (variables.personToken === confirmedLinkToken.current) {
-        // A failed acceptance retains its confirmation card.
-        confirmedLinkToken.current = null;
         return;
       }
-      setLinkOffer(null);
-      // Never silently replace this credential with another stored identity.
+      if (data) adoptIdentity({ ...data, personToken: variables.personToken });
+      else {
+        removeStoredClaimIdentity(token);
+        if (identityRef.current?.personToken === variables.personToken) setIdentity(null);
+        void session.refetch();
+      }
     },
+    onError: (error) => toast.error(localizedTrpcError(error, tc('errors.generic'))),
     onSettled: () => {
       joinInFlight.current = false;
     },
@@ -834,17 +752,32 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
       joinInFlight.current = false;
     },
   });
-  const joining = joinSession.isPending || joinGuestSlot.isPending || resumeSession.isPending;
+  const recoverCreator = trpc.guest.recoverCreatorSession.useMutation({
+    onSuccess: (data) => {
+      if (
+        !canAdoptAnswer({
+          personToken: data.personToken,
+          storedAtStart: storedWhenSent.current,
+          storedNow: getStoredClaimIdentity(token)?.personToken,
+        })
+      ) {
+        setTimeout(resumeStoredIdentity, 0);
+        return;
+      }
+      adoptIdentity(data);
+    },
+    onError: (error) => toast.error(localizedTrpcError(error, tc('errors.generic'))),
+    onSettled: () => {
+      joinInFlight.current = false;
+    },
+  });
+  const ownPersonalLink = trpc.guest.getOwnGuestPersonalLink.useMutation();
+  const joining =
+    joinSession.isPending || joinGuestSlot.isPending || resumeSession.isPending || recoverCreator.isPending || linkBusy;
 
-  // Resume whoever this device is stored as: when a personal link doesn't work out, or when an
-  // answer came back for a token that's no longer stored. Called on the next tick from
-  // resumeSession callbacks (after its onSettled has run), and directly by declineLinkOffer.
-  // Does nothing while a join or resume is in flight: that request's answer decides, and it
-  // reads the link refs cleared here.
   function resumeStoredIdentity() {
     if (joinInFlight.current) return;
     linkedToken.current = null;
-    confirmedLinkToken.current = null;
     const stored = getStoredClaimIdentity(token);
     if (!stored) return;
     joinInFlight.current = true;
@@ -852,38 +785,104 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
     resumeSession.mutate({ token, personToken: stored.personToken });
   }
 
-  // Look the link's token up again rather than trusting the card (its person may have been
-  // removed since it opened). Does nothing
-  // once the card was declined, even in the same tick before it re-renders (declining clears
-  // linkedToken).
-  function acceptLinkOffer() {
-    if (!linkOffer || joinInFlight.current || linkedToken.current !== linkOffer.personToken) return;
+  // Preview and confirmation are separate. Preview issues no browser
+  // session; the secret exists only in this page's transient link ref.
+  async function inspectPersonalLink() {
+    const secret = linkedToken.current;
+    if (!secret || joinInFlight.current) return;
     joinInFlight.current = true;
-    confirmedLinkToken.current = linkOffer.personToken;
-    storedWhenSent.current = getStoredClaimIdentity(token)?.personToken;
-    resumeSession.mutate({ token, personToken: linkOffer.personToken });
+    setLinkBusy(true);
+    setLinkRecoveryFailed(false);
+    const before = getStoredClaimIdentity(token);
+    let fallback = false;
+    try {
+      const offer = await previewGuestLink(token, secret);
+      if (linkedToken.current !== secret) return;
+      removePersonalLinkFromAddressBar();
+      // Reopening one's own link should not require an extra confirmation.
+      // Compare only after an independently authenticated resume.
+      if (before) {
+        const resumed = await resumeGuestBrowserSession(token, before.personToken).catch(() => null);
+        if (resumed?.personId === offer.personId && getStoredClaimIdentity(token)?.personToken === before.personToken) {
+          adoptIdentity({ personId: resumed.personId, name: resumed.name, personToken: resumed.sessionId });
+          return;
+        }
+      }
+      setLinkOffer({ ...offer, replaces: getStoredClaimIdentity(token) });
+    } catch (error) {
+      if (error instanceof GuestLinkRequestError && error.status === 404) {
+        removePersonalLinkFromAddressBar();
+        linkedToken.current = null;
+        setLinkOffer(null);
+        toast.error(t('personalLinkInvalid'));
+        fallback = true;
+      } else {
+        setLinkRecoveryFailed(true);
+        toast.error(tc('errors.generic'));
+      }
+    } finally {
+      joinInFlight.current = false;
+      setLinkBusy(false);
+      if (fallback) resumeStoredIdentity();
+    }
   }
 
-  // Guarded like accept: both buttons can be tapped before `joining` disables them
+  async function acceptLinkOffer() {
+    const secret = linkedToken.current,
+      offer = linkOffer;
+    if (!offer || !secret || joinInFlight.current) return;
+    const current = getStoredClaimIdentity(token);
+    // A stale confirmation card must not replace a different person who
+    // joined from another tab after it was rendered. Show the new card and
+    // require another explicit click, without even exchanging the secret.
+    if (!sameStoredClaimIdentity(offer.replaces, current)) {
+      setLinkOffer({ ...offer, replaces: current });
+      return;
+    }
+
+    joinInFlight.current = true;
+    setLinkBusy(true);
+    const storedAtStart = current?.personToken;
+    try {
+      const result = await exchangeGuestLink(token, secret);
+      if (linkedToken.current !== secret) return;
+      if (
+        result.personId !== offer.personId ||
+        !canAdoptAnswer({
+          personToken: result.sessionId,
+          storedAtStart,
+          storedNow: getStoredClaimIdentity(token)?.personToken,
+        })
+      ) {
+        setLinkOffer({ personId: result.personId, name: result.name, replaces: getStoredClaimIdentity(token) });
+        return;
+      }
+      adoptIdentity({ personId: result.personId, name: result.name, personToken: result.sessionId });
+      toast.success(t('continuingAs', { name: result.name }));
+    } catch (error) {
+      if (error instanceof GuestLinkRequestError && error.status === 404) {
+        toast.error(t('personalLinkInvalid'));
+        setLinkOffer(null);
+        setLinkRecoveryFailed(true);
+      } else toast.error(tc('errors.generic'));
+    } finally {
+      joinInFlight.current = false;
+      setLinkBusy(false);
+    }
+  }
   function declineLinkOffer() {
     if (joinInFlight.current) return;
     setLinkOffer(null);
+    setLinkRecoveryFailed(false);
+    removePersonalLinkFromAddressBar();
     resumeStoredIdentity();
   }
-
   function retryPendingPersonalLink() {
-    const pending = linkedToken.current;
-    if (!pending || joinInFlight.current) return;
-    joinInFlight.current = true;
-    storedWhenSent.current = getStoredClaimIdentity(token)?.personToken;
-    setLinkRecoveryFailed(false);
-    resumeSession.mutate({ token, personToken: pending });
+    void inspectPersonalLink();
   }
-
   function abandonPendingPersonalLink() {
     if (joinInFlight.current) return;
     linkedToken.current = null;
-    confirmedLinkToken.current = null;
     setLinkRecoveryFailed(false);
     setLinkOffer(null);
     removePersonalLinkFromAddressBar();
@@ -946,42 +945,43 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
   useEffect(() => {
     if (autoRejoinAttempted.current || identity !== null || !session.data) return;
 
-    const personToken = linkedToken.current ?? getStoredClaimIdentity(token)?.personToken;
-    if (!personToken) return;
-
-    // A join the user already started wins; resuming now could adopt a different person
     if (joinInFlight.current) return;
+    if (linkedToken.current) {
+      autoRejoinAttempted.current = true;
+      void inspectPersonalLink();
+      return;
+    }
+    const stored = getStoredClaimIdentity(token);
+    if (!stored) return;
     autoRejoinAttempted.current = true;
-    joinInFlight.current = true;
-    storedWhenSent.current = getStoredClaimIdentity(token)?.personToken;
-    resumeSession.mutate({ token, personToken });
+    resumeStoredIdentity();
   }, [session.data]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // The creator is already account-bound by 3.7.1. After changing browser or
-  // losing localStorage, recover their server-bound creator row without
-  // occupying any guest place. Do not override a personal link in progress.
+  // Recover the author's stable row independently of guest-slot mode or
+  // receipt status. Never override an explicit personal-link decision.
   useEffect(() => {
     if (
       autoCreatorJoinAttempted.current ||
-      !session.data?.receiptData.guestSlotsMode ||
-      !session.data.isCreator ||
+      !session.data?.isCreator ||
       !authSession?.user ||
       identity ||
       joinInFlight.current ||
-      getStoredClaimIdentity(token)?.personToken ||
-      linkedToken.current
+      joining ||
+      getStoredClaimIdentity(token) ||
+      linkedToken.current ||
+      linkOffer
     )
       return;
-    const creatorId = session.data.receiptData.organizerPersonId;
-    if (!creatorId) return;
+    if (!session.data.receiptData.organizerPersonId) return;
     autoCreatorJoinAttempted.current = true;
-    startGuestSlotJoin({ slotId: creatorId, name: authSession.user.name || session.data.people[0]?.name || '' });
-  }, [session.data, authSession, identity]); // eslint-disable-line react-hooks/exhaustive-deps
+    joinInFlight.current = true;
+    storedWhenSent.current = undefined;
+    recoverCreator.mutate({ token });
+  }, [session.data, authSession, identity, joining, linkOffer]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Someone on another device may remove this device's person. Their id missing from the session
   // as loaded doesn't prove it, so ask the server by token (see needsMembershipCheck).
   // The time of the last load checked, or of becoming this device's person (see adoptIdentity)
-  const membershipCheckedThrough = useRef(0);
   const checkMembership = trpc.guest.resumeSession.useMutation({
     onSuccess: (data, variables) => {
       if (data !== null || identityRef.current?.personToken !== variables.personToken) return;
@@ -1121,10 +1121,21 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
 
   // Share this person's own link, so they can continue as themselves on another device
   async function sharePersonalLink() {
-    if (!personToken) return;
+    if (!personToken || ownPersonalLink.isPending) return;
+    const selector = personToken;
+    let secret: string;
+    try {
+      const result = await ownPersonalLink.mutateAsync({ token, personToken: selector });
+      if (identityRef.current?.personToken !== selector || identityRef.current?.personId !== result.personId) return;
+      secret = result.linkSecret;
+    } catch (error) {
+      toast.error(localizedTrpcError(error as { message: string; data?: { code?: string } }, tc('errors.generic')));
+      return;
+    }
+    ownPersonalLink.reset();
     const url = new URL(window.location.href);
     url.search = '';
-    url.hash = personalLinkHash(personToken);
+    url.hash = personalLinkHash(secret);
     const link = url.toString();
     // Web Share opens the device's share sheet (Messages, AirDrop, email); it only exists in a
     // secure context (HTTPS or localhost), otherwise the link is copied
@@ -1237,7 +1248,7 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
     person: { id: string; name: string; hasJoined: boolean; guestSlotNumber?: number; personalLinkReady?: boolean },
     idx: number,
   ) => {
-    if (!data.isCreator || !data.receiptData.guestSlotsMode || person.guestSlotNumber === undefined) return null;
+    if (!data.isCreator || (person.guestSlotNumber === undefined && person.personalLinkReady !== true)) return null;
     if (!person.hasJoined || !person.personalLinkReady) {
       return (
         <span className="w-full text-xs text-muted-foreground" data-testid={'creator-guest-link-pending-' + idx}>
@@ -1463,6 +1474,7 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
       variant="outline"
       size="sm"
       onClick={sharePersonalLink}
+      disabled={ownPersonalLink.isPending}
       className="min-h-11 w-full min-w-0 max-w-full whitespace-normal [overflow-wrap:anywhere] text-center leading-tight sm:w-auto"
       data-testid="personal-link-btn"
     >
@@ -1527,38 +1539,39 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
           </CardContent>
         </Card>
       )}
-      {data.isCreator && data.receiptData.guestSlotsMode && (
-        <Card className="min-w-0" data-testid="creator-personal-links">
-          <CardContent className="min-w-0 space-y-3 py-4">
-            <h3 className="font-semibold">{t('participantLinksTitle')}</h3>
-            {data.people.map((person, idx) =>
-              person.guestSlotNumber === undefined ? null : (
-                <div
-                  key={person.id}
-                  className="min-w-0 space-y-2 border-t pt-3"
-                  data-testid={'creator-link-person-' + idx}
-                >
-                  <p className="font-medium [overflow-wrap:anywhere]">{person.name}</p>
-                  {creatorGuestLinkControls(person, idx)}
-                </div>
-              ),
-            )}
-          </CardContent>
-        </Card>
-      )}
+      {data.isCreator &&
+        data.people.some((person) => person.guestSlotNumber !== undefined || person.personalLinkReady === true) && (
+          <Card className="min-w-0" data-testid="creator-personal-links">
+            <CardContent className="min-w-0 space-y-3 py-4">
+              <h3 className="font-semibold">{t('participantLinksTitle')}</h3>
+              {data.people.map((person, idx) =>
+                person.guestSlotNumber === undefined && person.personalLinkReady !== true ? null : (
+                  <div
+                    key={person.id}
+                    className="min-w-0 space-y-2 border-t pt-3"
+                    data-testid={'creator-link-person-' + idx}
+                  >
+                    <p className="font-medium [overflow-wrap:anywhere]">{person.name}</p>
+                    {creatorGuestLinkControls(person, idx)}
+                  </div>
+                ),
+              )}
+            </CardContent>
+          </Card>
+        )}
     </section>
   );
 
   // Asks before this device becomes the person a personal link names. If this device joined
   // as someone else, says so: continuing replaces them here, and only their own personal link
   // brings them back.
-  const replacedIdentity = linkOffer && getStoredClaimIdentity(token);
+  const replacedIdentity = linkOffer?.replaces;
   const linkOfferCard = linkOffer && (
     <Card className="border-primary/40" data-testid="personal-link-offer">
       <CardContent className="space-y-3 py-4">
         <p className="font-medium">{t('personalLinkOfferTitle', { name: linkOffer.name })}</p>
         <p className="text-sm text-muted-foreground">{t('personalLinkOfferBody', { name: linkOffer.name })}</p>
-        {replacedIdentity && replacedIdentity.personToken !== linkOffer.personToken && (
+        {replacedIdentity && (
           <p className="text-sm text-muted-foreground" data-testid="personal-link-offer-replaces">
             {t('personalLinkOfferReplaces', { current: replacedIdentity.name, name: linkOffer.name })}
           </p>

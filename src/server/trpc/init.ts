@@ -1,49 +1,68 @@
 import { initTRPC } from '@trpc/server';
 import superjson from 'superjson';
 import { z } from 'zod';
-import { cookies } from 'next/headers';
-import { auth } from '../auth';
+import { verifiedAccountSession } from '../lib/verified-account-request';
+import { verifiedGuestRequest } from '../lib/verified-guest-request';
 import { db } from '../db';
 import { logger } from '../lib/logger';
-import { currentImpersonationSessionBinding, verifiedImpersonationSession } from '../lib/impersonation-session';
+import {
+  currentImpersonationSessionBinding,
+  verifiedImpersonationSession,
+  resolveLiveImpersonation,
+  readImpersonationCookie,
+} from '../lib/impersonation-session';
 import { AppError, errorShape } from '../lib/app-error';
 import { isAllowedRegistrationEmailDomain } from '../lib/registration-email-domain';
 import { recordOwnerSecurityEvent, securityTargetFromInput } from '../lib/security-event-audit';
 import { LOCALE_HEADER, localeFromHeader } from '@/lib/locale-header';
 import { defaultLocale } from '@/i18n/routing';
 
-const IMPERSONATE_COOKIE = 'sharetab-impersonate';
-
 export const createTRPCContext = async (opts?: { req?: Request }) => {
-  const authenticatedSession = await auth();
+  const [authenticatedSession, guest] = opts?.req
+    ? await Promise.all([verifiedAccountSession(db, opts.req), verifiedGuestRequest(db, opts.req)])
+    : ([null, null] as const);
   // The effective identity belongs to this tRPC request only. Never mutate
   // the original Auth.js result shared with authentication infrastructure.
-  const session = authenticatedSession
+  let session = authenticatedSession
     ? { ...authenticatedSession, ...(authenticatedSession.user ? { user: { ...authenticatedSession.user } } : {}) }
     : authenticatedSession;
   const headers = opts?.req?.headers ?? new Headers();
 
   let impersonating: ReturnType<typeof verifiedImpersonationSession> = null;
-  try {
-    const cookieStore = await cookies();
-    const raw = cookieStore.get(IMPERSONATE_COOKIE)?.value;
-    if (raw && session?.user?.id && opts?.req) {
-      const binding = await currentImpersonationSessionBinding(opts.req, session.user.id);
-      if (binding) {
-        const data = verifiedImpersonationSession(raw, session.user.id, binding);
-        if (data) {
-          impersonating = data;
-          // The owner JWT remains unchanged; only this tRPC request acts as the
-          // target. All owner-only procedures reject an impersonation context.
-          session.user = { ...session.user, id: data.targetId, name: data.targetName, email: data.targetEmail };
+  let invalidImpersonation = false;
+  // A cookie is a request to operate in a restricted mode, not a grant.
+  // Never silently fall back to the real owner if that mode is invalid.
+  if (session?.user?.id && opts?.req) {
+    try {
+      const modeCookie = readImpersonationCookie(headers);
+      if (modeCookie) {
+        invalidImpersonation = true;
+        const binding = await currentImpersonationSessionBinding(db, opts.req, session.user.id);
+        const data =
+          binding && modeCookie.value ? verifiedImpersonationSession(modeCookie.value, session.user.id, binding) : null;
+        const live = data ? await resolveLiveImpersonation(db, data) : null;
+        if (live) {
+          impersonating = live;
+          invalidImpersonation = false;
+          session.user = { ...session.user, id: live.targetId, name: live.targetName, email: live.targetEmail };
         }
       }
+    } catch {
+      invalidImpersonation = true;
     }
-  } catch {
-    // Invalid/replayed/expired impersonation data never grants target access.
+    if (invalidImpersonation) session = null;
   }
 
-  return { session, db, headers, impersonating, locale: localeFromHeader(headers.get(LOCALE_HEADER)) };
+  return {
+    request: opts?.req ?? null,
+    session,
+    guest,
+    db,
+    headers,
+    impersonating,
+    ...(invalidImpersonation ? { invalidImpersonation: true as const } : {}),
+    locale: localeFromHeader(headers.get(LOCALE_HEADER)),
+  };
 };
 
 export type TRPCContext = Awaited<ReturnType<typeof createTRPCContext>>;

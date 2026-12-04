@@ -1,6 +1,6 @@
 import { cookies } from 'next/headers';
 import type { Session } from 'next-auth';
-import { auth } from '@/server/auth';
+import { verifiedAccountSession } from '@/server/lib/verified-account-request';
 import { recordOwnerSecurityEvent } from '@/server/lib/security-event-audit';
 import { readBoundedJson } from '@/server/lib/read-bounded-json';
 import { db } from '@/server/db';
@@ -9,7 +9,7 @@ import { isAllowedRegistrationEmailDomain } from '@/server/lib/registration-emai
 import { logAdminAction } from '@/server/trpc/routers/admin';
 import { signPayload } from '@/server/lib/signed-cookie';
 import { currentImpersonationSessionBinding, verifiedImpersonationSession } from '@/server/lib/impersonation-session';
-import { ownerSessionFingerprint, consumeOwnerPasskeyActionProof } from '@/server/lib/owner-passkey-action-approval';
+import { verifiedOwnerApproval, consumeOwnerPasskeyActionProof } from '@/server/lib/owner-passkey-action-approval';
 
 const COOKIE_NAME = 'sharetab-impersonate';
 
@@ -29,7 +29,7 @@ async function performAuditedOwnerPost(req: Request, session: Session | null) {
   const cookieStore = await cookies();
   // Never start another impersonation while the mode cookie is present.
   if (cookieStore.get(COOKIE_NAME)) return Response.json({ error: 'Доступ запрещён' }, { status: 403 });
-  const binding = await currentImpersonationSessionBinding(req, session.user.id);
+  const binding = await currentImpersonationSessionBinding(db, req, session.user.id);
   if (!binding) return Response.json({ error: 'Доступ запрещён' }, { status: 403 });
 
   const body = await readBoundedJson(req, 1024);
@@ -58,7 +58,7 @@ async function performAuditedOwnerPost(req: Request, session: Session | null) {
   // The impersonation cookie is never set if any check or write fails.
   let targetUser: { id: string; name: string | null; email: string } | null;
   try {
-    const sessionHash = ownerSessionFingerprint(req.headers);
+    const { sessionHash, account } = await verifiedOwnerApproval(db, req, session.user.id);
     targetUser = await db.$transaction(async (tx) => {
       await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', session.user.id);
       await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', targetUserId);
@@ -83,6 +83,7 @@ async function performAuditedOwnerPost(req: Request, session: Session | null) {
         action: 'IMPERSONATE',
         targetId: targetUserId,
         sessionHash,
+        account,
         approvalToken: (body as { approvalToken: string }).approvalToken,
       });
       await tx.adminAuditLog.create({
@@ -115,7 +116,8 @@ async function performAuditedOwnerPost(req: Request, session: Session | null) {
     secure: process.env.NODE_ENV === 'production',
     sameSite: 'strict',
     path: '/',
-    maxAge: 60 * 60, // 1 hour max
+    // Session cookie is a restrictive mode marker; signed authority still
+    // expires strictly after one hour. Retain the marker until explicit exit.
   });
 
   return Response.json({
@@ -133,19 +135,20 @@ async function performAuditedOwnerPost(req: Request, session: Session | null) {
  * Clears the impersonation cookie.
  */
 export async function DELETE(req: Request) {
-  const session = await auth();
+  const session = await verifiedAccountSession(db, req);
   if (!session?.user?.id) return Response.json({ error: 'Доступ запрещён' }, { status: 403 });
-  try {
-    await requireOwner(db, session.user.id);
-  } catch {
-    return Response.json({ error: 'Доступ запрещён' }, { status: 403 });
-  }
+  // Clearing an invalid local mode cannot create an account session or
+  // grant owner privileges. An authenticated ordinary user may clear it too.
+  const owner = await requireOwner(db, session.user.id).then(
+    () => true,
+    () => false,
+  );
 
   const cookieStore = await cookies();
   const raw = cookieStore.get(COOKIE_NAME)?.value;
 
-  const binding = await currentImpersonationSessionBinding(req, session.user.id);
-  if (raw && binding) {
+  const binding = await currentImpersonationSessionBinding(db, req, session.user.id);
+  if (owner && raw && binding) {
     const data = verifiedImpersonationSession(raw, session.user.id, binding);
     if (data) {
       await logAdminAction(db, session.user.id, 'IMPERSONATION_ENDED', data.targetId, {
@@ -161,7 +164,7 @@ export async function DELETE(req: Request) {
 }
 
 export async function POST(request: Request) {
-  const session = await auth().catch(() => null);
+  const session = await verifiedAccountSession(db, request).catch(() => null);
   let response: Response;
   try {
     response = await performAuditedOwnerPost(request, session);

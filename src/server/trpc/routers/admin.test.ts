@@ -99,10 +99,39 @@ const mockDb = {
 };
 
 vi.mock('@/server/db', () => ({ db: mockDb }));
+const { recheckAccount, lockAccount } = vi.hoisted(() => ({ recheckAccount: vi.fn(), lockAccount: vi.fn() }));
+vi.mock('@/server/lib/verified-account-request', async (original) => ({
+  ...(await original<typeof import('@/server/lib/verified-account-request')>()),
+  recheckVerifiedAccountRequest: recheckAccount,
+  lockLiveAccountSession: lockAccount,
+}));
+beforeEach(() => {
+  const account = {
+    id: '11111111-1111-4111-8111-111111111111',
+    userId: 'admin-1',
+    version: 0,
+    keyThumbprint: 'a'.repeat(64),
+  };
+  recheckAccount.mockReset().mockResolvedValue(account);
+  lockAccount.mockReset().mockResolvedValue({ user: { email: 'admin@mail.ru' } });
+});
+
 const { proofConfirmation } = vi.hoisted(() => ({ proofConfirmation: vi.fn().mockResolvedValue(undefined) }));
 vi.mock('@/server/lib/owner-passkey-action-approval', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/server/lib/owner-passkey-action-approval')>()),
   consumeOwnerPasskeyActionProof: proofConfirmation,
+  // Business-rule tests inject an already verified binding. The physical
+  // signed HTTP boundary is covered by verified-account-request.test.ts
+  // and the isolated GnuPG/PostgreSQL approval integration scenario.
+  verifiedOwnerApproval: vi.fn().mockResolvedValue({
+    sessionHash: 'a'.repeat(64),
+    account: {
+      id: '11111111-1111-4111-8111-111111111111',
+      userId: 'owner',
+      version: 2,
+      keyThumbprint: 'a'.repeat(64),
+    },
+  }),
 }));
 
 vi.mock('@/server/lib/logger', () => ({
@@ -346,6 +375,7 @@ async function callerAs(session: { user: { id: string; email: string } } | null,
     session,
     db: mockDb,
     headers: new Headers({ cookie: 'authjs.session-token=mock-' + (session?.user.id ?? 'anonymous') }),
+    request: new Request('https://billok.ru/api/trpc/admin.test'),
     impersonating,
   };
   return adminRouter.createCaller(ctx as unknown as Parameters<typeof adminRouter.createCaller>[0]);
@@ -754,7 +784,7 @@ describe('cleanupExpiredSplits', () => {
     await expect(api.cleanupExpiredSplits()).resolves.toEqual({ deletedCount: 1001 });
 
     expect(deleteExpiredSplits).toHaveBeenCalledTimes(4);
-    expect(deleteExpiredSplits).toHaveBeenCalledWith(mockDb, 500);
+    expect(deleteExpiredSplits).toHaveBeenCalledWith(mockDb, 500, expect.any(Function));
     expect(mockDb.adminAuditLog.create).toHaveBeenCalledWith({
       data: { adminId: 'admin-1', action: 'EXPIRED_SPLITS_CLEANED', metadata: { deletedCount: 1001 } },
     });
@@ -855,7 +885,7 @@ describe('unused receipts', () => {
     const api = await callerAs(adminSession);
 
     await expect(api.cleanupUnusedReceipts()).resolves.toEqual({ deletedCount: 3 });
-    expect(deleteUnusedReceipts).toHaveBeenCalledWith(mockDb, 500);
+    expect(deleteUnusedReceipts).toHaveBeenCalledWith(mockDb, 500, expect.any(Function), expect.any(Function));
     expect(mockDb.adminAuditLog.create).toHaveBeenCalledWith({
       data: { adminId: 'admin-1', action: 'UNUSED_RECEIPTS_CLEANED', metadata: { deletedCount: 3 } },
     });

@@ -2,8 +2,12 @@
 // Run: vitest run --config scripts/qa-upstream-flow.vitest.config.ts
 import { expect, it, vi } from 'vitest';
 import { encode } from '@auth/core/jwt';
-import { upstreamSessionFingerprint } from '../src/server/lib/upstream-session-binding';
-import { createHash, generateKeyPairSync, randomBytes, sign as signBytes } from 'node:crypto';
+import { canonicalBrowserProofTranscript, type BrowserPublicJwk } from '../src/lib/browser-proof-contract';
+import { parseBrowserPublicKey } from '../src/server/lib/browser-request-proof';
+import { createAccountBrowserSession } from '../src/server/lib/account-browser-session';
+import type { VerifiedBrowserEnrollment } from '../src/server/lib/browser-enrollment';
+import { upstreamSessionFingerprint, verifiedUpstreamActor } from '../src/server/lib/upstream-session-binding';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign as signBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
@@ -277,7 +281,25 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     });
     const secret = randomBytes(48).toString('base64url');
     vi.stubEnv('AUTH_SECRET', secret);
-    const salt = 'authjs.session-token';
+    const salt = '__Secure-authjs.session-token';
+    vi.stubEnv('BILLOK_WEBAUTHN_ORIGIN', 'https://billok.ru');
+    vi.stubEnv('BILLOK_WEBAUTHN_RP_ID', 'billok.ru');
+    await store.sessionSecurityCutover.create({
+      data: { id: 1, protocolVersion: 2, migrationId: randomUUID(), auditCounts: {}, invariantHash: 'a'.repeat(64) },
+    });
+    const browserKey = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const browserPublic = parseBrowserPublicKey(browserKey.publicKey.export({ format: 'jwk' }) as BrowserPublicJwk);
+    // This is a fresh disposable database. Provision only test logins;
+    // no runtime bypass, actual JWT and P-256 proof verification below.
+    const enrollment = {
+      keyX: browserPublic.jwk.x,
+      keyY: browserPublic.jwk.y,
+      keyThumbprint: browserPublic.thumbprint,
+    } as VerifiedBrowserEnrollment;
+    const issueBrowserLogin = async (userId: string, version: number) =>
+      store.$transaction((tx) => createAccountBrowserSession(tx, { userId, version, enrollment, now: new Date() }));
+    const firstId = await issueBrowserLogin(owner.id, owner.sessionSecurityVersion);
+    const secondId = await issueBrowserLogin(owner.id, owner.sessionSecurityVersion);
     const login = {
       id: owner.id,
       sessionSecurityValid: true,
@@ -285,22 +307,60 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       impersonationSessionNonce: randomBytes(32).toString('base64url'),
     };
     const headers = new Headers();
+    let logicalId = firstId;
     const refresh = async (nonce = login.impersonationSessionNonce) => {
+      logicalId = nonce === login.impersonationSessionNonce ? firstId : secondId;
       const token = await encode({
-        token: { ...login, impersonationSessionNonce: nonce },
+        token: { ...login, impersonationSessionNonce: nonce, browserSessionId: logicalId },
         secret,
         salt,
         maxAge: 43200,
       });
       headers.set('cookie', salt + '=' + token);
     };
+    const signedRequest = (
+      path = '/api/trpc/admin.upstream.releases',
+      method = 'GET',
+      body = '',
+      extra?: Headers,
+      id = logicalId,
+    ) => {
+      const h = new Headers(extra ?? headers);
+      const proofId = randomUUID(),
+        issuedAt = Date.now();
+      const transcript = canonicalBrowserProofTranscript({
+        origin: 'https://billok.ru',
+        method,
+        target: path,
+        bodyHash: createHash('sha256').update(body).digest('hex'),
+        scope: { kind: 'ACCOUNT', id },
+        keyThumbprint: browserPublic.thumbprint,
+        issuedAt,
+        proofId,
+      });
+      const signature = signBytes('sha256', Buffer.from(transcript), {
+        key: browserKey.privateKey,
+        dsaEncoding: 'ieee-p1363',
+      }).toString('base64url');
+      h.set(
+        'x-billok-browser-proof',
+        Buffer.from(JSON.stringify({ proofId, issuedAt, signature })).toString('base64url'),
+      );
+      return new Request('https://billok.ru' + path, { method, headers: h, ...(method === 'GET' ? {} : { body }) });
+    };
     await refresh();
-    const actor = { ownerId: owner.id, sessionHash: await upstreamSessionFingerprint(store, headers, owner.id) };
+    const actor = await verifiedUpstreamActor(store, signedRequest(), owner.id);
     const caller = qaRouter.createCaller({
       db: store,
       session: { user: { id: owner.id, email: owner.email }, expires: new Date(Date.now() + 3600000).toISOString() },
+      // Internal business-rule caller: supply a fresh signed test request.
+      // Real HTTP approval handlers below sign their actual path and body.
+      get request() {
+        return signedRequest();
+      },
       headers,
       impersonating: null,
+      guest: null,
       locale: 'ru',
     });
     // Real 8/2s server limiter: the integration scenario must not rely on
@@ -332,14 +392,28 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     const ordinary = await store.user.create({
       data: { email: 'upstream-ordinary-qa@mail.ru', name: 'QA ordinary', emailVerified: new Date() },
     });
+    const ordinaryId = await issueBrowserLogin(ordinary.id, ordinary.sessionSecurityVersion);
+    const ordinaryJWT = await encode({
+      token: {
+        id: ordinary.id,
+        sessionSecurityValid: true,
+        sessionSecurityVersion: ordinary.sessionSecurityVersion,
+        browserSessionId: ordinaryId,
+      },
+      secret,
+      salt,
+      maxAge: 43200,
+    });
     const ordinaryCaller = qaRouter.createCaller({
       db: store,
       session: {
         user: { id: ordinary.id, email: ordinary.email },
         expires: new Date(Date.now() + 3600000).toISOString(),
       },
+      request: null,
       headers,
       impersonating: null,
+      guest: null,
       locale: 'ru',
     });
 
@@ -351,7 +425,10 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
 
     const env = { NEXTAUTH_URL: 'https://billok.ru', BILLOK_WEBAUTHN_RP_ID: 'billok.ru' };
     let counter = 0;
-    async function approveReviewHttp(targetId: string) {
+    async function approveReviewHttp(
+      targetId: string,
+      action: 'UPSTREAM_DECISION_REVIEW' | 'OWNER_SETTING_UPDATE' = 'UPSTREAM_DECISION_REVIEW',
+    ) {
       // The real route handlers, genuine DB-backed target and a real ES256
       // assertion. Only Auth.js session retrieval and the isolated DB/socket
       // addresses are fixtures. No production HTTP request is sent.
@@ -365,11 +442,15 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
         const h = new Headers(headers);
         h.set('content-type', 'application/json');
         if (cookie) h.set('cookie', h.get('cookie') + '; ' + cookie);
-        return new Request('https://billok.ru/api/webauthn/owner/approval/' + step, {
-          method: 'POST',
-          headers: h,
-          body: JSON.stringify(payload),
-        });
+        const ordinaryRequest = qa.session?.user?.id === ordinary.id;
+        if (ordinaryRequest) h.set('cookie', salt + '=' + ordinaryJWT);
+        return signedRequest(
+          '/api/webauthn/owner/approval/' + step,
+          'POST',
+          JSON.stringify(payload),
+          h,
+          ordinaryRequest ? ordinaryId : logicalId,
+        );
       };
       const wrong = await approvalStart(
         makeRequest('start', { action: 'UPSTREAM_DECISION_REVIEW', targetId: '0'.repeat(64) }),
@@ -379,14 +460,12 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
         user: { id: ordinary.id, email: ordinary.email },
         expires: new Date(Date.now() + 3600000).toISOString(),
       };
-      expect((await approvalStart(makeRequest('start', { action: 'UPSTREAM_DECISION_REVIEW', targetId }))).status).toBe(
-        403,
-      );
+      expect((await approvalStart(makeRequest('start', { action, targetId }))).status).toBe(403);
       qa.session = {
         user: { id: owner.id, email: owner.email },
         expires: new Date(Date.now() + 3600000).toISOString(),
       };
-      const response = await approvalStart(makeRequest('start', { action: 'UPSTREAM_DECISION_REVIEW', targetId }));
+      const response = await approvalStart(makeRequest('start', { action, targetId }));
       expect(response.status).toBe(200);
       const { options } = (await response.json()) as { options: { challenge: string } };
       const binding = response.headers.get('set-cookie')?.split(';')[0];
@@ -421,6 +500,8 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
         },
       };
       expect((await approvalFinish(makeRequest('finish', assertion))).status).toBe(403);
+      await refresh(randomBytes(32).toString('base64url'));
+      expect((await approvalFinish(makeRequest('finish', assertion, binding))).status).toBe(403);
       await refresh();
       const verified = await approvalFinish(makeRequest('finish', assertion, binding));
       expect(verified.status).toBe(200);
@@ -430,9 +511,12 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
         where: { tokenHash: hash(approvalToken) },
       });
       expect(proof).toMatchObject({
-        action: 'UPSTREAM_DECISION_REVIEW',
+        action,
         ownerActionTargetId: targetId,
-        sessionBindingHash: actor.sessionHash,
+        sessionBindingHash:
+          action === 'OWNER_SETTING_UPDATE'
+            ? await ownerSessionFingerprint(store, signedRequest(), owner.id)
+            : actor.sessionHash,
         consumedAt: null,
       });
       expect((await approvalFinish(makeRequest('finish', assertion, binding))).status).toBe(403);
@@ -444,13 +528,15 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       action: OwnerPasskeyAction,
       targetId: string,
       extra?: { id: string; privateKey: typeof privateKey; beforeFinish?: () => Promise<void> },
+      forActor = actor,
     ) {
-      expect(await validateUpstreamApprovalTarget(store, actor, action, targetId)).toBe(true);
+      expect(await validateUpstreamApprovalTarget(store, forActor, action, targetId)).toBe(true);
       const bindingSecret = randomBytes(32).toString('base64url');
       const options = await beginOwnerPasskeyActionApproval({
         db: store,
         userId: owner.id,
-        sessionHash: actor.sessionHash,
+        sessionHash: forActor.sessionHash,
+        account: forActor.account,
         bindingSecret,
         action,
         targetId,
@@ -474,12 +560,15 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
         extra?.privateKey ?? privateKey,
       );
       await extra?.beforeFinish?.();
-      await refresh();
+      await refresh(
+        forActor.account.id === firstId ? login.impersonationSessionNonce : randomBytes(32).toString('base64url'),
+      );
       const result = await finishOwnerPasskeyActionApproval({
         db: store,
         userId: owner.id,
-        sessionHash: ownerSessionFingerprint(headers),
-        resolveUpstreamSessionHash: () => upstreamSessionFingerprint(store, headers, owner.id),
+        sessionHash: await ownerSessionFingerprint(store, signedRequest(), owner.id),
+        account: forActor.account,
+        resolveUpstreamSessionHash: () => upstreamSessionFingerprint(store, signedRequest(), owner.id),
         bindingSecret,
         env,
         response: {
@@ -496,6 +585,40 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
       });
       return result.approvalToken;
     }
+    // Actual ordinary owner step-up HTTP routes and admin mutation.
+    const { adminRouter } = await import('../src/server/trpc/routers/admin');
+    const { announcementApprovalTarget } = await import('../src/lib/admin-setting-approval-target');
+    const admin = adminRouter.createCaller({
+      db: store,
+      session: { user: { id: owner.id, email: owner.email }, expires: new Date(Date.now() + 3600000).toISOString() },
+      get request() {
+        return signedRequest('/api/trpc/admin.setAnnouncement', 'POST', '{}');
+      },
+      headers,
+      impersonating: null,
+      guest: null,
+      locale: 'ru',
+    });
+    const message = 'Изолированное тестовое объявление';
+    const target = await announcementApprovalTarget(message);
+    const ownerProof = await approveReviewHttp(target, 'OWNER_SETTING_UPDATE');
+    await refresh(randomBytes(32).toString('base64url'));
+    await expect(admin.setAnnouncement({ message, approvalToken: ownerProof })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(await store.systemSetting.findUnique({ where: { key: 'announcement' } })).toBeNull();
+    await refresh();
+    await expect(admin.setAnnouncement({ message: message + '!', approvalToken: ownerProof })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    await admin.setAnnouncement({ message, approvalToken: ownerProof });
+    expect((await store.systemSetting.findUniqueOrThrow({ where: { key: 'announcement' } })).value).toBe(message);
+    await expect(admin.setAnnouncement({ message, approvalToken: ownerProof })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    await store.systemSetting.delete({ where: { key: 'announcement' } });
+    console.log('FLOW_OWNER_LOGICAL_APPROVAL_REFRESH_OTHER_LOGIN_TARGET_REPLAY=PASS');
+
     async function additionalAuthenticator() {
       const pair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
       const pub = pair.publicKey.export({ format: 'jwk' });
@@ -631,10 +754,12 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
         where: { id: reg.operationId },
         data: { expiresAt: expiration.expiresAt },
       });
-      const oldCookieHash = ownerSessionFingerprint(headers);
+      const oldCookie = headers.get('cookie');
+      const oldOwnerHash = await ownerSessionFingerprint(store, signedRequest(), owner.id);
       await refresh();
-      expect(ownerSessionFingerprint(headers)).not.toBe(oldCookieHash);
-      const refreshed = { ownerId: owner.id, sessionHash: await upstreamSessionFingerprint(store, headers, owner.id) };
+      expect(headers.get('cookie')).not.toBe(oldCookie);
+      expect(await ownerSessionFingerprint(store, signedRequest(), owner.id)).toBe(oldOwnerHash);
+      const refreshed = await verifiedUpstreamActor(store, signedRequest(), owner.id);
       expect(refreshed).toEqual(actor);
       await refresh(randomBytes(32).toString('base64url'));
       await expect(pacedCrypto.proveKey({ operationId: reg.operationId, signature: b64(signature) })).rejects.toThrow();
@@ -2297,6 +2422,61 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     console.log('FLOW_V2_REVIEW_PREVIEW_STALE_PROOF_ROLLBACK_ATOMIC_CONCURRENT=PASS');
 
     const rev = await readFile(join(ownerHome, 'openpgp-revocs.d', own.fingerprint.toUpperCase() + '.rev'));
+    // A real staged operation and a valid one-time WebAuthn approval from
+    // a separate logical login. Revoke that login while its confirmation
+    // is waiting for the actual BrowserSession row lock.
+    await refresh(randomBytes(32).toString('base64url'));
+    const delayedActor = await verifiedUpstreamActor(store, signedRequest(), owner.id);
+    const delayedOperation = await prepareKeyRevocation(store, delayedActor, own.fingerprint, b64(rev));
+    const delayedProof = await approve('UPSTREAM_KEY_CHANGE', delayedOperation.targetId, undefined, delayedActor);
+    const proofHash = createHash('sha256').update(delayedProof).digest('hex');
+    const beforeProof = await store.ownerPasskeyActionProof.findUniqueOrThrow({ where: { tokenHash: proofHash } });
+    const beforeOperation = await store.upstreamCryptoOperation.findUniqueOrThrow({
+      where: { id: delayedOperation.operationId },
+    });
+    const beforeKey = await store.upstreamCryptoKey.findUniqueOrThrow({ where: { fingerprint: own.fingerprint } });
+    const beforeDelayedCryptoEvents = await store.upstreamCryptoExchangeEvent.count();
+    let delayedConfirmation: Promise<{ ok: boolean }> | undefined;
+    await store.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "BrowserSession" WHERE id=${delayedActor.account.id}::uuid FOR UPDATE`;
+        const pid = (await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0]!.pid;
+        delayedConfirmation = confirmKeyChange(store, delayedActor, delayedOperation.operationId, delayedProof).then(
+          () => ({ ok: true }),
+          () => ({ ok: false }),
+        );
+        let blocked = false;
+        for (let attempt = 0; attempt < 80; attempt++) {
+          const rows = await tx.$queryRaw<
+            { blocked: boolean }[]
+          >`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE ${pid}::int=ANY(pg_blocking_pids(pid))) AS blocked`;
+          if (rows[0]?.blocked) {
+            blocked = true;
+            break;
+          }
+          await sleep(25);
+        }
+        expect(blocked).toBe(true);
+        await tx.browserSession.update({ where: { id: delayedActor.account.id }, data: { revokedAt: new Date() } });
+      },
+      { timeout: 10000 },
+    );
+    expect(await delayedConfirmation).toEqual({ ok: false });
+    expect(await store.ownerPasskeyActionProof.findUniqueOrThrow({ where: { tokenHash: proofHash } })).toEqual(
+      beforeProof,
+    );
+    expect(
+      await store.upstreamCryptoOperation.findUniqueOrThrow({ where: { id: delayedOperation.operationId } }),
+    ).toEqual(beforeOperation);
+    expect(await store.upstreamCryptoKey.findUniqueOrThrow({ where: { fingerprint: own.fingerprint } })).toEqual(
+      beforeKey,
+    );
+    expect(await store.upstreamCryptoExchangeEvent.count()).toBe(beforeDelayedCryptoEvents);
+    await expect(cancelCryptoOperation(store, delayedActor, delayedOperation.operationId)).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    await refresh();
+    console.log('FLOW_UPSTREAM_REVOKED_WHILE_WAITING_TRANSACTION_NO_MUTATION=PASS');
     const revoke = await prepareKeyRevocation(store, actor, own.fingerprint, b64(rev));
     await confirmKeyChange(store, actor, revoke.operationId, await approve('UPSTREAM_KEY_CHANGE', revoke.targetId));
     expect((await listCryptoKeys(store, owner.id)).keys[0]?.status).toBe('revoked');
@@ -2306,8 +2486,53 @@ it('реальные PostgreSQL + GnuPG + криптографическая п�
     expect((await store.passkeyCredential.findUniqueOrThrow({ where: { id: credential.id } })).signCount).toBe(
       BigInt(counter),
     );
+    // Real owner approval, then a revocation that commits while the
+    // mutation is blocked on the originating BrowserSession row.
+    const raceMessage = 'Изолированное объявление для проверки отзыва';
+    const raceToken = await approveReviewHttp(await announcementApprovalTarget(raceMessage), 'OWNER_SETTING_UPDATE');
+    const raceProofHash = hash(raceToken);
+    const raceProofBefore = await store.ownerPasskeyActionProof.findUniqueOrThrow({
+      where: { tokenHash: raceProofHash },
+    });
+    const raceAuditBefore = await store.adminAuditLog.count({ where: { action: 'ANNOUNCEMENT_SET' } });
+    const raceSettingBefore = await store.systemSetting.findUnique({ where: { key: 'announcement' } });
+    let raceMutation: Promise<{ ok: boolean; code?: string }> | undefined;
+    await store.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "BrowserSession" WHERE id=${actor.account.id}::uuid FOR UPDATE`;
+        const pid = (await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0]!.pid;
+        raceMutation = admin.setAnnouncement({ message: raceMessage, approvalToken: raceToken }).then(
+          () => ({ ok: true }),
+          (error: unknown) => ({
+            ok: false,
+            code: typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'UNKNOWN',
+          }),
+        );
+        let blocked = false;
+        for (let attempt = 0; attempt < 120; attempt++) {
+          const rows = await tx.$queryRaw<
+            { blocked: boolean }[]
+          >`SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND ${pid}::int=ANY(pg_blocking_pids(pid))) AS blocked`;
+          if (rows[0]?.blocked) {
+            blocked = true;
+            break;
+          }
+          await sleep(25);
+        }
+        expect(blocked).toBe(true);
+        await tx.browserSession.update({ where: { id: actor.account.id }, data: { revokedAt: new Date() } });
+      },
+      { timeout: 10000 },
+    );
+    expect(await raceMutation).toEqual({ ok: false, code: 'FORBIDDEN' });
+    expect(await store.ownerPasskeyActionProof.findUniqueOrThrow({ where: { tokenHash: raceProofHash } })).toEqual(
+      raceProofBefore,
+    );
+    expect(await store.systemSetting.findUnique({ where: { key: 'announcement' } })).toEqual(raceSettingBefore);
+    expect(await store.adminAuditLog.count({ where: { action: 'ANNOUNCEMENT_SET' } })).toBe(raceAuditBefore);
+    console.log('FLOW_OWNER_REVOKED_WHILE_WAITING_TRANSACTION_NO_MUTATION=PASS');
     await store.user.update({ where: { id: owner.id }, data: { sessionSecurityVersion: { increment: 1 } } });
-    await expect(upstreamSessionFingerprint(store, headers, owner.id)).rejects.toThrow();
+    await expect(upstreamSessionFingerprint(store, signedRequest(), owner.id)).rejects.toThrow();
     console.log('FLOW_REVOKED_LOGIN_REJECTED=PASS');
     console.log('FLOW_DISABLE_REVOCATION_HISTORY=PASS');
   } finally {

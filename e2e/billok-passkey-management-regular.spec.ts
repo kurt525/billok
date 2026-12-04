@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { authedPasskeyContext, qaPasskey } from './passkey-auth';
+import { authedPasskeyContext, qaPasskey, loginWithQaZeroCounter } from './passkey-auth';
 
 // No fake Auth.js bypass. An actual ES256 signed login on a disposable
 // non-owner, single-Passkey account must never grant owner key management.
@@ -12,7 +12,7 @@ test('ordinary user: one-key inventory only, all owner key-management routes for
   if (!key.rowId) throw new Error('Missing disposable member key row ID');
   const session = await authedPasskeyContext(email);
   try {
-    await page.context().addCookies((await session.storageState()).cookies);
+    await loginWithQaZeroCounter(page, email);
     await page.goto('/settings', { waitUntil: 'networkidle' });
 
     await expect(page.getByTestId('passkey-limit')).toContainText('1 из 1');

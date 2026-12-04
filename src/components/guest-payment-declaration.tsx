@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useLocale, useTranslations } from 'next-intl';
 import { toast } from 'sonner';
 import { trpc } from '@/lib/trpc';
+import { connectReceiptEvents } from '@/lib/receipt-event-stream';
 import { shouldNotifyGuestReceiptConfirmation } from '@/lib/guest-payment-notifications';
 import { formatCents } from '@/lib/money';
 import type { ActualReceiptReconciliation } from '@/lib/actual-receipt-payments';
@@ -169,72 +170,13 @@ export function GuestPaymentDeclaration({
     };
   }, [readStatus, token, personId, personToken, canDeclare, locale, t, onActualReceipt]);
 
-  // 5.9: the recipient's manual attestation triggers an invalidation; the
-  // participant's personal token fetches only their own confirmation state.
-  // SSE carries no identifying details and cannot replace the private read.
-  // Finalized receipt pages do not run the pre-finalization claim SSE channel.
+  // Wait for the first authorized read before receiving invalidations.
   useEffect(() => {
-    // Never race a first-load private status read against the SSE ready hint.
-    // During repeated mobile reloads the ready hint could supersede that
-    // initial response and leave the payment action stuck in loading.
-    if (!loaded || typeof EventSource === 'undefined') return;
-    const url = '/api/guest/' + encodeURIComponent(token) + '/events';
-    const controller = new AbortController();
-    let closed = false;
-    let attempts = 0;
-    let source: EventSource | null = null;
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    let renewTimer: ReturnType<typeof setTimeout> | null = null;
-    const refresh = () => refreshCurrent.current();
-    const retry = () => {
-      if (closed || controller.signal.aborted) return;
-      source?.close();
-      source = null;
-      if (retryTimer) clearTimeout(retryTimer);
-      if (renewTimer) clearTimeout(renewTimer);
-      renewTimer = null;
-      retryTimer = setTimeout(() => void connect(), Math.min(30_000, 2000 * 2 ** Math.min(attempts++, 4)));
-    };
-    const connect = async () => {
-      if (closed || controller.signal.aborted) return;
-      try {
-        const ticket = await fetch(url, {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ personId, personToken }),
-          cache: 'no-store',
-          signal: controller.signal,
-        });
-        if (!ticket.ok) return retry();
-        if (closed || controller.signal.aborted) return;
-        source?.close();
-        const next = new EventSource(url);
-        source = next;
-        next.addEventListener('ready', () => {
-          if (closed) return;
-          attempts = 0;
-          refresh();
-          if (renewTimer) clearTimeout(renewTimer);
-          renewTimer = setTimeout(() => {
-            next.close();
-            void connect();
-          }, 4 * 60_000);
-        });
-        next.addEventListener('changed', refresh);
-        next.onerror = retry;
-      } catch {
-        retry();
-      }
-    };
-    void connect();
-    return () => {
-      closed = true;
-      controller.abort();
-      source?.close();
-      if (retryTimer) clearTimeout(retryTimer);
-      if (renewTimer) clearTimeout(renewTimer);
-    };
+    if (!loaded) return;
+    return connectReceiptEvents(token, personToken, {
+      ready: () => refreshCurrent.current(),
+      changed: () => refreshCurrent.current(),
+    });
   }, [loaded, token, personId, personToken]);
 
   async function declarePayment() {

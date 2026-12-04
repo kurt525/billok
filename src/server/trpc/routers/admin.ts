@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { requireOwner } from '@/server/lib/owner-access';
+import { recheckVerifiedAccountRequest, lockLiveAccountSession } from '@/server/lib/verified-account-request';
+import type { AccountSessionAuthority } from '@/server/lib/account-session-binding';
 import { readRegistrationEmailConfig } from '@/server/lib/auth-config';
 import { sendBillokTransactionalEmail } from '@/server/lib/transactional-email';
 import { isAllowedRegistrationEmailDomain } from '@/server/lib/registration-email-domain';
@@ -16,7 +18,7 @@ import { activeSystemInviteWindow, SYSTEM_INVITE_TTL_MS } from '@/server/lib/sys
 import { totalsInGroupCurrency } from '@/server/lib/group-expense-totals';
 import { listOwnerRegisteredUsers, changeRegisteredUserSuspension } from '@/server/lib/owner-user-admin';
 import { decodeOwnerUserCursor, encodeOwnerUserCursor, ownerUserCursorScope } from '@/server/lib/owner-user-cursor';
-import { ownerSessionFingerprint, consumeOwnerPasskeyActionProof } from '@/server/lib/owner-passkey-action-approval';
+import { verifiedOwnerApproval, consumeOwnerPasskeyActionProof } from '@/server/lib/owner-passkey-action-approval';
 import { normalizeSecurityActorUuid } from '@/lib/security-actor-uuid';
 import { systemInviteCreateApprovalTarget } from '@/lib/system-invite-approval-target';
 import { registrationModeApprovalTarget, announcementApprovalTarget } from '@/lib/admin-setting-approval-target';
@@ -38,9 +40,22 @@ const ownerUsersProcedure = adminProcedure;
 
 export { adminProcedure };
 
+// Operations which intentionally do not require extra Passkey approval
+// still require the originating live account session in every write batch.
+async function ownerMutationAccount(db: PrismaClient, request: Request | null | undefined, userId: string) {
+  const account = request ? await recheckVerifiedAccountRequest(db, request) : null;
+  if (!account || account.userId !== userId) throw new AppError('FORBIDDEN');
+  return account;
+}
+async function lockOwnerMutation(tx: Prisma.TransactionClient, account: AccountSessionAuthority) {
+  const live = await lockLiveAccountSession(tx, account);
+  await requireOwner(tx, account.userId);
+  return live;
+}
+
 /** Reusable helper to log an admin action to the audit log. */
 export async function logAdminAction(
-  db: PrismaClient,
+  db: Pick<PrismaClient, 'adminAuditLog'>,
   adminId: string,
   action: AdminAction,
   targetId?: string | null,
@@ -79,20 +94,21 @@ export const adminRouter = createTRPCRouter({
         approvalToken: z.string().regex(/^[A-Za-z0-9_-]{43}$/u),
       }),
     )
-    .mutation(({ ctx, input }) =>
+    .mutation(async ({ ctx, input }) =>
       changeRegisteredUserSuspension({
         db: ctx.db,
         ownerId: ctx.user.id,
         userId: input.userId,
         suspend: input.suspend,
         approvalToken: input.approvalToken,
-        sessionHash: ownerSessionFingerprint(ctx.headers),
+        ...(await verifiedOwnerApproval(ctx.db, ctx.request, ctx.user.id)),
       }),
     ),
 
   getImpersonationStatus: publicProcedure.query(({ ctx }) => {
     return {
       isImpersonating: !!ctx.impersonating,
+      requiresExit: ctx.invalidImpersonation === true,
       targetName: ctx.impersonating?.targetName ?? null,
       targetEmail: ctx.impersonating?.targetEmail ?? null,
     };
@@ -349,7 +365,7 @@ export const adminRouter = createTRPCRouter({
         userId: input.userId,
         suspend: true,
         approvalToken: input.approvalToken,
-        sessionHash: ownerSessionFingerprint(ctx.headers),
+        ...(await verifiedOwnerApproval(ctx.db, ctx.request, ctx.user.id)),
       });
       return { suspended: result.suspended, userId: result.userId };
     }),
@@ -363,7 +379,7 @@ export const adminRouter = createTRPCRouter({
         userId: input.userId,
         suspend: false,
         approvalToken: input.approvalToken,
-        sessionHash: ownerSessionFingerprint(ctx.headers),
+        ...(await verifiedOwnerApproval(ctx.db, ctx.request, ctx.user.id)),
       });
       return { unsuspended: !result.suspended, userId: result.userId };
     }),
@@ -375,7 +391,7 @@ export const adminRouter = createTRPCRouter({
         throw new AppError('BAD_REQUEST', 'cannotDeleteYourself');
       }
 
-      const sessionHash = ownerSessionFingerprint(ctx.headers);
+      const { sessionHash, account } = await verifiedOwnerApproval(ctx.db, ctx.request, ctx.user.id);
       await ctx.db.$transaction(async (tx) => {
         await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', ctx.user.id);
         await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', input.userId);
@@ -393,6 +409,7 @@ export const adminRouter = createTRPCRouter({
           action: 'USER_DELETE',
           targetId: input.userId,
           sessionHash,
+          account,
           approvalToken: input.approvalToken,
         });
         // Convert to placeholder to preserve financial history, then strip auth data
@@ -578,22 +595,16 @@ export const adminRouter = createTRPCRouter({
     }),
 
   deleteGroup: adminProcedure.input(z.object({ groupId: z.string() })).mutation(async ({ ctx, input }) => {
-    const group = await ctx.db.group.findUnique({
-      where: { id: input.groupId },
-      select: { id: true, name: true },
-    });
-
-    if (!group) {
-      throw new AppError('NOT_FOUND', 'groupNotFound');
-    }
-
+    const account = await ownerMutationAccount(ctx.db, ctx.request, ctx.user.id);
     await ctx.db.$transaction(async (tx) => {
-      // Waits for balance changes, removals and transfers in flight, as the owner's delete does
+      await lockOwnerMutation(tx, account);
       await lockGroupMembers(tx, input.groupId);
-      return deleteGroupWithData(tx, input.groupId);
+      const group = await tx.group.findUnique({ where: { id: input.groupId }, select: { id: true, name: true } });
+      if (!group) throw new AppError('NOT_FOUND', 'groupNotFound');
+      await lockOwnerMutation(tx, account);
+      await deleteGroupWithData(tx, input.groupId);
+      await logAdminAction(tx, ctx.user.id, 'GROUP_DELETED', input.groupId, { name: group.name });
     });
-
-    await logAdminAction(ctx.db, ctx.user.id, 'GROUP_DELETED', input.groupId, { name: group.name });
 
     return { deleted: true, groupId: input.groupId };
   }),
@@ -610,7 +621,7 @@ export const adminRouter = createTRPCRouter({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const sessionHash = ownerSessionFingerprint(ctx.headers);
+      const { sessionHash, account } = await verifiedOwnerApproval(ctx.db, ctx.request, ctx.user.id);
       return ctx.db.$transaction(async (tx) => {
         await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', ctx.user.id);
         await requireOwner(tx, ctx.user.id);
@@ -619,6 +630,7 @@ export const adminRouter = createTRPCRouter({
           action: 'REGISTRATION_MODE_UPDATE',
           targetId: registrationModeApprovalTarget(input.mode),
           sessionHash,
+          account,
           approvalToken: input.approvalToken,
         });
         await tx.systemSetting.upsert({
@@ -644,7 +656,7 @@ export const adminRouter = createTRPCRouter({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const sessionHash = ownerSessionFingerprint(ctx.headers);
+      const { sessionHash, account } = await verifiedOwnerApproval(ctx.db, ctx.request, ctx.user.id);
       const createTarget = systemInviteCreateApprovalTarget(input.label);
       const expiresAt = new Date(Date.now() + SYSTEM_INVITE_TTL_MS);
       // The invite and its audit record are committed together. Never log the
@@ -658,6 +670,7 @@ export const adminRouter = createTRPCRouter({
           action: 'SYSTEM_INVITE_CREATE',
           targetId: createTarget,
           sessionHash,
+          account,
           approvalToken: input.approvalToken,
         });
         const created = await tx.systemInvite.create({
@@ -729,7 +742,7 @@ export const adminRouter = createTRPCRouter({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const sessionHash = ownerSessionFingerprint(ctx.headers);
+      const { sessionHash, account } = await verifiedOwnerApproval(ctx.db, ctx.request, ctx.user.id);
       return ctx.db.$transaction(async (tx) => {
         await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', ctx.user.id);
         await tx.$queryRawUnsafe('SELECT id FROM "SystemInvite" WHERE id = $1 FOR UPDATE', input.inviteId);
@@ -754,6 +767,7 @@ export const adminRouter = createTRPCRouter({
           action: 'SYSTEM_INVITE_REVOKE',
           targetId: input.inviteId,
           sessionHash,
+          account,
           approvalToken: input.approvalToken,
         });
         // Conditional write closes the race with concurrent verification,
@@ -801,7 +815,7 @@ export const adminRouter = createTRPCRouter({
     .mutation(async ({ ctx, input }) => {
       const message = input.message?.trim() ?? '';
       const targetId = await announcementApprovalTarget(message);
-      const sessionHash = ownerSessionFingerprint(ctx.headers);
+      const { sessionHash, account } = await verifiedOwnerApproval(ctx.db, ctx.request, ctx.user.id);
       return ctx.db.$transaction(async (tx) => {
         await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', ctx.user.id);
         await requireOwner(tx, ctx.user.id);
@@ -810,6 +824,7 @@ export const adminRouter = createTRPCRouter({
           action: 'OWNER_SETTING_UPDATE',
           targetId,
           sessionHash,
+          account,
           approvalToken: input.approvalToken,
         });
         if (!message) {
@@ -839,7 +854,11 @@ export const adminRouter = createTRPCRouter({
     } catch {
       throw new AppError('PRECONDITION_FAILED', 'emailNotConfigured');
     }
-    const to = ctx.user.email;
+    const account = await ownerMutationAccount(ctx.db, ctx.request, ctx.user.id);
+    // Do not hold database locks during an external SMTP call. Recheck
+    // authority immediately before dispatch, using current verified email.
+    const live = await ctx.db.$transaction((tx) => lockOwnerMutation(tx, account));
+    const to = live.user.email;
     if (!to || !isAllowedRegistrationEmailDomain(to)) throw new AppError('PRECONDITION_FAILED', 'emailNotConfigured');
 
     const sentAt = new Date().toISOString();
@@ -896,11 +915,24 @@ export const adminRouter = createTRPCRouter({
 
   // Receipts no group, expense or split uses, a day or more old (#312)
   cleanupUnusedReceipts: adminProcedure.mutation(async ({ ctx }) => {
-    const deletedCount = await deleteUnusedReceipts(ctx.db, 500);
-    if (deletedCount > 0) {
-      await logAdminAction(ctx.db, ctx.user.id, 'UNUSED_RECEIPTS_CLEANED', null, { deletedCount });
+    const account = await ownerMutationAccount(ctx.db, ctx.request, ctx.user.id);
+    let deletedCount = 0;
+    try {
+      deletedCount = await deleteUnusedReceipts(
+        ctx.db,
+        500,
+        async (tx) => {
+          await lockOwnerMutation(tx, account);
+        },
+        (count) => {
+          deletedCount += count;
+        },
+      );
+      return { deletedCount };
+    } finally {
+      if (deletedCount > 0)
+        await logAdminAction(ctx.db, ctx.user.id, 'UNUSED_RECEIPTS_CLEANED', null, { deletedCount });
     }
-    return { deletedCount };
   }),
 
   // ─── Guest Split Cleanup ──────────────────────────────────
@@ -916,19 +948,21 @@ export const adminRouter = createTRPCRouter({
   cleanupExpiredSplits: adminProcedure.mutation(async ({ ctx }) => {
     // With the receipts only they used (#265), a batch at a time so a large backlog
     // doesn't make one long transaction
+    const account = await ownerMutationAccount(ctx.db, ctx.request, ctx.user.id);
     const batchSize = 500;
     let deletedCount = 0;
-    for (;;) {
-      const count = await deleteExpiredSplits(ctx.db, batchSize);
-      deletedCount += count;
-      if (count === 0) break;
+    try {
+      for (;;) {
+        const count = await deleteExpiredSplits(ctx.db, batchSize, async (tx) => {
+          await lockOwnerMutation(tx, account);
+        });
+        deletedCount += count;
+        if (count === 0) break;
+      }
+      return { deletedCount };
+    } finally {
+      if (deletedCount > 0) await logAdminAction(ctx.db, ctx.user.id, 'EXPIRED_SPLITS_CLEANED', null, { deletedCount });
     }
-
-    if (deletedCount > 0) {
-      await logAdminAction(ctx.db, ctx.user.id, 'EXPIRED_SPLITS_CLEANED', null, { deletedCount });
-    }
-
-    return { deletedCount };
   }),
 
   // ─── Server Logs ─────────────────────────────────────────

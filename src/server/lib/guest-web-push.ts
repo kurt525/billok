@@ -4,15 +4,20 @@
  * If not configured or unsupported the 5.11 server-backed unread notice
  * continues to work independently.
  */
-import { createECDH, createHash } from 'node:crypto';
+import { createECDH } from 'node:crypto';
+import type { PrismaClient } from '@/generated/prisma/client';
+import { BROWSER_PROOF_UUID } from '@/lib/browser-proof-contract';
+import { resolveGuestBrowserSession } from './guest-browser-session';
+import type { GuestSessionPerson } from './guest-people';
+import { shareLookupHash } from './guest-share-link';
+import { isGuestLinkSecret } from './guest-link-secret';
 
 export type GuestWebPushSubscription = {
   endpoint: string;
   keys: { p256dh: string; auth: string };
-  // Server-only binding: replacing/rotating the guest's personal token
-  // immediately invalidates old device endpoints without needing changes
-  // to unrelated guest personal-link workflows.
-  tokenBinding?: string;
+  // Server-owned selector of the consenting browser. Old tokenBinding
+  // entries remain inert historical data until explicit re-enrollment.
+  browserSessionId?: string;
 };
 
 export const MAX_GUEST_PUSH_SUBSCRIPTIONS = 4;
@@ -61,14 +66,82 @@ export function validStoredGuestPushSubscriptions(value: unknown): GuestWebPushS
   return value.filter(validGuestPushSubscription).slice(0, MAX_GUEST_PUSH_SUBSCRIPTIONS);
 }
 
-/** A rotated personal-link credential must not receive old device pushes. */
-export function guestPushTokenBinding(personToken: string): string {
-  return createHash('sha256').update(personToken).digest('base64url');
+export function activeGuestPushSubscriptions(value: unknown, sessionId?: string): GuestWebPushSubscription[] {
+  return validStoredGuestPushSubscriptions(value).filter(
+    (subscription) =>
+      typeof subscription.browserSessionId === 'string' &&
+      BROWSER_PROOF_UUID.test(subscription.browserSessionId) &&
+      (sessionId === undefined || subscription.browserSessionId === sessionId),
+  );
 }
 
-export function activeGuestPushSubscriptions(value: unknown, currentPersonToken: string): GuestWebPushSubscription[] {
-  const binding = guestPushTokenBinding(currentPersonToken);
-  return validStoredGuestPushSubscriptions(value).filter((subscription) => subscription.tokenBinding === binding);
+type PushStore = Pick<PrismaClient, 'browserSession' | 'guestSplit' | 'sessionSecurityCutover'>;
+export type GuestPushDelivery = {
+  receiptId: string;
+  personId: string;
+  notificationId: string;
+  subscriptions: readonly GuestWebPushSubscription[];
+};
+// Called AFTER payment commit, immediately before dispatch for each
+// candidate. Re-read consent, current notification and live session.
+// Never let a queued snapshot authorize an already revoked endpoint.
+export async function currentGuestPushSubscription(
+  store: PushStore,
+  delivery: GuestPushDelivery,
+  candidate: GuestWebPushSubscription,
+  shareToken: string,
+  kind: 'confirmed' | 'cancelled',
+) {
+  if (
+    !candidate.browserSessionId ||
+    !BROWSER_PROOF_UUID.test(candidate.browserSessionId) ||
+    !validGuestPushSubscription(candidate) ||
+    !isGuestLinkSecret(shareToken)
+  )
+    return null;
+  try {
+    const live = await resolveGuestBrowserSession(store, candidate.browserSessionId);
+    if (
+      live.receiptId !== delivery.receiptId ||
+      live.personId !== delivery.personId ||
+      live.shareDigest !== shareLookupHash(shareToken)
+    )
+      return null;
+    const receipt = await store.guestSplit.findUnique({
+      where: { id: delivery.receiptId },
+      select: { people: true, status: true, expiresAt: true },
+    });
+    if (!receipt || receipt.status !== 'FINALIZED' || receipt.expiresAt <= new Date() || !Array.isArray(receipt.people))
+      return null;
+    const person = (receipt.people as GuestSessionPerson[]).find((p) => p.id === delivery.personId);
+    if (!person) return null;
+    const pending =
+      kind === 'confirmed'
+        ? !!person.paymentVerifiedAt &&
+          person.paymentReceiptNotification?.id === delivery.notificationId &&
+          !person.paymentReceiptNotification.readAt
+        : !person.paymentVerifiedAt &&
+          (person.paymentReceiptCancellationNotifications ?? []).some(
+            (n) => n.id === delivery.notificationId && !n.readAt,
+          );
+    if (!pending) return null;
+    const saved = activeGuestPushSubscriptions(person.guestPushSubscriptions, live.id).find(
+      (s) =>
+        s.endpoint === candidate.endpoint &&
+        s.keys.auth === candidate.keys.auth &&
+        s.keys.p256dh === candidate.keys.p256dh,
+    );
+    if (!saved) return null;
+    // Last live check closes the race during the consent/notice lookup.
+    const rechecked = await resolveGuestBrowserSession(store, live.id);
+    return rechecked.receiptId === live.receiptId &&
+      rechecked.personId === live.personId &&
+      rechecked.keyThumbprint === live.keyThumbprint
+      ? saved
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 function vapidSettings() {
@@ -98,14 +171,15 @@ export function guestPushPublicKey(): string | null {
 
 /** Send only AFTER transaction commit. Never let a push outage undo a saved confirmation. */
 export async function sendGuestReceiptPush(
-  subscriptions: readonly GuestWebPushSubscription[],
+  store: PushStore,
+  delivery: GuestPushDelivery,
   receiptHref: string,
-  notificationId: string,
   kind: 'confirmed' | 'cancelled' = 'confirmed',
 ): Promise<void> {
   const credentials = vapidSettings();
   if (!credentials || !/^\/split\/[A-Za-z0-9_-]+\/claim$/.test(receiptHref)) return;
-  const targets = subscriptions.filter(validGuestPushSubscription).slice(0, MAX_GUEST_PUSH_SUBSCRIPTIONS);
+  const shareToken = receiptHref.split('/')[2]!;
+  const targets = activeGuestPushSubscriptions(delivery.subscriptions);
   if (targets.length === 0) return;
   const { default: webpush } = await import('web-push');
   webpush.setVapidDetails(credentials.subject, credentials.publicKey, credentials.privateKey);
@@ -119,14 +193,18 @@ export async function sendGuestReceiptPush(
         ? 'Подтверждение поступления отменено. Откройте чек в BillOK.'
         : 'Поступление перевода подтверждено. Откройте чек в BillOK.',
     url: receiptHref,
-    tag: 'billok-receipt-' + notificationId,
+    tag: 'billok-receipt-' + delivery.notificationId,
   });
   await Promise.allSettled(
-    targets.map((subscription) =>
-      webpush.sendNotification(subscription, payload, {
-        TTL: 3 * 24 * 60 * 60,
+    targets.map(async (candidate) => {
+      const subscription = await currentGuestPushSubscription(store, delivery, candidate, shareToken, kind);
+      if (!subscription) return;
+      // A gateway cannot recall an already accepted message. Limit the
+      // external queue to 300 seconds; the private inbox remains durable.
+      return webpush.sendNotification({ endpoint: subscription.endpoint, keys: subscription.keys }, payload, {
+        TTL: 300,
         timeout: 3500,
-      }),
-    ),
+      });
+    }),
   );
 }

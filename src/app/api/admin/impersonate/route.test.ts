@@ -11,7 +11,7 @@ const {
   fingerprint,
   lock,
   transaction,
-  getToken,
+  recheck,
   cookiesMock,
   state,
 } = vi.hoisted(() => ({
@@ -24,11 +24,14 @@ const {
   fingerprint: vi.fn(),
   lock: vi.fn(),
   transaction: vi.fn(),
-  getToken: vi.fn(),
+  recheck: vi.fn(),
   cookiesMock: vi.fn(),
   state: { impersonation: null as string | null, removed: false },
 }));
-vi.mock('@/server/auth', () => ({ auth: authMock }));
+vi.mock('@/server/lib/verified-account-request', () => ({
+  verifiedAccountSession: authMock,
+  recheckVerifiedAccountRequest: recheck,
+}));
 const txMock = {
   user: { findUnique: findUser },
   $queryRawUnsafe: lock,
@@ -38,18 +41,17 @@ vi.mock('@/server/db', () => ({
   db: { ...txMock, $transaction: transaction },
 }));
 vi.mock('@/server/lib/owner-passkey-action-approval', () => ({
-  ownerSessionFingerprint: fingerprint,
+  verifiedOwnerApproval: fingerprint,
   consumeOwnerPasskeyActionProof: proof,
 }));
 vi.mock('@/server/lib/owner-access', () => ({ requireOwner: ownerCheck }));
 vi.mock('@/server/trpc/routers/admin', () => ({ logAdminAction: audit }));
-vi.mock('next-auth/jwt', () => ({ getToken }));
 vi.mock('next/headers', () => ({ cookies: cookiesMock }));
 
 const authSecret = 'test-auth-secret-for-admin-impersonation-12345678';
 const owner = 'owner-id';
 const target = 'regular-user-id';
-const nonce = 'b'.repeat(42) + 'g';
+const live = { userId: owner, id: '11111111-1111-4111-8111-111111111111', version: 2, keyThumbprint: 'a'.repeat(64) };
 
 const passkeyProof = 'b'.repeat(43);
 const approved = (userId: string) => ({ userId, approvalToken: passkeyProof });
@@ -77,7 +79,7 @@ beforeEach(() => {
     suspendedAt: null,
     isPlaceholder: false,
   });
-  getToken.mockResolvedValue({ id: owner, sessionSecurityValid: true, impersonationSessionNonce: nonce });
+  recheck.mockResolvedValue(live);
   cookiesMock.mockImplementation(async () => ({
     get: (name: string) =>
       name === 'sharetab-impersonate' && state.impersonation ? { value: state.impersonation } : undefined,
@@ -93,7 +95,10 @@ beforeEach(() => {
   lock.mockResolvedValue([{ id: owner }]);
   writeAudit.mockResolvedValue({ id: 'audit-start' });
   proof.mockResolvedValue(undefined);
-  fingerprint.mockReturnValue('a'.repeat(64));
+  fingerprint.mockReturnValue({
+    sessionHash: 'a'.repeat(64),
+    account: { id: '11111111-1111-4111-8111-111111111111', userId: 'owner', version: 2, keyThumbprint: 'a'.repeat(64) },
+  });
   transaction.mockImplementation(async (fn: (client: unknown) => Promise<unknown>) => fn(txMock));
 });
 afterEach(() => vi.unstubAllEnvs());
@@ -140,12 +145,12 @@ describe('Issue 6.12.3: privileged impersonation REST boundary', () => {
       const reply = await POST(request(body));
       expect(reply.ok).toBe(false);
     }
-    getToken.mockResolvedValueOnce({ id: owner, sessionSecurityValid: false, impersonationSessionNonce: nonce });
-    expect((await POST(request({ userId: target }))).status).toBe(403);
-    getToken.mockResolvedValueOnce({ id: 'attacker', sessionSecurityValid: true, impersonationSessionNonce: nonce });
-    expect((await POST(request({ userId: target }))).status).toBe(403);
-    getToken.mockResolvedValueOnce({ id: owner, sessionSecurityValid: true });
-    expect((await POST(request({ userId: target }))).status).toBe(403);
+    recheck.mockResolvedValueOnce(null);
+    expect((await POST(request(approved(target)))).status).toBe(403);
+    recheck.mockResolvedValueOnce({ ...live, userId: 'attacker' });
+    expect((await POST(request(approved(target)))).status).toBe(403);
+    recheck.mockResolvedValueOnce(null);
+    expect((await POST(request(approved(target)))).status).toBe(403);
     expect(state.impersonation).toBeNull();
     expect(audit).not.toHaveBeenCalled();
   });
@@ -154,17 +159,23 @@ describe('Issue 6.12.3: privileged impersonation REST boundary', () => {
     const { POST, DELETE } = await import('./route');
     expect((await POST(request(approved(target)))).status).toBe(200);
     const saved = state.impersonation;
-    getToken.mockResolvedValue({
-      id: owner,
-      sessionSecurityValid: true,
-      impersonationSessionNonce: 'c'.repeat(42) + 'w',
-    });
+    recheck.mockResolvedValue({ ...live, id: '22222222-2222-4222-8222-222222222222' });
     expect((await DELETE(request(null, 'DELETE'))).status).toBe(200);
     expect(state.removed).toBe(true);
     expect(writeAudit).toHaveBeenCalledTimes(1); // signed START is transactional
     expect(audit).not.toHaveBeenCalled(); // stale cookie cannot issue END audit
     expect(saved).toBeTruthy();
     expect(state.impersonation).toBeNull();
+  });
+
+  test('a verified ordinary account can clear a stale restrictive marker, without owner audit or grant', async () => {
+    const { DELETE } = await import('./route');
+    state.impersonation = 'invalid';
+    ownerCheck.mockRejectedValueOnce(Error('not owner'));
+    expect((await DELETE(request(null, 'DELETE'))).status).toBe(200);
+    expect(state.removed).toBe(true);
+    expect(audit).not.toHaveBeenCalled();
+    expect(proof).not.toHaveBeenCalled();
   });
 
   test('6.12.6: oversized JSON, even without reliable Content-Length, never creates a mode cookie', async () => {

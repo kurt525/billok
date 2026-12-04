@@ -1,18 +1,51 @@
 import { z } from 'zod';
+import { BROWSER_PROOF_UUID } from './browser-proof-contract';
 
-// 256-bit unpadded base64url guest bearer; last sextet has two unused bits.
+// Personal-link secret only; never a persisted browser session.
 const guestSessionTokenSchema = z.string().regex(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/);
 
-export const storedClaimIdentitySchema = z.object({
-  name: z.string(),
-  personToken: guestSessionTokenSchema,
-});
+export const storedClaimIdentitySchema = z
+  .object({
+    name: z.string(),
+    personToken: z.string().regex(BROWSER_PROOF_UUID),
+  })
+  .strict();
 export type StoredClaimIdentity = z.infer<typeof storedClaimIdentitySchema>;
+
+/** A personal-link confirmation applies to the exact identity displayed on
+ * its offer card, including a change made by another tab before the click. */
+export function sameStoredClaimIdentity(a: StoredClaimIdentity | null, b: StoredClaimIdentity | null): boolean {
+  return a === null || b === null ? a === b : a.personToken === b.personToken && a.name === b.name;
+}
+
 /**
  * Who this device is in a claim session: the stored identity plus that person's id, which
  * (unlike their index) doesn't change when someone listed before them is removed.
  */
 export type ClaimIdentity = StoredClaimIdentity & { personId: string };
+
+// A join/link exchange/resume can finish before the query cache has
+// refreshed. A pre-adoption snapshot must never overwrite the newly
+// confirmed name (not even briefly with an unclaimed slot placeholder).
+export function claimNameFromFreshSnapshot(input: {
+  identity: Pick<ClaimIdentity, 'personId' | 'personToken'>;
+  stored: StoredClaimIdentity | null;
+  person: { id: string; name: string; hasJoined: boolean } | undefined;
+  adoptedAt: number;
+  loadedAt: number;
+}): string | null {
+  const { identity, stored, person, adoptedAt, loadedAt } = input;
+  if (
+    loadedAt <= adoptedAt ||
+    !person?.hasJoined ||
+    person.id !== identity.personId ||
+    !stored ||
+    stored.personToken !== identity.personToken ||
+    stored.name === person.name
+  )
+    return null;
+  return person.name;
+}
 
 /** The localStorage key under which the claim page keeps this device's identity for a session. */
 export function claimStorageKey(shareToken: string): string {
@@ -27,7 +60,10 @@ export function getStoredClaimIdentity(shareToken: string): StoredClaimIdentity 
     if (!raw) return null;
     const parsed = JSON.parse(raw) as unknown;
     const identity = storedClaimIdentitySchema.safeParse(parsed);
-    return identity.success ? identity.data : null;
+    if (identity.success) return identity.data;
+    // Remove obsolete bearer data, without treating it as a new session.
+    window.localStorage.removeItem(claimStorageKey(shareToken));
+    return null;
   } catch {
     return null;
   }
@@ -68,7 +104,8 @@ export function canStoreClaimIdentity(): boolean {
 export function setStoredClaimIdentity(shareToken: string, identity: StoredClaimIdentity) {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(claimStorageKey(shareToken), JSON.stringify(identity));
+    const checked = storedClaimIdentitySchema.safeParse(identity);
+    if (checked.success) window.localStorage.setItem(claimStorageKey(shareToken), JSON.stringify(checked.data));
   } catch {
     // Non-fatal: failing to persist rejoin state should not block the claim flow.
   }
@@ -259,13 +296,14 @@ export function needsMembershipCheck(check: {
   );
 }
 
-// A personal link is the claim page URL with this device's person token in the #fragment,
+// A personal link is the claim page URL with a separate link secret in the #fragment,
 // so the same person can continue on another device. Browsers never send the fragment to
 // the server, so the token stays out of request URLs, and so out of access logs and Referer
 // headers. (The page still sends the token in POST bodies, e.g. to guest.resumeSession.)
 const PERSONAL_LINK_PARAM = 'me';
 
 export function personalLinkHash(personToken: string): string {
+  if (!isGuestSessionToken(personToken)) throw new Error('INVALID_PERSONAL_LINK');
   return `#${PERSONAL_LINK_PARAM}=${personToken}`;
 }
 

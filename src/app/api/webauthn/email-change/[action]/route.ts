@@ -1,10 +1,8 @@
-import { createHmac } from 'node:crypto';
 import { after } from 'next/server';
 import { processEmailChangeNotifications } from '@/server/lib/email-change-notification';
-import { getToken } from 'next-auth/jwt';
 import { z } from 'zod';
 import type { AuthenticationResponseJSON } from '@simplewebauthn/server';
-import { auth } from '@/server/auth';
+import { verifiedAccountBinding } from '@/server/lib/account-session-binding';
 import { db } from '@/server/db';
 import { trustedApiMutation } from '@/lib/api-request-security';
 import { readBillokWebAuthnRelyingParty } from '@/server/lib/webauthn-relying-party';
@@ -37,35 +35,13 @@ const actionLabels: Record<Action, string> = {
 async function readSession(request: Request): Promise<EmailChangeSession> {
   const cookie = request.headers.get('cookie') ?? '';
   if (/(?:^|;\s*)sharetab-impersonate=/u.test(cookie)) throw new AppError('FORBIDDEN');
-  const secure = /(?:^|;\s*)__Secure-authjs\.session-token(?:\.\d+)?=/u.test(cookie);
-  const regular = /(?:^|;\s*)authjs\.session-token(?:\.\d+)?=/u.test(cookie);
-  const secret = process.env.AUTH_SECRET ?? process.env.NEXTAUTH_SECRET;
-  if (!secret || secret.length < 32 || secure === regular) throw new AppError('FORBIDDEN');
-  const session = await auth();
-  const token = await getToken({
-    req: request,
-    secret,
-    cookieName: secure ? '__Secure-authjs.session-token' : 'authjs.session-token',
-  });
-  if (
-    !session?.user?.id ||
-    !token ||
-    token.id !== session.user.id ||
-    token.sessionSecurityValid !== true ||
-    typeof token.sessionSecurityVersion !== 'number' ||
-    !Number.isSafeInteger(token.sessionSecurityVersion) ||
-    token.sessionSecurityVersion < 0 ||
-    typeof token.impersonationSessionNonce !== 'string' ||
-    !/^[A-Za-z0-9_-]{43}$/u.test(token.impersonationSessionNonce)
-  )
-    throw new AppError('FORBIDDEN');
+  const { account, binding } = await verifiedAccountBinding(db, request, 'billok:email-change-session:v2');
   return {
-    userId: session.user.id,
-    version: token.sessionSecurityVersion,
-    binding: createHmac('sha256', secret)
-      .update('billok:email-change-session:v1:')
-      .update(token.impersonationSessionNonce)
-      .digest('hex'),
+    userId: account.userId,
+    version: account.version,
+    browserSessionId: account.id,
+    keyThumbprint: account.keyThumbprint,
+    binding,
   };
 }
 

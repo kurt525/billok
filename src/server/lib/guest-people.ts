@@ -42,6 +42,8 @@ export type GuestSessionPerson = {
   // Server-only timestamp: the participant personally saved their first
   // real edit. Until then 3.8 does not offer a recovery link.
   personalLinkReadyAt?: string;
+  // One-time V2 recovery for previously joined guests, not a financial or role change.
+  personalLinkCutoverRecovery?: true;
   // 3.8.4: server-only audit of explicit creator reissues, no old credential.
   // Keeping the most recent request id makes a network retry idempotent.
   personalLinkRotation?: { requestKey: string; rotatedAt: string; count: number };

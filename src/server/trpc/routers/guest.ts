@@ -16,20 +16,27 @@ import {
 } from '../../lib/guest-session-limits';
 import { checkGuestReceiptCreationLimit } from '../../lib/guest-receipt-create-limit';
 import { guestTransaction } from '../../lib/guest-transaction';
+import { createGuestBrowserSession, revokeGuestBrowserSessions } from '../../lib/guest-browser-session';
+import { requireVerifiedGuestScope, type VerifiedGuestRequest } from '../../lib/verified-guest-request';
+import { currentBrowserEnrollment, type VerifiedBrowserEnrollment } from '../../lib/browser-enrollment';
+import { BROWSER_PROOF_UUID } from '@/lib/browser-proof-contract';
 import { issueGuestShareLink, revealGuestShareLink, shareLookupHash } from '../../lib/guest-share-link';
 import { issueGuestPersonToken } from '../../lib/guest-person-secret';
-import { guestLinkSecretSchema } from '../../lib/guest-link-secret';
 import {
   MAX_GUEST_PUSH_SUBSCRIPTIONS,
   activeGuestPushSubscriptions,
   guestPushPublicKey,
-  guestPushTokenBinding,
   sendGuestReceiptPush,
   validGuestPushEndpoint,
   validGuestPushSubscription,
   validStoredGuestPushSubscriptions,
 } from '../../lib/guest-web-push';
-import { deleteExpiredSplits, deleteUnusedSplitReceipts, lockReceiptForSplit } from '../../lib/receipt-cleanup';
+import {
+  deleteExpiredSplits,
+  deleteUnusedSplitReceipts,
+  lockReceiptForSplit,
+  canOpenHistoricalReceipt,
+} from '../../lib/receipt-cleanup';
 import {
   parseExtractedData,
   parseGuestItems,
@@ -46,6 +53,7 @@ import {
 import { guestPartsConfirmationSnapshot } from '@/lib/guest-parts-confirmation';
 import { guestKnownPartsBalance } from '@/lib/guest-known-parts';
 import { guestPresenceState } from '@/lib/guest-presence';
+import { readLiveGuestPresence } from '../../lib/live-guest-presence';
 import {
   guestSettlementDigest,
   assertGuestSettlementUnchanged,
@@ -261,7 +269,14 @@ function markPersonalLinkReady(person: GuestSessionPerson): GuestSessionPerson {
     : person;
 }
 
-function toClaimPeople(people: IdentifiedGuestPerson[]) {
+type ClaimPublicPerson = ReturnType<typeof toPublicPerson> & {
+  id: string;
+  guestSlotNumber?: number;
+  personalLinkReady?: boolean;
+  tipCents: number;
+  paymentGroupRepresentativeId?: string;
+};
+function toClaimPeople(people: IdentifiedGuestPerson[]): ClaimPublicPerson[] {
   return people.map((person) => ({
     id: person.id,
     ...toPublicPerson(person),
@@ -270,9 +285,11 @@ function toClaimPeople(people: IdentifiedGuestPerson[]) {
     ...(person.guestSlotNumber !== undefined
       ? {
           guestSlotNumber: person.guestSlotNumber,
-          personalLinkReady: !!person.personalLinkReadyAt,
+          personalLinkReady: !!person.personalLinkReadyAt || person.personalLinkCutoverRecovery === true,
         }
-      : {}),
+      : person.personalLinkCutoverRecovery === true
+        ? { personalLinkReady: true }
+        : {}),
     tipCents: person.tipCents ?? 0,
     ...(person.paymentGroupRepresentativeId !== undefined
       ? { paymentGroupRepresentativeId: person.paymentGroupRepresentativeId }
@@ -520,13 +537,13 @@ function requireGuestDebtor(
     assignments?: Prisma.JsonValue;
   },
   personId: string,
-  personToken: string,
+  actorId: string,
 ) {
   if (split.status !== GuestSplitStatus.FINALIZED) {
     throw new AppError('BAD_REQUEST', 'sessionClosedToClaims');
   }
   const people = split.people as GuestSessionPerson[];
-  const personIndex = people.findIndex((person) => person.id === personId && person.personToken === personToken);
+  const personIndex = people.findIndex((person) => person.id === personId && person.id === actorId);
   if (personIndex < 0 || personIndex === split.paidByIndex) {
     throw new AppError('FORBIDDEN', 'invalidPersonToken');
   }
@@ -577,11 +594,11 @@ function requireGuestPayerReview(
     assignments?: Prisma.JsonValue;
   },
   payerId: string,
-  payerToken: string,
+  actorId: string,
 ) {
   const people = split.people as GuestSessionPerson[];
   const payer = people[split.paidByIndex];
-  if (!payer || payer.id !== payerId || payer.personToken !== payerToken) {
+  if (!payer || payer.id !== payerId || payer.id !== actorId) {
     throw new AppError('FORBIDDEN', 'invalidPersonToken');
   }
   if (split.status !== GuestSplitStatus.FINALIZED) {
@@ -695,6 +712,45 @@ async function canRenameAsOwner(ctx: {
 async function canRenameReceipt(ctx: Parameters<typeof canRenameAsOwner>[0], authorId: string | null) {
   if (!ctx.session?.user?.id || ctx.impersonating) return false;
   return authorId === ctx.session.user.id || (await canRenameAsOwner(ctx));
+}
+
+// The historical wire property personToken is temporarily a UUID session
+// selector in migrated operations. The 256-bit personal-link secret is
+// never accepted here. Resolve the actor by stable ID from the verified
+// request, and recheck in the SAME snapshot as the receipt mutation.
+const guestSessionSelectorSchema = z.string().regex(BROWSER_PROOF_UUID);
+// Preserve per-person budgets across multiple authorized browsers.
+function guestRateActor(guest: VerifiedGuestRequest | null | undefined, selector: string | undefined) {
+  return selector && guest?.id === selector ? guest.personId : selector;
+}
+
+async function guestActorId(
+  store: Pick<Prisma.TransactionClient, 'browserSession' | 'guestSplit' | 'sessionSecurityCutover'>,
+  guest: VerifiedGuestRequest | null | undefined,
+  token: string,
+  selector: string,
+  receiptId: string,
+): Promise<string> {
+  const identity = await requireVerifiedGuestScope(store, guest, { token, sessionId: selector, receiptId });
+  return identity.personId;
+}
+
+function requireGuestJoinEnrollment() {
+  const enrollment = currentBrowserEnrollment();
+  if (!enrollment) throw new AppError('FORBIDDEN', 'notParticipant');
+  return enrollment;
+}
+async function joinedBrowser(
+  tx: Prisma.TransactionClient,
+  receiptId: string,
+  personId: string,
+  personIndex: number,
+  enrollment: VerifiedBrowserEnrollment,
+  requireExisting = false,
+) {
+  const issued = await createGuestBrowserSession(tx, { receiptId, personId, enrollment, requireExisting });
+  // Historical response property is a UUID selector, not the link secret.
+  return { personIndex, personId: issued.personId, personToken: issued.sessionId, name: issued.name };
 }
 
 export const guestRouter = createTRPCRouter({
@@ -817,43 +873,46 @@ export const guestRouter = createTRPCRouter({
     }),
 
   getReceiptItems: publicProcedure.input(z.object({ receiptId: receiptIdSchema })).query(async ({ ctx, input }) => {
-    // Rate limit: 10 lookups per receipt per hour to mitigate enumeration.
-    // Guest receipt IDs are CUIDs (25 chars of randomness) making brute force
-    // infeasible, but rate limiting adds defense-in-depth.
+    // An internal receipt ID is a locator, not authorization. Active shared
+    // views use getSession/getSplit with the actual share link.
+    const userId = ctx.session?.user?.id;
+    if (!userId || ctx.impersonating) throw new AppError('NOT_FOUND', 'receiptNotFound');
     const { allowed } = checkTokenRateLimit(`guest-items:${input.receiptId}`, 10, 60 * 60 * 1000);
     if (!allowed) {
       throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequestsLater');
     }
 
-    const receipt = await ctx.db.receipt.findUnique({
-      where: { id: input.receiptId },
-      include: {
-        items: { orderBy: { sortOrder: 'asc' } },
-      },
-    });
-    if (!receipt) {
-      throw new AppError('NOT_FOUND', 'receiptNotFound');
-    }
-    if (!receipt.isGuest) {
-      throw new AppError('NOT_FOUND', 'receiptNotFound');
-    }
+    return guestTransaction(ctx.db, async (tx) => {
+      const receipt = await tx.receipt.findUnique({
+        where: { id: input.receiptId },
+        include: {
+          items: { orderBy: { sortOrder: 'asc' } },
+        },
+      });
+      if (!receipt) {
+        throw new AppError('NOT_FOUND', 'receiptNotFound');
+      }
+      if (!receipt.isGuest || !(await canOpenHistoricalReceipt(tx, input.receiptId, receipt, userId))) {
+        throw new AppError('NOT_FOUND', 'receiptNotFound');
+      }
 
-    return {
-      receipt: {
-        id: receipt.id,
-        status: receipt.status,
-        extractedData: receipt.extractedData as {
-          merchantName?: string;
-          date?: string;
-          subtotal: number;
-          tax: number;
-          tip: number;
-          total: number;
-          currency: string;
-        } | null,
-      },
-      items: receipt.items,
-    };
+      return {
+        receipt: {
+          id: receipt.id,
+          status: receipt.status,
+          extractedData: receipt.extractedData as {
+            merchantName?: string;
+            date?: string;
+            subtotal: number;
+            tax: number;
+            tip: number;
+            total: number;
+            currency: string;
+          } | null,
+        },
+        items: receipt.items,
+      };
+    });
   }),
 
   // The historical finalized-split reader below stays available for saved
@@ -1072,12 +1131,10 @@ export const guestRouter = createTRPCRouter({
 
       // The creator's participant row is account-bound even if browser storage
       // is blocked; a shared invitation alone cannot take their row by name.
-      let creator: { personId: string; personToken: string; name: string } | null = null;
-      if (input.joinCreator) {
-        const person = { ...people[creatorIndex]!, personToken: issueGuestPersonToken() };
-        people[creatorIndex] = person;
-        creator = { personId: person.id, personToken: person.personToken, name: person.name };
-      }
+      if (ctx.impersonating) throw new AppError('FORBIDDEN', 'notParticipant');
+      const enrollment = input.joinCreator ? requireGuestJoinEnrollment() : undefined;
+      people[creatorIndex] = { ...people[creatorIndex]!, accountUserId: ctx.user.id };
+      if (input.joinCreator) people[creatorIndex] = { ...people[creatorIndex]!, personToken: issueGuestPersonToken() };
 
       // Auto-split multi-quantity items into individual rows for easier claiming
       const MAX_EXPANDED_ITEMS = 200;
@@ -1107,9 +1164,9 @@ export const guestRouter = createTRPCRouter({
       }
 
       const share = issueGuestShareLink();
-      await ctx.db.$transaction(async (tx) => {
+      const creator = await ctx.db.$transaction(async (tx) => {
         const receiptId = await lockReceiptForSplit(tx, input.receiptId, ctx.session?.user?.id);
-        return tx.guestSplit.create({
+        const created = await tx.guestSplit.create({
           data: {
             ...share.stored,
             ...(receiptId !== undefined ? { receiptId } : {}),
@@ -1130,6 +1187,13 @@ export const guestRouter = createTRPCRouter({
             expiresAt: createExpiryDate(),
           },
         });
+        if (!enrollment) return null;
+        const issued = await createGuestBrowserSession(tx, {
+          receiptId: created.id,
+          personId: organizerPersonId,
+          enrollment,
+        });
+        return { personId: issued.personId, personToken: issued.sessionId, name: issued.name };
       });
 
       cleanupExpiredSplits(ctx.db, 'guest.session');
@@ -1137,6 +1201,76 @@ export const guestRouter = createTRPCRouter({
       logger.info('guest.session.created');
 
       return { shareToken: share.token, creator };
+    }),
+
+  // The actual receipt author can recover their own row on another
+  // authenticated browser, including finalized receipts. Never infer the
+  // row from a display name, supplied person ID, payer role or guest link.
+  recoverCreatorSession: protectedProcedure
+    .input(z.strictObject({ token: shareTokenSchema }))
+    .mutation(async ({ ctx, input }) => {
+      if (ctx.impersonating) throw new AppError('FORBIDDEN', 'notParticipant');
+      const enrollment = requireGuestJoinEnrollment();
+      if (!checkTokenRateLimit('guest-creator-recover:' + ctx.user.id, 30, 60_000).allowed)
+        throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
+      return guestTransaction(ctx.db, async (tx) => {
+        const receipt = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
+        if (!receipt || receipt.userId !== ctx.user.id || receipt.expiresAt <= new Date())
+          throw new AppError('NOT_FOUND', 'sessionNotFound');
+        const people = receipt.people as GuestSessionPerson[];
+        if (!hasPersonIds(people)) throw new AppError('FORBIDDEN', 'notParticipant');
+        const organizer = parseExtractedData(receipt.receiptData).organizerPersonId;
+        const personIndex = people.findIndex((p) => p.id === organizer);
+        const person = people[personIndex];
+        if (
+          !person?.id ||
+          person.guestSlotNumber !== undefined ||
+          (person.accountUserId && person.accountUserId !== ctx.user.id) ||
+          people.some((p) => p.id !== person.id && p.accountUserId === ctx.user.id)
+        )
+          throw new AppError('FORBIDDEN', 'notParticipant');
+        if (!person.personToken || !person.accountUserId) {
+          people[personIndex] = {
+            ...person,
+            accountUserId: ctx.user.id,
+            personToken: person.personToken ?? issueGuestPersonToken(),
+          };
+          await tx.guestSplit.update({
+            where: { id: receipt.id },
+            data: { people: people as unknown as Prisma.InputJsonValue },
+          });
+        }
+        return joinedBrowser(tx, receipt.id, person.id, personIndex, enrollment);
+      });
+    }),
+
+  // Explicit self-service retrieval of the separate personal-link secret.
+  // Never send it in a routine session response or use it as a selector.
+  getOwnGuestPersonalLink: publicProcedure
+    .input(z.strictObject({ token: shareTokenSchema, personToken: guestSessionSelectorSchema }))
+    .mutation(async ({ ctx, input }) => {
+      if (
+        !checkTokenRateLimit(
+          'guest-own-link:' + JSON.stringify([input.token, guestRateActor(ctx.guest, input.personToken)]),
+          30,
+          60_000,
+        ).allowed
+      )
+        throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
+      return guestTransaction(ctx.db, async (tx) => {
+        const receipt = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
+        if (!receipt || receipt.expiresAt <= new Date()) throw new AppError('NOT_FOUND', 'sessionNotFound');
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, receipt.id);
+        const person = (receipt.people as GuestSessionPerson[]).find((p) => p.id === actorId);
+        if (!person?.personToken) throw new AppError('FORBIDDEN', 'notParticipant');
+        if (
+          person.guestSlotNumber !== undefined &&
+          !person.personalLinkReadyAt &&
+          person.personalLinkCutoverRecovery !== true
+        )
+          throw new AppError('PRECONDITION_FAILED', 'guestPersonalLinkNotReady');
+        return { personId: actorId, name: person.name, linkSecret: person.personToken };
+      });
     }),
 
   // TASK-BILLOK-002: expand the guest list without replacing old identities,
@@ -1218,7 +1352,7 @@ export const guestRouter = createTRPCRouter({
           // a specific legacy/preallocated free guest place.
           slotId: personIdSchema.optional(),
           name: z.string().trim().min(1).max(MAX_GUEST_NAME_LENGTH),
-          personToken: guestLinkSecretSchema.optional(),
+          personToken: guestSessionSelectorSchema.optional(),
           joinKey: z.string().uuid().optional(),
         })
         .strict(),
@@ -1228,7 +1362,8 @@ export const guestRouter = createTRPCRouter({
       if (!input.slotId && !input.joinKey) {
         throw new AppError('BAD_REQUEST', 'invalidData', { label: 'join key' });
       }
-      if (!checkJoinRateLimit(input.token, input.name, input.personToken)) {
+      const enrollment = requireGuestJoinEnrollment();
+      if (!checkJoinRateLimit(input.token, input.name, guestRateActor(ctx.guest, input.personToken))) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       // A verified, active account binds to exactly one row in a receipt. A
@@ -1292,7 +1427,11 @@ export const guestRouter = createTRPCRouter({
         // A registered creator can re-enter their own reserved row using
         // their account, but cannot bind that row to a second guest slot.
         const accountIndex = accountUserId ? people.findIndex((p) => p.accountUserId === accountUserId) : -1;
-        const bearerIndex = input.personToken ? people.findIndex((p) => p.personToken === input.personToken) : -1;
+        const actorId = input.personToken
+          ? await guestActorId(tx, ctx.guest, input.token, input.personToken, session.id)
+          : undefined;
+        const bearerIndex = actorId ? people.findIndex((p) => p.id === actorId) : -1;
+        if (actorId && bearerIndex < 0) throw new AppError('FORBIDDEN', 'notParticipant');
         if (bearerIndex >= 0 && people[bearerIndex]!.accountUserId !== (accountUserId ?? undefined)) {
           // A logged-in person cannot silently convert an anonymous personal
           // link, or another registered account's token, into their own place.
@@ -1317,11 +1456,11 @@ export const guestRouter = createTRPCRouter({
             people[existingIndex] = { ...own, personToken: token };
             await save();
           }
-          return { personIndex: existingIndex, personId: own.id, personToken: token, name: own.name };
+          return joinedBrowser(tx, session.id, own.id, existingIndex, enrollment, accountIndex < 0);
         }
 
-        // A lost anonymous response can be replayed by a fresh device only
-        // with its own unpredictable joinKey; the key is scoped to this exact
+        // A lost anonymous response can be replayed only by the already
+        // enrolled browser; joinKey is scoped to this exact
         // slot, name, and unauthenticated identity and has a 24h TTL.
         const now = Date.now();
         const replayIndex = input.joinKey
@@ -1337,12 +1476,7 @@ export const guestRouter = createTRPCRouter({
           ) {
             throw new AppError('CONFLICT', 'joinKeyReused');
           }
-          return {
-            personIndex: replayIndex,
-            personId: replayed.id,
-            personToken: replayed.personToken!,
-            name: replayed.name,
-          };
+          return joinedBrowser(tx, session.id, replayed.id, replayIndex, enrollment, true);
         }
 
         if (input.slotId === undefined) {
@@ -1403,7 +1537,7 @@ export const guestRouter = createTRPCRouter({
           ...newJoin,
         };
         await save();
-        return { personIndex: targetIndex, personId: target.id, personToken: token, name: displayName };
+        return joinedBrowser(tx, session.id, target.id, targetIndex, enrollment);
       });
     }),
 
@@ -1416,7 +1550,7 @@ export const guestRouter = createTRPCRouter({
           // The token this device stored when it joined: whoever holds it is the caller. Only ever
           // used to find its holder, never given to anyone, so a removed person's old token
           // can't be attached to someone new.
-          personToken: guestLinkSecretSchema.optional(),
+          personToken: guestSessionSelectorSchema.optional(),
           // An idempotency key the device made for this join. Replayable like Stripe's
           // Idempotency-Key: saved (with the normalized name) on the person the join creates or
           // first claims, a replay with the same key and name within JOIN_REPLAY_WINDOW_MS returns
@@ -1427,7 +1561,8 @@ export const guestRouter = createTRPCRouter({
         .strict(),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkJoinRateLimit(input.token, input.name, input.personToken)) {
+      const enrollment = requireGuestJoinEnrollment();
+      if (!checkJoinRateLimit(input.token, input.name, guestRateActor(ctx.guest, input.personToken))) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       const ownerId = await billokOwnerUserId(ctx);
@@ -1472,7 +1607,11 @@ export const guestRouter = createTRPCRouter({
           });
         };
         const normalizedName = normalizeGuestName(input.name);
-        const holderIndex = input.personToken ? people.findIndex((p) => p.personToken === input.personToken) : -1;
+        const actorId = input.personToken
+          ? await guestActorId(tx, ctx.guest, input.token, input.personToken, session.id)
+          : undefined;
+        const holderIndex = actorId ? people.findIndex((p) => p.id === actorId) : -1;
+        if (actorId && holderIndex < 0) throw new AppError('FORBIDDEN', 'notParticipant');
 
         if (ownerId) {
           // Recover only the account-bound owner row. A guest personal token
@@ -1514,7 +1653,7 @@ export const guestRouter = createTRPCRouter({
           )
             await savePeople();
           const owner = people[finalIndex]!;
-          return { personIndex: finalIndex, personId: owner.id, personToken, name: RESERVED_OWNER_NAME };
+          return joinedBrowser(tx, session.id, owner.id, finalIndex, enrollment);
         }
 
         // Once the owner actually participates in this receipt, the reserved
@@ -1533,7 +1672,7 @@ export const guestRouter = createTRPCRouter({
           const holder = people[holderIndex]!;
           // No new write may update the weight on a historical receipt.
           if (idsMissing) await savePeople();
-          return { personIndex: holderIndex, personId: holder.id, personToken: holder.personToken!, name: holder.name };
+          return joinedBrowser(tx, session.id, holder.id, holderIndex, enrollment, true);
         }
 
         // A replay of a join that already went through: the same person, unchanged
@@ -1547,12 +1686,7 @@ export const guestRouter = createTRPCRouter({
             throw new AppError('CONFLICT', 'joinKeyReused');
           }
           if (idsMissing) await savePeople();
-          return {
-            personIndex: replayIndex,
-            personId: replayed.id,
-            personToken: replayed.personToken!,
-            name: replayed.name,
-          };
+          return joinedBrowser(tx, session.id, replayed.id, replayIndex, enrollment, true);
         }
 
         const personToken = issueGuestPersonToken();
@@ -1575,7 +1709,7 @@ export const guestRouter = createTRPCRouter({
             ...joinRecord,
           };
           await savePeople();
-          return { personIndex: existingIndex, personId: existingPerson.id, personToken, name: existingPerson.name };
+          return joinedBrowser(tx, session.id, existingPerson.id, existingIndex, enrollment);
         }
 
         if (people.length >= MAX_SESSION_PEOPLE) {
@@ -1593,44 +1727,36 @@ export const guestRouter = createTRPCRouter({
         });
         await savePeople();
 
-        return { personIndex: people.length - 1, personId, personToken, name };
+        return joinedBrowser(tx, session.id, personId, people.length - 1, enrollment);
       });
     }),
 
-  // How a returning device finds its person: by the token it stored when it joined, not by
-  // name, since the receipt creator may correct a guest's name. A mutation so the token travels in
-  // the request body, not a URL. Returns null when nobody holds the token any more. Doesn't
-  // require CLAIMING: it only maps a token the caller holds to the index, id and name getSession
-  // already shows, and the claim page also calls it on finalized splits (personal links work
-  // there). Like getSession, it saves ids for people who have none yet (savePersonIds).
+  // Resume only an already issued, signed browser session. The secret
+  // from a personal link belongs exclusively to the explicit exchange API.
   resumeSession: publicProcedure
-    .input(z.object({ token: shareTokenSchema, personToken: guestLinkSecretSchema }))
+    .input(z.object({ token: shareTokenSchema, personToken: guestSessionSelectorSchema }).strict())
     .mutation(async ({ ctx, input }) => {
-      // A claim page load resumes a few times at most (a personal link, accepting it, the stored
-      // identity), plus retries on server errors, plus one membership check per session load
-      // that no longer lists the device's person (i.e. once they were removed; see
-      // needsMembershipCheck). Per share token like getSession's read budget,
-      // not per IP: diners share NAT and client IP headers are client-supplied (the same reasons
-      // as for joinSession).
-      const { allowed } = checkTokenRateLimit(`guest-resume:${input.token}`, 120, 60 * 1000);
-      if (!allowed) {
+      if (!checkTokenRateLimit(`guest-resume:${input.token}`, 120, 60_000).allowed)
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
-      }
-      // Only what's needed: items and assignments can be large
       const session = await ctx.db.guestSplit.findUnique({
         where: { shareToken: shareLookupHash(input.token) },
         select: { id: true, expiresAt: true, people: true },
       });
       if (!session) throw new AppError('NOT_FOUND', 'sessionNotFound');
-      if (session.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-
-      const stored = session.people as GuestSessionPerson[];
-      const people = (
-        hasPersonIds(stored) ? stored : (await savePersonIds(ctx.db, session.id)).people
-      ) as IdentifiedGuestPerson[];
-      const personIndex = people.findIndex((p) => p.personToken === input.personToken);
+      if (session.expiresAt <= new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
+      if (!ctx.guest || ctx.guest.id !== input.personToken) return null;
+      let actorId: string;
+      try {
+        actorId = await guestActorId(ctx.db, ctx.guest, input.token, input.personToken, session.id);
+      } catch (error) {
+        if (error instanceof AppError && error.code === 'FORBIDDEN') return null;
+        throw error;
+      }
+      const people = session.people as GuestSessionPerson[];
+      if (!hasPersonIds(people)) return null;
+      const personIndex = people.findIndex((p) => p.id === actorId);
       if (personIndex < 0) return null;
-      return { personIndex, personId: people[personIndex]!.id, name: people[personIndex]!.name };
+      return { personIndex, personId: actorId, name: people[personIndex]!.name };
     }),
 
   editPersonName: publicProcedure
@@ -1640,7 +1766,7 @@ export const guestRouter = createTRPCRouter({
           token: shareTokenSchema,
           // Optional only for the signed-in receipt creator: their own account
           // grants permission, no guest token belonging to somebody else needed.
-          personToken: guestLinkSecretSchema.optional(),
+          personToken: guestSessionSelectorSchema.optional(),
           // Who to rename, by id (see targetIndexOrThrow)
           targetId: personIdSchema,
           newName: z.string().trim().min(1).max(MAX_GUEST_NAME_LENGTH),
@@ -1653,7 +1779,8 @@ export const guestRouter = createTRPCRouter({
           'edit-name',
           input.token,
           // A named, bounded bucket for signed-in creators without guest tokens.
-          input.personToken ?? (ctx.session?.user?.id ? `creator:${ctx.session.user.id}` : 'anonymous'),
+          guestRateActor(ctx.guest, input.personToken) ??
+            (ctx.session?.user?.id ? `creator:${ctx.session.user.id}` : 'anonymous'),
         )
       ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
@@ -1667,6 +1794,10 @@ export const guestRouter = createTRPCRouter({
         if (session.status !== GuestSplitStatus.CLAIMING) throw new AppError('BAD_REQUEST', 'sessionFinalized');
         if (ctx.impersonating) throw new AppError('FORBIDDEN', 'notParticipant');
 
+        const actorId =
+          input.personToken === undefined
+            ? undefined
+            : await guestActorId(tx, ctx.guest, input.token, input.personToken!, session.id);
         const people = [...(session.people as GuestSessionPerson[])];
         if (hasDuplicateGuestNames(people.map((p) => p.name))) {
           throw new AppError('CONFLICT', 'nameTaken');
@@ -1677,20 +1808,15 @@ export const guestRouter = createTRPCRouter({
         // guest can only rename the row to which their token is attached.
         const isCreator =
           !!session.userId && !!ctx.session?.user?.id && session.userId === ctx.session.user.id && !ctx.impersonating;
-        const isSelf = !!input.personToken && people[targetIndex]!.personToken === input.personToken;
+        const isSelf = actorId !== undefined && people[targetIndex]!.id === actorId;
         // Only the real current representative's bearer token delegates a
         // receipt-local DISPLAY NAME edit. This does not update account profile
         // names or provide the target's token. Verify group topology anew
         // inside this same serializable receipt transaction.
         let delegatedGroupRename = false;
-        if (!isCreator && !isSelf && input.personToken) {
+        if (!isCreator && !isSelf && actorId) {
           try {
-            const authorization = authorizeReceiptPersonEdit(
-              people,
-              session.paidByIndex,
-              input.personToken,
-              input.targetId,
-            );
+            const authorization = authorizeReceiptPersonEdit(people, session.paidByIndex, actorId!, input.targetId);
             delegatedGroupRename = authorization.delegated;
           } catch {
             throw new AppError('FORBIDDEN', 'notParticipant');
@@ -1835,13 +1961,13 @@ export const guestRouter = createTRPCRouter({
     .input(
       z.object({
         token: shareTokenSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         // Who to remove, by id (see targetIndexOrThrow)
         targetId: personIdSchema,
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('remove-person', input.token, input.personToken)) {
+      if (!checkClaimWriteRateLimit('remove-person', input.token, guestRateActor(ctx.guest, input.personToken)!)) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       return guestTransaction(ctx.db, async (tx) => {
@@ -1857,8 +1983,9 @@ export const guestRouter = createTRPCRouter({
           throw new AppError('FORBIDDEN', 'notParticipant');
         }
 
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, session.id);
         const people = [...(session.people as GuestSessionPerson[])];
-        const isParticipant = people.some((p) => p.personToken === input.personToken);
+        const isParticipant = people.some((p) => p.id === actorId);
         if (!isParticipant) throw new AppError('FORBIDDEN', 'notParticipant');
         const targetIndex = targetIndexOrThrow(people, input.targetId);
         // A known personId is an identifier, never a permission to eject its
@@ -1866,10 +1993,10 @@ export const guestRouter = createTRPCRouter({
         // can remove the row. A borrowed guest token does not grant creator
         // privileges and an impersonated account never inherits them.
         const isCreator = !!session.userId && session.userId === ctx.session?.user?.id && !ctx.impersonating;
-        const isSelf = people[targetIndex]?.personToken === input.personToken;
+        const isSelf = people[targetIndex]?.id === actorId;
         if (!isCreator && !isSelf) throw new AppError('FORBIDDEN', 'notParticipant');
         // No other person's guest token may eject the account-bound owner.
-        if (people[targetIndex]?.accountUserId && people[targetIndex]?.personToken !== input.personToken) {
+        if (people[targetIndex]?.accountUserId && people[targetIndex]?.id !== actorId) {
           throw new AppError('FORBIDDEN', 'notParticipant');
         }
         if (people.length <= 1) throw new AppError('BAD_REQUEST', 'cannotRemoveLastPerson');
@@ -1907,6 +2034,7 @@ export const guestRouter = createTRPCRouter({
             ...invalidatePartsApproval(session.receiptData),
           },
         });
+        if (removedPersonId) await revokeGuestBrowserSessions(tx, session.id, removedPersonId);
         return { success: true };
       });
     }),
@@ -1919,13 +2047,13 @@ export const guestRouter = createTRPCRouter({
     .input(
       z.object({
         token: shareTokenSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         itemIndex: z.number().int().min(0),
         splitQuantity: z.number().int().min(1),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('split-item', input.token, input.personToken)) {
+      if (!checkClaimWriteRateLimit('split-item', input.token, guestRateActor(ctx.guest, input.personToken)!)) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       return guestTransaction(ctx.db, async (tx) => {
@@ -1936,8 +2064,9 @@ export const guestRouter = createTRPCRouter({
         if (session.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
         if (session.status !== GuestSplitStatus.CLAIMING) throw new AppError('BAD_REQUEST', 'sessionFinalized');
 
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, session.id);
         const people = session.people as GuestSessionPerson[];
-        const actorIndex = people.findIndex((p) => p.personToken === input.personToken);
+        const actorIndex = people.findIndex((p) => p.id === actorId);
         if (actorIndex < 0) throw new AppError('FORBIDDEN', 'notParticipant');
         // Splitting a dish that somebody else has already claimed changes the
         // shared receipt item and their price. It needs the actual creator's
@@ -2009,12 +2138,12 @@ export const guestRouter = createTRPCRouter({
       z.object({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         tipCents: z.number().int().min(0).max(MAX_MONEY_CENTS),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('personal-tip', input.token, input.personToken)) {
+      if (!checkClaimWriteRateLimit('personal-tip', input.token, guestRateActor(ctx.guest, input.personToken)!)) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       return guestTransaction(ctx.db, async (tx) => {
@@ -2025,12 +2154,13 @@ export const guestRouter = createTRPCRouter({
           throw new AppError('BAD_REQUEST', 'sessionClosedToClaims');
         }
 
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, session.id);
         const people = session.people as GuestSessionPerson[];
         const {
           actorIndex,
           targetIndex: personIndex,
           delegated,
-        } = authorizeReceiptPersonEdit(people, session.paidByIndex, input.personToken, input.personId);
+        } = authorizeReceiptPersonEdit(people, session.paidByIndex, actorId!, input.personId);
 
         // Setting the same amount twice, including the default zero, is a
         // no-op. Different devices are serialized through guestTransaction.
@@ -2056,7 +2186,7 @@ export const guestRouter = createTRPCRouter({
     .input(
       z.object({
         token: shareTokenSchema,
-        personToken: guestLinkSecretSchema.optional(),
+        personToken: guestSessionSelectorSchema.optional(),
         itemIndex: z.number().int().min(0),
         changes: z
           .array(z.object({ personId: personIdSchema, parts: z.number().int().min(0).max(10000) }))
@@ -2066,7 +2196,8 @@ export const guestRouter = createTRPCRouter({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const rateActor = input.personToken ?? (ctx.session?.user?.id ? 'creator:' + ctx.session.user.id : '');
+      const rateActor =
+        guestRateActor(ctx.guest, input.personToken) ?? (ctx.session?.user?.id ? 'creator:' + ctx.session.user.id : '');
       if (!rateActor || !checkClaimWriteRateLimit('receipt-item-parts', input.token, rateActor)) {
         throw new AppError('TOO_MANY_REQUESTS', 'claimRateLimited');
       }
@@ -2081,6 +2212,10 @@ export const guestRouter = createTRPCRouter({
         const session = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!session) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (session.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
+        const actorId =
+          input.personToken === undefined
+            ? undefined
+            : await guestActorId(tx, ctx.guest, input.token, input.personToken!, session.id);
         const people = assignPersonIds(session.people as GuestSessionPerson[]);
         const isCreator = !!session.userId && session.userId === ctx.session?.user?.id && !ctx.impersonating;
         const creatorId = parseExtractedData(session.receiptData).organizerPersonId ?? people[0]?.id;
@@ -2089,8 +2224,8 @@ export const guestRouter = createTRPCRouter({
         const canCreatorAllocate = isCreator;
         const actorIndex = isCreator
           ? people.findIndex((p) => p.id === creatorId)
-          : people.findIndex((p) => !!input.personToken && p.personToken === input.personToken);
-        if (actorIndex < 0 || (!isCreator && !input.personToken)) {
+          : people.findIndex((p) => actorId !== undefined && p.id === actorId);
+        if (actorIndex < 0 || (!isCreator && !actorId)) {
           throw new AppError('FORBIDDEN', 'notParticipant');
         }
         // Creator authority comes exclusively from authenticated userId (not a
@@ -2099,8 +2234,8 @@ export const guestRouter = createTRPCRouter({
           if (canCreatorAllocate) {
             if (!people.some((p) => p.id === entry.personId)) throw new AppError('NOT_FOUND', 'personGone');
           } else {
-            if (!input.personToken) throw new AppError('FORBIDDEN', 'notParticipant');
-            authorizeReceiptPersonEdit(people, session.paidByIndex, input.personToken, entry.personId);
+            if (!actorId) throw new AppError('FORBIDDEN', 'notParticipant');
+            authorizeReceiptPersonEdit(people, session.paidByIndex, actorId!, entry.personId);
           }
         }
         const actor = people[actorIndex]!;
@@ -2191,7 +2326,7 @@ export const guestRouter = createTRPCRouter({
       z.object({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         itemIndex: z.number().int().min(0),
         parts: z.number().int().min(1).max(10000),
         // The same key identifies the same absolute SET across lost answers,
@@ -2200,19 +2335,20 @@ export const guestRouter = createTRPCRouter({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('personal-parts', input.token, input.personToken)) {
+      if (!checkClaimWriteRateLimit('personal-parts', input.token, guestRateActor(ctx.guest, input.personToken)!)) {
         throw new AppError('TOO_MANY_REQUESTS', 'claimRateLimited');
       }
       return guestTransaction(ctx.db, async (tx) => {
         const session = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!session) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (session.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, session.id);
         const people = session.people as GuestSessionPerson[];
         const {
           actorIndex,
           targetIndex: personIndex,
           delegated,
-        } = authorizeReceiptPersonEdit(people, session.paidByIndex, input.personToken, input.personId);
+        } = authorizeReceiptPersonEdit(people, session.paidByIndex, actorId!, input.personId);
 
         // Look up a previously committed key before checking whether the
         // split has meanwhile been finalized or a guest unclaimed the dish.
@@ -2343,7 +2479,7 @@ export const guestRouter = createTRPCRouter({
           personId: personIdSchema,
           // Authenticated creator can allocate without a recovered personal
           // bearer credential; every other caller still needs their own token.
-          personToken: guestLinkSecretSchema.optional(),
+          personToken: guestSessionSelectorSchema.optional(),
           // The person's whole claim set, replacing what is stored (older clients) ...
           claimedItemIndices: z.array(z.number().int().min(0)).max(1000).optional(),
           // ... or the items added to and removed from it (the claim page), applied to whatever is
@@ -2363,7 +2499,8 @@ export const guestRouter = createTRPCRouter({
         .refine((input) => addsAndRemovesApart(input.addItemIndices, input.removeItemIndices), ADD_OR_REMOVE),
     )
     .mutation(async ({ ctx, input }) => {
-      const rateActor = input.personToken ?? (ctx.session?.user?.id ? 'creator:' + ctx.session.user.id : '');
+      const rateActor =
+        guestRateActor(ctx.guest, input.personToken) ?? (ctx.session?.user?.id ? 'creator:' + ctx.session.user.id : '');
       if (!rateActor || !checkClaimWriteRateLimit('claim', input.token, rateActor)) {
         throw new AppError('TOO_MANY_REQUESTS', 'claimRateLimited');
       }
@@ -2375,6 +2512,10 @@ export const guestRouter = createTRPCRouter({
         if (!session) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (session.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
 
+        const actorId =
+          input.personToken === undefined
+            ? undefined
+            : await guestActorId(tx, ctx.guest, input.token, input.personToken!, session.id);
         const people = session.people as GuestSessionPerson[];
         const items = session.items as { name: string; quantity: number; unitPrice: number; totalPrice: number }[];
 
@@ -2386,21 +2527,21 @@ export const guestRouter = createTRPCRouter({
         // Preserve the caller's original retry-key owner when a real personal
         // token is supplied, including by a signed-in creator. An author who
         // lost that token falls back to their stable organizer row.
-        const tokenActorIndex = people.findIndex((p) => !!input.personToken && p.personToken === input.personToken);
+        const tokenActorIndex = people.findIndex((p) => actorId !== undefined && p.id === actorId);
         const callerIndex =
           tokenActorIndex >= 0
             ? tokenActorIndex
             : creatorCanAllocate
               ? people.findIndex((p) => p.id === creatorId)
               : -1;
-        if (callerIndex < 0 || (!creatorCanAllocate && !input.personToken)) {
+        if (callerIndex < 0 || (!creatorCanAllocate && !actorId)) {
           throw new AppError('FORBIDDEN', 'invalidPersonToken');
         }
         // A public personId alone never grants access. For anyone other than
         // the verified creator, enforce the existing representative/self ACL.
         if (people.some((p) => p.id === input.personId)) {
           if (!creatorCanAllocate) {
-            authorizeReceiptPersonEdit(people, session.paidByIndex, input.personToken!, input.personId);
+            authorizeReceiptPersonEdit(people, session.paidByIndex, actorId!, input.personId);
           }
         } else if (!creatorCanAllocate) {
           throw new AppError('FORBIDDEN', 'invalidPersonToken');
@@ -2427,7 +2568,7 @@ export const guestRouter = createTRPCRouter({
         const personIndex = targetIndexOrThrow(people, input.personId);
         const delegated = creatorCanAllocate
           ? false
-          : authorizeReceiptPersonEdit(people, session.paidByIndex, input.personToken!, input.personId).delegated;
+          : authorizeReceiptPersonEdit(people, session.paidByIndex, actorId!, input.personId).delegated;
 
         for (const idx of [
           ...(input.claimedItemIndices ?? []),
@@ -2523,21 +2664,21 @@ export const guestRouter = createTRPCRouter({
       });
     }),
 
-  /** 3.5: a current browser tab declares presence for its own joined person.
-   * Independent row per device: one closed tab does not mark another tab offline.
-   * The database supplies the time; a client cannot forge the status or another person.
+  /** 3.5: presence belongs to the verified browser session.
+   * Tabs sharing one browser refresh the same row; independent browsers do not.
+   * The server supplies the time; caller-provided deviceId cannot select another row.
    */
   heartbeatPresence: publicProcedure
     .input(
       z.object({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
-        deviceId: z.string().uuid(),
+        personToken: guestSessionSelectorSchema,
+        deviceId: z.string().uuid().optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkGuestPresenceHeartbeatLimit(input.token, input.personToken)) {
+      if (!checkGuestPresenceHeartbeatLimit(input.token, guestRateActor(ctx.guest, input.personToken)!)) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       const session = await ctx.db.guestSplit.findUnique({
@@ -2549,9 +2690,10 @@ export const guestRouter = createTRPCRouter({
       if (session.status !== GuestSplitStatus.CLAIMING) {
         throw new AppError('BAD_REQUEST', 'sessionAlreadyFinalized');
       }
+      const actorId = await guestActorId(ctx.db, ctx.guest, input.token, input.personToken, session.id);
       const people = session.people as GuestSessionPerson[];
       const person = people.find((entry) => entry.id === input.personId);
-      if (!person?.personToken || person.personToken !== input.personToken) {
+      if (!person?.personToken || person.id !== actorId) {
         throw new AppError('FORBIDDEN', 'invalidPersonToken');
       }
       const seen = new Date();
@@ -2560,13 +2702,13 @@ export const guestRouter = createTRPCRouter({
           sessionId_personId_deviceId: {
             sessionId: session.id,
             personId: input.personId,
-            deviceId: input.deviceId,
+            deviceId: input.personToken,
           },
         },
         create: {
           sessionId: session.id,
           personId: input.personId,
-          deviceId: input.deviceId,
+          deviceId: input.personToken,
           lastSeenAt: seen,
         },
         update: { lastSeenAt: seen },
@@ -2601,15 +2743,23 @@ export const guestRouter = createTRPCRouter({
         const session = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!session || session.userId !== ctx.user.id) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (session.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-        if (parseExtractedData(session.receiptData).guestSlotsMode !== true) {
+        const people = assignPersonIds(session.people as GuestSessionPerson[]);
+        const migrated = people.some(
+          (person) => person.id === input.personId && person.personalLinkCutoverRecovery === true,
+        );
+        if (!migrated && parseExtractedData(session.receiptData).guestSlotsMode !== true) {
           throw new AppError('BAD_REQUEST', 'invalidData', { label: 'fixed guest slots' });
         }
-        const people = assignPersonIds(session.people as GuestSessionPerson[]);
-        const idx = people.findIndex((person) => person.id === input.personId && person.guestSlotNumber !== undefined);
+        const idx = people.findIndex(
+          (person) =>
+            person.id === input.personId &&
+            (person.guestSlotNumber !== undefined || person.personalLinkCutoverRecovery === true),
+        );
         if (idx < 0) throw new AppError('NOT_FOUND', 'personGone');
         const guest = people[idx]!;
         if (!guest.personToken) throw new AppError('PRECONDITION_FAILED', 'guestPersonalLinkNotJoined');
-        if (!guest.personalLinkReadyAt) throw new AppError('PRECONDITION_FAILED', 'guestPersonalLinkNotReady');
+        if (!guest.personalLinkReadyAt && guest.personalLinkCutoverRecovery !== true)
+          throw new AppError('PRECONDITION_FAILED', 'guestPersonalLinkNotReady');
 
         const previousRotation = guest.personalLinkRotation;
         // A retry of an already committed rotation must not invalidate the
@@ -2641,6 +2791,7 @@ export const guestRouter = createTRPCRouter({
           where: { id: session.id },
           data: { people: people as unknown as Prisma.InputJsonValue },
         });
+        await revokeGuestBrowserSessions(tx, session.id, guest.id);
         // The response contains the NEW secret only for the authenticated
         // creator; the audit event stores no old token or request URL.
         return { personId: guest.id, name: guest.name, personToken, rotatedAt, rotationCount };
@@ -2667,15 +2818,22 @@ export const guestRouter = createTRPCRouter({
         throw new AppError('NOT_FOUND', 'sessionNotFound');
       }
       if (session.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-      if (parseExtractedData(session.receiptData).guestSlotsMode !== true) {
+      const people = session.people as GuestSessionPerson[];
+      const migrated = people.some(
+        (person) => person.id === input.personId && person.personalLinkCutoverRecovery === true,
+      );
+      if (!migrated && parseExtractedData(session.receiptData).guestSlotsMode !== true) {
         throw new AppError('BAD_REQUEST', 'invalidData', { label: 'fixed guest slots' });
       }
-      const guest = (session.people as GuestSessionPerson[]).find(
-        (person) => person.id === input.personId && person.guestSlotNumber !== undefined,
+      const guest = people.find(
+        (person) =>
+          person.id === input.personId &&
+          (person.guestSlotNumber !== undefined || person.personalLinkCutoverRecovery === true),
       );
       if (!guest) throw new AppError('NOT_FOUND', 'personGone');
       if (!guest.personToken) throw new AppError('PRECONDITION_FAILED', 'guestPersonalLinkNotJoined');
-      if (!guest.personalLinkReadyAt) throw new AppError('PRECONDITION_FAILED', 'guestPersonalLinkNotReady');
+      if (!guest.personalLinkReadyAt && guest.personalLinkCutoverRecovery !== true)
+        throw new AppError('PRECONDITION_FAILED', 'guestPersonalLinkNotReady');
       // No plain personal token is returned by getSession, getSplit, or an
       // invite: this explicit creator-only mutation is the sole exception.
       return { personId: guest.id!, name: guest.name, personToken: guest.personToken };
@@ -2706,13 +2864,9 @@ export const guestRouter = createTRPCRouter({
     const canViewPresence = canFinalizeGuestSession(session.userId, parsedData, ctx.session?.user?.id);
     const latestPresence =
       canViewPresence && session.status === GuestSplitStatus.CLAIMING
-        ? await ctx.db.guestPresence.groupBy({
-            by: ['personId'],
-            where: { sessionId: session.id },
-            _max: { lastSeenAt: true },
-          })
+        ? await readLiveGuestPresence(ctx.db, session.id)
         : null;
-    const seenByPerson = new Map((latestPresence ?? []).map((entry) => [entry.personId, entry._max.lastSeenAt]));
+    const seenByPerson = new Map((latestPresence ?? []).map((entry) => [entry.personId, entry.lastSeenAt]));
     const presence =
       latestPresence === null
         ? null
@@ -2755,7 +2909,11 @@ export const guestRouter = createTRPCRouter({
       personalLinkEvents:
         session.userId === ctx.session?.user?.id && !ctx.impersonating
           ? (session.people as IdentifiedGuestPerson[])
-              .filter((person) => person.guestSlotNumber !== undefined && person.personalLinkRotation)
+              .filter(
+                (person) =>
+                  (person.guestSlotNumber !== undefined || person.personalLinkCutoverRecovery === true) &&
+                  person.personalLinkRotation,
+              )
               .map((person) => ({
                 personId: person.id,
                 rotatedAt: person.personalLinkRotation!.rotatedAt,
@@ -3107,7 +3265,7 @@ export const guestRouter = createTRPCRouter({
           // Optional legacy personal identity. An authorized registered organizer
           // can finalize without becoming a bill participant who owes money.
           personId: personIdSchema.optional(),
-          personToken: guestLinkSecretSchema.optional(),
+          personToken: guestSessionSelectorSchema.optional(),
           expectedRevision: z
             .string()
             .regex(/^[a-f0-9]{64}$/)
@@ -3139,9 +3297,8 @@ export const guestRouter = createTRPCRouter({
         // optional legacy personal credentials are still validated if supplied.
         if (input.personId !== undefined && input.personToken !== undefined) {
           const person = people[targetIndexOrThrow(people, input.personId)];
-          if (!person?.personToken || person.personToken !== input.personToken) {
-            throw new AppError('FORBIDDEN', 'invalidPersonToken');
-          }
+          const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, session.id);
+          if (person?.id !== actorId) throw new AppError('FORBIDDEN', 'invalidPersonToken');
         }
 
         // Every item needs a claimant. The claim page only offers Finalize when it sees that, but
@@ -3293,91 +3450,101 @@ export const guestRouter = createTRPCRouter({
   // The declaration is NOT a bank transaction and never means the payer has
   // received money. A person's own token is needed both to read and to write.
   getMyPaymentDeclaration: publicProcedure
-    .input(z.object({ token: shareTokenSchema, personId: personIdSchema, personToken: guestLinkSecretSchema }))
+    .input(z.object({ token: shareTokenSchema, personId: personIdSchema, personToken: guestSessionSelectorSchema }))
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payment-declaration-read', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit(
+          'payment-declaration-read',
+          input.token,
+          guestRateActor(ctx.guest, input.personToken)!,
+        )
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
-      const split = await ctx.db.guestSplit.findUnique({
-        where: { shareToken: shareLookupHash(input.token) },
-        select: {
-          expiresAt: true,
-          status: true,
-          people: true,
-          paidByIndex: true,
-          receiptData: true,
-          summary: true,
-          assignments: true,
-        },
-      });
-      if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
-      if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-      const { people, personIndex, paymentIndex, paymentPerson, amountCents, group } = requireGuestDebtor(
-        split,
-        input.personId,
-        input.personToken,
-      );
-      // 5.14: the payer's verified incoming transfer is independent of whether
-      // the sender remembered to declare "I paid" (including family groups).
-      const verifiedAt = paymentPerson.paymentVerifiedAt ?? null;
-      // 5.10: notification metadata is private to the actual sender's personal
-      // token. Family spectators may see their shared status but not the
-      // sender's personal confirmation notification.
-      const receiptName = (split.receiptData as { merchantName?: unknown }).merchantName;
-      const payer = people[split.paidByIndex]!;
-      const storedNotice =
-        verifiedAt && personIndex === paymentIndex ? paymentPerson.paymentReceiptNotification : undefined;
-      const notification = storedNotice
-        ? {
-            ...storedNotice,
-            readAt: storedNotice.readAt ?? null,
-            receiptHref: '/split/' + encodeURIComponent(input.token) + '/claim',
-          }
-        : null;
-      const cancellationNotifications =
-        personIndex === paymentIndex
-          ? (paymentPerson.paymentReceiptCancellationNotifications ?? []).map((entry) => ({
-              ...entry,
-              readAt: entry.readAt ?? null,
+      return guestTransaction(ctx.db, async (tx) => {
+        const split = await tx.guestSplit.findUnique({
+          where: { shareToken: shareLookupHash(input.token) },
+          select: {
+            id: true,
+            expiresAt: true,
+            status: true,
+            people: true,
+            paidByIndex: true,
+            receiptData: true,
+            summary: true,
+            assignments: true,
+          },
+        });
+        if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
+        if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const { people, personIndex, paymentIndex, paymentPerson, amountCents, group } = requireGuestDebtor(
+          split,
+          input.personId,
+          actorId,
+        );
+        // 5.14: the payer's verified incoming transfer is independent of whether
+        // the sender remembered to declare "I paid" (including family groups).
+        const verifiedAt = paymentPerson.paymentVerifiedAt ?? null;
+        // 5.10: notification metadata is private to the actual sender's personal
+        // token. Family spectators may see their shared status but not the
+        // sender's personal confirmation notification.
+        const receiptName = (split.receiptData as { merchantName?: unknown }).merchantName;
+        const payer = people[split.paidByIndex]!;
+        const storedNotice =
+          verifiedAt && personIndex === paymentIndex ? paymentPerson.paymentReceiptNotification : undefined;
+        const notification = storedNotice
+          ? {
+              ...storedNotice,
+              readAt: storedNotice.readAt ?? null,
               receiptHref: '/split/' + encodeURIComponent(input.token) + '/claim',
-            }))
-          : [];
-      return {
-        declaredPaidAt: paymentPerson.paymentDeclaredAt ?? null,
-        declaredAmountCents: paymentPerson.paymentDeclaredAt
-          ? (paymentPerson.paymentDeclaredAmountCents ?? amountCents)
-          : null,
-        verifiedAt,
-        // 5.22: the actual sender sees only their own incoming bank reconciliation.
-        ...(personIndex === paymentIndex
-          ? {
-              actualReceipt: payerActualReceiptSnapshot(
-                paymentPerson,
-                amountCents,
-                group?.tipCents ??
-                  (split.summary as { personIndex: number; total: number; tip: number }[]).find(
-                    (entry) => entry.personIndex === paymentIndex,
-                  )?.tip ??
-                  0,
-              ),
             }
-          : {}),
-        ...(notification ? { notification } : {}),
-        ...(cancellationNotifications.length ? { cancellationNotifications } : {}),
-        ...(verifiedAt && personIndex === paymentIndex
-          ? {
-              confirmationNotice: {
-                payerName: notification?.payerName ?? payer.name,
-                amountCents: notification?.amountCents ?? amountCents,
-                receiptName:
-                  notification?.receiptName ??
-                  (typeof receiptName === 'string' && receiptName.trim() ? receiptName.trim() : 'Чек'),
-                confirmedAt: notification?.confirmedAt ?? verifiedAt,
+          : null;
+        const cancellationNotifications =
+          personIndex === paymentIndex
+            ? (paymentPerson.paymentReceiptCancellationNotifications ?? []).map((entry) => ({
+                ...entry,
+                readAt: entry.readAt ?? null,
                 receiptHref: '/split/' + encodeURIComponent(input.token) + '/claim',
-              },
-            }
-          : {}),
-      };
+              }))
+            : [];
+        return {
+          declaredPaidAt: paymentPerson.paymentDeclaredAt ?? null,
+          declaredAmountCents: paymentPerson.paymentDeclaredAt
+            ? (paymentPerson.paymentDeclaredAmountCents ?? amountCents)
+            : null,
+          verifiedAt,
+          // 5.22: the actual sender sees only their own incoming bank reconciliation.
+          ...(personIndex === paymentIndex
+            ? {
+                actualReceipt: payerActualReceiptSnapshot(
+                  paymentPerson,
+                  amountCents,
+                  group?.tipCents ??
+                    (split.summary as { personIndex: number; total: number; tip: number }[]).find(
+                      (entry) => entry.personIndex === paymentIndex,
+                    )?.tip ??
+                    0,
+                ),
+              }
+            : {}),
+          ...(notification ? { notification } : {}),
+          ...(cancellationNotifications.length ? { cancellationNotifications } : {}),
+          ...(verifiedAt && personIndex === paymentIndex
+            ? {
+                confirmationNotice: {
+                  payerName: notification?.payerName ?? payer.name,
+                  amountCents: notification?.amountCents ?? amountCents,
+                  receiptName:
+                    notification?.receiptName ??
+                    (typeof receiptName === 'string' && receiptName.trim() ? receiptName.trim() : 'Чек'),
+                  confirmedAt: notification?.confirmedAt ?? verifiedAt,
+                  receiptHref: '/split/' + encodeURIComponent(input.token) + '/claim',
+                },
+              }
+            : {}),
+        };
+      });
     }),
 
   // Optional VAPID public key; absent until deployment supplies both key halves.
@@ -3388,37 +3555,47 @@ export const guestRouter = createTRPCRouter({
       z.strictObject({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         endpoint: z.string().max(2048),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payment-declaration-read', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit(
+          'payment-declaration-read',
+          input.token,
+          guestRateActor(ctx.guest, input.personToken)!,
+        )
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
-      const split = await ctx.db.guestSplit.findUnique({
-        where: { shareToken: shareLookupHash(input.token) },
-        select: {
-          expiresAt: true,
-          status: true,
-          people: true,
-          paidByIndex: true,
-          receiptData: true,
-          summary: true,
-          assignments: true,
-        },
+      return guestTransaction(ctx.db, async (tx) => {
+        const split = await tx.guestSplit.findUnique({
+          where: { shareToken: shareLookupHash(input.token) },
+          select: {
+            id: true,
+            expiresAt: true,
+            status: true,
+            people: true,
+            paidByIndex: true,
+            receiptData: true,
+            summary: true,
+            assignments: true,
+          },
+        });
+        if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
+        if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const { paymentPerson, personIndex, paymentIndex } = requireGuestDebtor(split, input.personId, actorId);
+        if (personIndex !== paymentIndex) throw new AppError('FORBIDDEN', 'notParticipant');
+        return {
+          subscribed:
+            !!guestPushPublicKey() &&
+            activeGuestPushSubscriptions(paymentPerson.guestPushSubscriptions, input.personToken).some(
+              (subscription) => subscription.endpoint === input.endpoint,
+            ),
+        };
       });
-      if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
-      if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-      const { paymentPerson, personIndex, paymentIndex } = requireGuestDebtor(split, input.personId, input.personToken);
-      if (personIndex !== paymentIndex) throw new AppError('FORBIDDEN', 'notParticipant');
-      return {
-        subscribed:
-          !!guestPushPublicKey() &&
-          activeGuestPushSubscriptions(paymentPerson.guestPushSubscriptions, input.personToken).some(
-            (subscription) => subscription.endpoint === input.endpoint,
-          ),
-      };
     }),
 
   subscribeMyGuestPush: publicProcedure
@@ -3426,7 +3603,7 @@ export const guestRouter = createTRPCRouter({
       z.strictObject({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         subscription: z.strictObject({
           endpoint: z.string().max(2048),
           keys: z.strictObject({ p256dh: z.string().max(140), auth: z.string().max(80) }),
@@ -3437,23 +3614,22 @@ export const guestRouter = createTRPCRouter({
       if (!guestPushPublicKey() || !validGuestPushSubscription(input.subscription)) {
         throw new AppError('BAD_REQUEST');
       }
-      if (!checkClaimWriteRateLimit('guest-push-subscription', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit('guest-push-subscription', input.token, guestRateActor(ctx.guest, input.personToken)!)
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       return guestTransaction(ctx.db, async (tx) => {
         const split = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-        const { people, paymentIndex, personIndex, paymentPerson } = requireGuestDebtor(
-          split,
-          input.personId,
-          input.personToken,
-        );
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const { people, paymentIndex, personIndex, paymentPerson } = requireGuestDebtor(split, input.personId, actorId);
         if (paymentIndex !== personIndex) throw new AppError('FORBIDDEN', 'notParticipant');
         const saved = validStoredGuestPushSubscriptions(paymentPerson.guestPushSubscriptions);
         const updated = [
           ...saved.filter((entry) => entry.endpoint !== input.subscription.endpoint),
-          { ...input.subscription, tokenBinding: guestPushTokenBinding(input.personToken) },
+          { ...input.subscription, browserSessionId: input.personToken },
         ].slice(-MAX_GUEST_PUSH_SUBSCRIPTIONS);
         if (
           saved.length !== updated.length ||
@@ -3477,27 +3653,28 @@ export const guestRouter = createTRPCRouter({
       z.strictObject({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         endpoint: z.string().max(2048),
       }),
     )
     .mutation(async ({ ctx, input }) => {
       if (!validGuestPushEndpoint(input.endpoint)) throw new AppError('BAD_REQUEST');
-      if (!checkClaimWriteRateLimit('guest-push-subscription', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit('guest-push-subscription', input.token, guestRateActor(ctx.guest, input.personToken)!)
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       return guestTransaction(ctx.db, async (tx) => {
         const split = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-        const { people, paymentIndex, personIndex, paymentPerson } = requireGuestDebtor(
-          split,
-          input.personId,
-          input.personToken,
-        );
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const { people, paymentIndex, personIndex, paymentPerson } = requireGuestDebtor(split, input.personId, actorId);
         if (paymentIndex !== personIndex) throw new AppError('FORBIDDEN', 'notParticipant');
         const saved = validStoredGuestPushSubscriptions(paymentPerson.guestPushSubscriptions);
-        const updated = saved.filter((entry) => entry.endpoint !== input.endpoint);
+        const updated = saved.filter(
+          (entry) => entry.endpoint !== input.endpoint || entry.browserSessionId !== input.personToken,
+        );
         if (updated.length !== saved.length) {
           await tx.guestSplit.update({
             where: { id: split.id },
@@ -3517,23 +3694,26 @@ export const guestRouter = createTRPCRouter({
       z.strictObject({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         notificationId: z.string().uuid(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payment-declaration-write', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit(
+          'payment-declaration-write',
+          input.token,
+          guestRateActor(ctx.guest, input.personToken)!,
+        )
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       return guestTransaction(ctx.db, async (tx) => {
         const split = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-        const { people, personIndex, paymentIndex, paymentPerson } = requireGuestDebtor(
-          split,
-          input.personId,
-          input.personToken,
-        );
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const { people, personIndex, paymentIndex, paymentPerson } = requireGuestDebtor(split, input.personId, actorId);
         if (personIndex !== paymentIndex) throw new AppError('FORBIDDEN', 'notParticipant');
         const notice = paymentPerson.paymentReceiptNotification;
         const cancellations = paymentPerson.paymentReceiptCancellationNotifications ?? [];
@@ -3569,24 +3749,31 @@ export const guestRouter = createTRPCRouter({
       z.strictObject({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         // One UUID per deliberate participant button press; optional for
         // existing clients with the same strictly verified personal token.
         requestId: z.string().uuid().optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payment-declaration-write', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit(
+          'payment-declaration-write',
+          input.token,
+          guestRateActor(ctx.guest, input.personToken)!,
+        )
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       return guestTransaction(ctx.db, async (tx) => {
         const split = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
         const { people, paymentPerson, paymentIndex, personIndex, amountCents } = requireGuestDebtor(
           split,
           input.personId,
-          input.personToken,
+          actorId,
         );
         // A group member's personal link can read the group status but can
         // never declare another transfer for the same shared debt.
@@ -3662,23 +3849,26 @@ export const guestRouter = createTRPCRouter({
       z.strictObject({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         requestId: z.string().uuid().optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payment-declaration-write', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit(
+          'payment-declaration-write',
+          input.token,
+          guestRateActor(ctx.guest, input.personToken)!,
+        )
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       return guestTransaction(ctx.db, async (tx) => {
         const split = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-        const { people, paymentPerson, paymentIndex, personIndex } = requireGuestDebtor(
-          split,
-          input.personId,
-          input.personToken,
-        );
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const { people, paymentPerson, paymentIndex, personIndex } = requireGuestDebtor(split, input.personId, actorId);
         if (paymentIndex !== personIndex) throw new AppError('FORBIDDEN', 'notParticipant');
         const previousRequest = paymentPerson.paymentDeclarationActionRequests?.find(
           (entry) => entry.id === input.requestId,
@@ -3753,108 +3943,114 @@ export const guestRouter = createTRPCRouter({
   // Payer-only private overview, including who declared a transfer and who
   // has had their incoming payment independently verified by the payer.
   getMyPayerPaymentReview: publicProcedure
-    .input(z.object({ token: shareTokenSchema, personId: personIdSchema, personToken: guestLinkSecretSchema }))
+    .input(z.object({ token: shareTokenSchema, personId: personIdSchema, personToken: guestSessionSelectorSchema }))
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payer-payment-review', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit('payer-payment-review', input.token, guestRateActor(ctx.guest, input.personToken)!)
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
-      const split = await ctx.db.guestSplit.findUnique({
-        where: { shareToken: shareLookupHash(input.token) },
-        select: {
-          expiresAt: true,
-          status: true,
-          people: true,
-          paidByIndex: true,
-          receiptData: true,
-          summary: true,
-          assignments: true,
-        },
+      return guestTransaction(ctx.db, async (tx) => {
+        const split = await tx.guestSplit.findUnique({
+          where: { shareToken: shareLookupHash(input.token) },
+          select: {
+            id: true,
+            expiresAt: true,
+            status: true,
+            people: true,
+            paidByIndex: true,
+            receiptData: true,
+            summary: true,
+            assignments: true,
+          },
+        });
+        if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
+        if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, actorId);
+        return {
+          payments: paymentGroups
+            ? paymentGroups
+                .filter((group) => group.totalCents > 0)
+                .map((group) => {
+                  const representative = people.find((person) => person.id === group.representativeId)!;
+                  return {
+                    personId: representative.id!,
+                    name: representative.name,
+                    amount: group.totalCents,
+                    ...payerActualReceiptSnapshot(representative, group.totalCents, group.tipCents),
+                    declaredPaidAt: representative.paymentDeclaredAt ?? null,
+                    ...(representative.paymentUnmarkedAt ? { unmarkedAt: representative.paymentUnmarkedAt } : {}),
+                    verifiedAt: representative.paymentVerifiedAt ?? null,
+                    verifiedByPersonId: representative.paymentVerifiedAt
+                      ? (representative.paymentVerifiedByPersonId ?? null)
+                      : null,
+                    overpaymentChoice: representative.paymentOverpaymentChoice ?? null,
+                    ...(representative.paymentRefunds?.length
+                      ? {
+                          confirmedRefunds: representative.paymentRefunds.map(({ id, amountCents, confirmedAt }) => ({
+                            id,
+                            amountCents,
+                            confirmedAt,
+                          })),
+                        }
+                      : {}),
+                    ...(representative.paymentReceivedTransfers?.length
+                      ? {
+                          receivedTransfers: representative.paymentReceivedTransfers.map(
+                            ({ id, amountCents, confirmedAt, cancelledAt, correctsTransferId }) => ({
+                              id,
+                              amountCents,
+                              confirmedAt,
+                              ...(cancelledAt ? { cancelledAt } : {}),
+                              ...(correctsTransferId ? { correctsTransferId } : {}),
+                            }),
+                          ),
+                        }
+                      : {}),
+                    ...(group.grouped ? { memberIds: group.memberIds, members: group.members } : {}),
+                  };
+                })
+            : summary
+                .filter((entry) => entry.personIndex !== split.paidByIndex && entry.total > 0)
+                .map((entry) => {
+                  const person = people[entry.personIndex]!;
+                  return {
+                    personId: person.id!,
+                    name: person.name,
+                    amount: entry.total,
+                    ...payerActualReceiptSnapshot(person, entry.total, entry.tip),
+                    declaredPaidAt: person.paymentDeclaredAt ?? null,
+                    ...(person.paymentUnmarkedAt ? { unmarkedAt: person.paymentUnmarkedAt } : {}),
+                    verifiedAt: person.paymentVerifiedAt ?? null,
+                    verifiedByPersonId: person.paymentVerifiedAt ? (person.paymentVerifiedByPersonId ?? null) : null,
+                    overpaymentChoice: person.paymentOverpaymentChoice ?? null,
+                    ...(person.paymentRefunds?.length
+                      ? {
+                          confirmedRefunds: person.paymentRefunds.map(({ id, amountCents, confirmedAt }) => ({
+                            id,
+                            amountCents,
+                            confirmedAt,
+                          })),
+                        }
+                      : {}),
+                    ...(person.paymentReceivedTransfers?.length
+                      ? {
+                          receivedTransfers: person.paymentReceivedTransfers.map(
+                            ({ id, amountCents, confirmedAt, cancelledAt, correctsTransferId }) => ({
+                              id,
+                              amountCents,
+                              confirmedAt,
+                              ...(cancelledAt ? { cancelledAt } : {}),
+                              ...(correctsTransferId ? { correctsTransferId } : {}),
+                            }),
+                          ),
+                        }
+                      : {}),
+                  };
+                }),
+        };
       });
-      if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
-      if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-      const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, input.personToken);
-      return {
-        payments: paymentGroups
-          ? paymentGroups
-              .filter((group) => group.totalCents > 0)
-              .map((group) => {
-                const representative = people.find((person) => person.id === group.representativeId)!;
-                return {
-                  personId: representative.id!,
-                  name: representative.name,
-                  amount: group.totalCents,
-                  ...payerActualReceiptSnapshot(representative, group.totalCents, group.tipCents),
-                  declaredPaidAt: representative.paymentDeclaredAt ?? null,
-                  ...(representative.paymentUnmarkedAt ? { unmarkedAt: representative.paymentUnmarkedAt } : {}),
-                  verifiedAt: representative.paymentVerifiedAt ?? null,
-                  verifiedByPersonId: representative.paymentVerifiedAt
-                    ? (representative.paymentVerifiedByPersonId ?? null)
-                    : null,
-                  overpaymentChoice: representative.paymentOverpaymentChoice ?? null,
-                  ...(representative.paymentRefunds?.length
-                    ? {
-                        confirmedRefunds: representative.paymentRefunds.map(({ id, amountCents, confirmedAt }) => ({
-                          id,
-                          amountCents,
-                          confirmedAt,
-                        })),
-                      }
-                    : {}),
-                  ...(representative.paymentReceivedTransfers?.length
-                    ? {
-                        receivedTransfers: representative.paymentReceivedTransfers.map(
-                          ({ id, amountCents, confirmedAt, cancelledAt, correctsTransferId }) => ({
-                            id,
-                            amountCents,
-                            confirmedAt,
-                            ...(cancelledAt ? { cancelledAt } : {}),
-                            ...(correctsTransferId ? { correctsTransferId } : {}),
-                          }),
-                        ),
-                      }
-                    : {}),
-                  ...(group.grouped ? { memberIds: group.memberIds, members: group.members } : {}),
-                };
-              })
-          : summary
-              .filter((entry) => entry.personIndex !== split.paidByIndex && entry.total > 0)
-              .map((entry) => {
-                const person = people[entry.personIndex]!;
-                return {
-                  personId: person.id!,
-                  name: person.name,
-                  amount: entry.total,
-                  ...payerActualReceiptSnapshot(person, entry.total, entry.tip),
-                  declaredPaidAt: person.paymentDeclaredAt ?? null,
-                  ...(person.paymentUnmarkedAt ? { unmarkedAt: person.paymentUnmarkedAt } : {}),
-                  verifiedAt: person.paymentVerifiedAt ?? null,
-                  verifiedByPersonId: person.paymentVerifiedAt ? (person.paymentVerifiedByPersonId ?? null) : null,
-                  overpaymentChoice: person.paymentOverpaymentChoice ?? null,
-                  ...(person.paymentRefunds?.length
-                    ? {
-                        confirmedRefunds: person.paymentRefunds.map(({ id, amountCents, confirmedAt }) => ({
-                          id,
-                          amountCents,
-                          confirmedAt,
-                        })),
-                      }
-                    : {}),
-                  ...(person.paymentReceivedTransfers?.length
-                    ? {
-                        receivedTransfers: person.paymentReceivedTransfers.map(
-                          ({ id, amountCents, confirmedAt, cancelledAt, correctsTransferId }) => ({
-                            id,
-                            amountCents,
-                            confirmedAt,
-                            ...(cancelledAt ? { cancelledAt } : {}),
-                            ...(correctsTransferId ? { correctsTransferId } : {}),
-                          }),
-                        ),
-                      }
-                    : {}),
-                };
-              }),
-      };
     }),
 
   // 5.22.1–5.22.2: an actual incoming RUB transfer is recorded ONLY by the
@@ -3865,7 +4061,7 @@ export const guestRouter = createTRPCRouter({
       z.strictObject({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         debtorId: personIdSchema,
         requestId: z.string().uuid(),
         receivedAmountCents: z.number().int().min(1).max(MAX_MONEY_CENTS),
@@ -3873,14 +4069,17 @@ export const guestRouter = createTRPCRouter({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payer-payment-verify', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit('payer-payment-verify', input.token, guestRateActor(ctx.guest, input.personToken)!)
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       const outcome = await guestTransaction(ctx.db, async (tx) => {
         const split = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-        const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, input.personToken);
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, actorId);
         const debtorIndex = people.findIndex((person) => person.id === input.debtorId);
         const validGroup = paymentGroups?.find(
           (group) => group.representativeId === input.debtorId && group.totalCents > 0,
@@ -3971,7 +4170,9 @@ export const guestRouter = createTRPCRouter({
           verifiedAt,
           delivery: receiptNotification
             ? {
-                subscriptions: activeGuestPushSubscriptions(debtor.guestPushSubscriptions, debtor.personToken ?? ''),
+                receiptId: split.id,
+                personId: debtor.id!,
+                subscriptions: activeGuestPushSubscriptions(debtor.guestPushSubscriptions),
                 notificationId: receiptNotification.id,
               }
             : null,
@@ -3979,11 +4180,7 @@ export const guestRouter = createTRPCRouter({
       });
       if (outcome.delivery) {
         try {
-          await sendGuestReceiptPush(
-            outcome.delivery.subscriptions,
-            '/split/' + encodeURIComponent(input.token) + '/claim',
-            outcome.delivery.notificationId,
-          );
+          await sendGuestReceiptPush(ctx.db, outcome.delivery, '/split/' + encodeURIComponent(input.token) + '/claim');
         } catch {
           // A push outage cannot undo a recorded incoming bank transfer.
         }
@@ -4000,20 +4197,23 @@ export const guestRouter = createTRPCRouter({
       z.strictObject({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         debtorId: personIdSchema,
         transferId: z.string().uuid(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payer-payment-verify', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit('payer-payment-verify', input.token, guestRateActor(ctx.guest, input.personToken)!)
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       const outcome = await guestTransaction(ctx.db, async (tx) => {
         const split = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-        const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, input.personToken);
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, actorId);
         const debtorIndex = people.findIndex((person) => person.id === input.debtorId);
         const validGroup = paymentGroups?.find(
           (group) => group.representativeId === input.debtorId && group.totalCents > 0,
@@ -4099,7 +4299,9 @@ export const guestRouter = createTRPCRouter({
           cancelledAt,
           delivery: cancellationEvent
             ? {
-                subscriptions: activeGuestPushSubscriptions(debtor.guestPushSubscriptions, debtor.personToken ?? ''),
+                receiptId: split.id,
+                personId: debtor.id!,
+                subscriptions: activeGuestPushSubscriptions(debtor.guestPushSubscriptions),
                 notificationId: cancellationEvent.id,
               }
             : null,
@@ -4108,9 +4310,9 @@ export const guestRouter = createTRPCRouter({
       if (outcome.delivery) {
         try {
           await sendGuestReceiptPush(
-            outcome.delivery.subscriptions,
+            ctx.db,
+            outcome.delivery,
             '/split/' + encodeURIComponent(input.token) + '/claim',
-            outcome.delivery.notificationId,
             'cancelled',
           );
         } catch {
@@ -4130,7 +4332,7 @@ export const guestRouter = createTRPCRouter({
       z.strictObject({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         debtorId: personIdSchema,
         transferId: z.string().uuid(),
         requestId: z.string().uuid(),
@@ -4139,14 +4341,17 @@ export const guestRouter = createTRPCRouter({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payer-payment-verify', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit('payer-payment-verify', input.token, guestRateActor(ctx.guest, input.personToken)!)
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       const outcome = await guestTransaction(ctx.db, async (tx) => {
         const split = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-        const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, input.personToken);
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, actorId);
         const debtorIndex = people.findIndex((person) => person.id === input.debtorId);
         const group = paymentGroups?.find((row) => row.representativeId === input.debtorId && row.totalCents > 0);
         const entry = summary.find((row) => row.personIndex === debtorIndex && row.total > 0);
@@ -4268,7 +4473,9 @@ export const guestRouter = createTRPCRouter({
           correctedTransferId: input.requestId,
           delivery: event
             ? {
-                subscriptions: activeGuestPushSubscriptions(debtor.guestPushSubscriptions, debtor.personToken ?? ''),
+                receiptId: split.id,
+                personId: debtor.id!,
+                subscriptions: activeGuestPushSubscriptions(debtor.guestPushSubscriptions),
                 notificationId: event.id,
                 kind: cancellation ? ('cancelled' as const) : ('confirmed' as const),
               }
@@ -4278,9 +4485,9 @@ export const guestRouter = createTRPCRouter({
       if (outcome.delivery) {
         try {
           await sendGuestReceiptPush(
-            outcome.delivery.subscriptions,
+            ctx.db,
+            outcome.delivery,
             '/split/' + encodeURIComponent(input.token) + '/claim',
-            outcome.delivery.notificationId,
             outcome.delivery.kind === 'cancelled' ? 'cancelled' : undefined,
           );
         } catch {
@@ -4299,21 +4506,24 @@ export const guestRouter = createTRPCRouter({
       z.strictObject({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         debtorId: personIdSchema,
         requestId: z.string().uuid(),
         choice: z.enum(['tip', 'refund']),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payer-payment-verify', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit('payer-payment-verify', input.token, guestRateActor(ctx.guest, input.personToken)!)
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       return guestTransaction(ctx.db, async (tx) => {
         const split = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-        const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, input.personToken);
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, actorId);
         const debtorIndex = people.findIndex((person) => person.id === input.debtorId);
         const group = paymentGroups?.find((row) => row.representativeId === input.debtorId && row.totalCents > 0);
         const entry = summary.find((row) => row.personIndex === debtorIndex && row.total > 0);
@@ -4373,21 +4583,24 @@ export const guestRouter = createTRPCRouter({
       z.strictObject({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         debtorId: personIdSchema,
         requestId: z.string().uuid(),
         amountCents: z.number().int().min(1).max(MAX_MONEY_CENTS),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payer-payment-verify', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit('payer-payment-verify', input.token, guestRateActor(ctx.guest, input.personToken)!)
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       return guestTransaction(ctx.db, async (tx) => {
         const split = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-        const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, input.personToken);
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, actorId);
         const debtorIndex = people.findIndex((person) => person.id === input.debtorId);
         const group = paymentGroups?.find((row) => row.representativeId === input.debtorId && row.totalCents > 0);
         const entry = summary.find((row) => row.personIndex === debtorIndex && row.total > 0);
@@ -4447,7 +4660,7 @@ export const guestRouter = createTRPCRouter({
       z.object({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         debtorId: personIdSchema,
         // New UI sends one UUID per intentional button press. Older API
         // clients can omit it; private server authorization is unchanged.
@@ -4455,14 +4668,17 @@ export const guestRouter = createTRPCRouter({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payer-payment-verify', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit('payer-payment-verify', input.token, guestRateActor(ctx.guest, input.personToken)!)
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       const outcome = await guestTransaction(ctx.db, async (tx) => {
         const split = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-        const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, input.personToken);
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, actorId);
         const debtorIndex = people.findIndex((person) => person.id === input.debtorId);
         const validGroup = paymentGroups?.find(
           (group) => group.representativeId === input.debtorId && group.totalCents > 0,
@@ -4527,7 +4743,9 @@ export const guestRouter = createTRPCRouter({
         return {
           verifiedAt,
           delivery: {
-            subscriptions: activeGuestPushSubscriptions(debtor.guestPushSubscriptions, debtor.personToken ?? ''),
+            receiptId: split.id,
+            personId: debtor.id!,
+            subscriptions: activeGuestPushSubscriptions(debtor.guestPushSubscriptions),
             notificationId: notification.id,
           },
         };
@@ -4536,11 +4754,7 @@ export const guestRouter = createTRPCRouter({
       // and a push outage never rolls back the durable unread notification.
       if (outcome.delivery) {
         try {
-          await sendGuestReceiptPush(
-            outcome.delivery.subscriptions,
-            '/split/' + encodeURIComponent(input.token) + '/claim',
-            outcome.delivery.notificationId,
-          );
+          await sendGuestReceiptPush(ctx.db, outcome.delivery, '/split/' + encodeURIComponent(input.token) + '/claim');
         } catch {
           // Push is optional. The 5.11 server-side inbox remains authoritative.
         }
@@ -4556,7 +4770,7 @@ export const guestRouter = createTRPCRouter({
       z.strictObject({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         debtorId: personIdSchema,
         // New UI sends one UUID per intentional button press. Older API
         // clients can omit it; private server authorization is unchanged.
@@ -4564,14 +4778,17 @@ export const guestRouter = createTRPCRouter({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payer-payment-verify', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit('payer-payment-verify', input.token, guestRateActor(ctx.guest, input.personToken)!)
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       const outcome = await guestTransaction(ctx.db, async (tx) => {
         const split = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-        const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, input.personToken);
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, actorId);
         const debtorIndex = people.findIndex((person) => person.id === input.debtorId);
         const validGroup = paymentGroups?.find(
           (group) => group.representativeId === input.debtorId && group.totalCents > 0,
@@ -4651,7 +4868,9 @@ export const guestRouter = createTRPCRouter({
         return {
           cancelledAt,
           delivery: {
-            subscriptions: activeGuestPushSubscriptions(debtor.guestPushSubscriptions, debtor.personToken ?? ''),
+            receiptId: split.id,
+            personId: debtor.id!,
+            subscriptions: activeGuestPushSubscriptions(debtor.guestPushSubscriptions),
             notificationId: event.id,
           },
         };
@@ -4659,9 +4878,9 @@ export const guestRouter = createTRPCRouter({
       if (outcome.delivery) {
         try {
           await sendGuestReceiptPush(
-            outcome.delivery.subscriptions,
+            ctx.db,
+            outcome.delivery,
             '/split/' + encodeURIComponent(input.token) + '/claim',
-            outcome.delivery.notificationId,
             'cancelled',
           );
         } catch {
@@ -4675,88 +4894,98 @@ export const guestRouter = createTRPCRouter({
   // is a public receipt link and MUST NOT return the bank/phone. Use mutation
   // so the person's secret is sent in the request body, not the URL.
   getMyPayerSbpContact: publicProcedure
-    .input(z.object({ token: shareTokenSchema, personId: personIdSchema, personToken: guestLinkSecretSchema }))
+    .input(z.object({ token: shareTokenSchema, personId: personIdSchema, personToken: guestSessionSelectorSchema }))
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payer-sbp-read', input.token, input.personToken)) {
+      if (!checkClaimWriteRateLimit('payer-sbp-read', input.token, guestRateActor(ctx.guest, input.personToken)!)) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
-      const split = await ctx.db.guestSplit.findUnique({
-        where: { shareToken: shareLookupHash(input.token) },
-        select: {
-          expiresAt: true,
-          people: true,
-          paidByIndex: true,
-          payerSbpPhone: true,
-          payerSbpBankId: true,
-        },
-      });
-      if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
-      if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-      const people = split.people as GuestSessionPerson[];
-      const payer = people[split.paidByIndex];
-      if (!payer || payer.id !== input.personId || payer.personToken !== input.personToken) {
-        throw new AppError('FORBIDDEN', 'invalidPersonToken');
-      }
-      if (payer.accountUserId) {
-        // A personal link alone cannot read the registered account's profile.
-        if (ctx.impersonating || ctx.session?.user?.id !== payer.accountUserId) {
-          throw new AppError('FORBIDDEN', 'invalidPersonToken');
-        }
-        const profile = await ctx.db.user.findUnique({
-          where: { id: payer.accountUserId },
-          select: { sbpPhone: true, sbpBankId: true, suspendedAt: true, isPlaceholder: true },
+      return guestTransaction(ctx.db, async (tx) => {
+        const split = await tx.guestSplit.findUnique({
+          where: { shareToken: shareLookupHash(input.token) },
+          select: {
+            id: true,
+            expiresAt: true,
+            people: true,
+            paidByIndex: true,
+            payerSbpPhone: true,
+            payerSbpBankId: true,
+          },
         });
-        if (!profile || profile.suspendedAt || profile.isPlaceholder) {
+        if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
+        if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const people = split.people as GuestSessionPerson[];
+        const payer = people[split.paidByIndex];
+        if (!payer || payer.id !== input.personId || payer.id !== actorId) {
           throw new AppError('FORBIDDEN', 'invalidPersonToken');
         }
-        return { phone: profile.sbpPhone, bankId: profile.sbpBankId, profile: true as const };
-      }
-      return { phone: split.payerSbpPhone, bankId: split.payerSbpBankId };
+        if (payer.accountUserId) {
+          // A personal link alone cannot read the registered account's profile.
+          if (ctx.impersonating || ctx.session?.user?.id !== payer.accountUserId) {
+            throw new AppError('FORBIDDEN', 'invalidPersonToken');
+          }
+          const profile = await tx.user.findUnique({
+            where: { id: payer.accountUserId },
+            select: { sbpPhone: true, sbpBankId: true, suspendedAt: true, isPlaceholder: true },
+          });
+          if (!profile || profile.suspendedAt || profile.isPlaceholder) {
+            throw new AppError('FORBIDDEN', 'invalidPersonToken');
+          }
+          return { phone: profile.sbpPhone, bankId: profile.sbpBankId, profile: true as const };
+        }
+        return { phone: split.payerSbpPhone, bankId: split.payerSbpBankId };
+      });
     }),
 
   // A participant may learn the payer's destination only when this finalized
   // receipt actually requires THEM to reimburse the payer. A public share link,
   // the creator's account and a different guest's personal token are insufficient.
   getPayerSbpForReimbursement: publicProcedure
-    .input(z.object({ token: shareTokenSchema, personId: personIdSchema, personToken: guestLinkSecretSchema }))
+    .input(z.object({ token: shareTokenSchema, personId: personIdSchema, personToken: guestSessionSelectorSchema }))
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payer-sbp-reimbursement', input.token, input.personToken)) {
+      if (
+        !checkClaimWriteRateLimit('payer-sbp-reimbursement', input.token, guestRateActor(ctx.guest, input.personToken)!)
+      ) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
-      const split = await ctx.db.guestSplit.findUnique({
-        where: { shareToken: shareLookupHash(input.token) },
-        select: {
-          expiresAt: true,
-          status: true,
-          people: true,
-          paidByIndex: true,
-          receiptData: true,
-          summary: true,
-          assignments: true,
-          payerSbpPhone: true,
-          payerSbpBankId: true,
-        },
-      });
-      if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
-      if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
-      const { people, personIndex, paymentIndex } = requireGuestDebtor(split, input.personId, input.personToken);
-      // A group is paid once by its representative, never every diner.
-      if (personIndex !== paymentIndex) throw new AppError('FORBIDDEN', 'invalidPersonToken');
-      // The verified account binding is the sole source for a registered
-      // payer. No fallback to stale receipt contacts, even for an empty profile.
-      const payer = people[split.paidByIndex];
-      if (!payer) throw new AppError('FORBIDDEN', 'invalidPersonToken');
-      let phone = split.payerSbpPhone;
-      let bankId = split.payerSbpBankId;
-      if (payer.accountUserId) {
-        const profile = await ctx.db.user.findUnique({
-          where: { id: payer.accountUserId },
-          select: { sbpPhone: true, sbpBankId: true, suspendedAt: true, isPlaceholder: true },
+      return guestTransaction(ctx.db, async (tx) => {
+        const split = await tx.guestSplit.findUnique({
+          where: { shareToken: shareLookupHash(input.token) },
+          select: {
+            id: true,
+            expiresAt: true,
+            status: true,
+            people: true,
+            paidByIndex: true,
+            receiptData: true,
+            summary: true,
+            assignments: true,
+            payerSbpPhone: true,
+            payerSbpBankId: true,
+          },
         });
-        phone = profile && !profile.suspendedAt && !profile.isPlaceholder ? profile.sbpPhone : null;
-        bankId = profile && !profile.suspendedAt && !profile.isPlaceholder ? profile.sbpBankId : null;
-      }
-      return { phone: phone && bankId ? phone : null, bankId: phone && bankId ? bankId : null };
+        if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
+        if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        const { people, personIndex, paymentIndex } = requireGuestDebtor(split, input.personId, actorId);
+        // A group is paid once by its representative, never every diner.
+        if (personIndex !== paymentIndex) throw new AppError('FORBIDDEN', 'invalidPersonToken');
+        // The verified account binding is the sole source for a registered
+        // payer. No fallback to stale receipt contacts, even for an empty profile.
+        const payer = people[split.paidByIndex];
+        if (!payer) throw new AppError('FORBIDDEN', 'invalidPersonToken');
+        let phone = split.payerSbpPhone;
+        let bankId = split.payerSbpBankId;
+        if (payer.accountUserId) {
+          const profile = await tx.user.findUnique({
+            where: { id: payer.accountUserId },
+            select: { sbpPhone: true, sbpBankId: true, suspendedAt: true, isPlaceholder: true },
+          });
+          phone = profile && !profile.suspendedAt && !profile.isPlaceholder ? profile.sbpPhone : null;
+          bankId = profile && !profile.suspendedAt && !profile.isPlaceholder ? profile.sbpBankId : null;
+        }
+        return { phone: phone && bankId ? phone : null, bankId: phone && bankId ? bankId : null };
+      });
     }),
 
   // Only the person holding the payer's actual personal token may configure
@@ -4766,13 +4995,13 @@ export const guestRouter = createTRPCRouter({
       z.object({
         token: shareTokenSchema,
         personId: personIdSchema,
-        personToken: guestLinkSecretSchema,
+        personToken: guestSessionSelectorSchema,
         phone: z.string().max(12).nullable(),
         bankId: z.string().max(40).nullable(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      if (!checkClaimWriteRateLimit('payer-sbp-write', input.token, input.personToken)) {
+      if (!checkClaimWriteRateLimit('payer-sbp-write', input.token, guestRateActor(ctx.guest, input.personToken)!)) {
         throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
       }
       const emptyPhone = input.phone === null || input.phone === '';
@@ -4788,8 +5017,9 @@ export const guestRouter = createTRPCRouter({
         const split = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
         if (!split) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
+        const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
         const payer = (split.people as GuestSessionPerson[])[split.paidByIndex];
-        if (!payer || payer.id !== input.personId || payer.personToken !== input.personToken) {
+        if (!payer || payer.id !== input.personId || payer.id !== actorId) {
           throw new AppError('FORBIDDEN', 'invalidPersonToken');
         }
         if (payer.accountUserId) throw new AppError('FORBIDDEN', 'payerSbpProfileOnly');

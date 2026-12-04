@@ -1,12 +1,12 @@
 import { NextResponse } from 'next/server';
 import type { Session } from 'next-auth';
-import { auth } from '@/server/auth';
+import { verifiedAccountSession } from '@/server/lib/verified-account-request';
 import { recordOwnerSecurityEvent } from '@/server/lib/security-event-audit';
 import { db } from '@/server/db';
 import { requireOwner } from '@/server/lib/owner-access';
 import { allowOwnerWebAuthnRequest } from '@/server/lib/owner-webauthn-burst';
 import { newWebAuthnBindingSecret } from '@/server/lib/webauthn-registration';
-import { ownerSessionFingerprint } from '@/server/lib/owner-passkey-action-approval';
+import { verifiedOwnerApproval } from '@/server/lib/owner-passkey-action-approval';
 import { beginAdditionalOwnerPasskey, OWNER_ADD_BINDING_COOKIE } from '@/server/lib/owner-passkey-add';
 import { readBillokWebAuthnRelyingParty, WEBAUTHN_CHALLENGE_TTL_MS } from '@/server/lib/webauthn-relying-party';
 
@@ -28,12 +28,13 @@ async function performAuditedOwnerPost(request: Request, session: Session | null
     const raw = await request.text();
     if (raw.length > 256) return denied();
     const data = JSON.parse(raw) as { approvalToken?: unknown };
-    const sessionHash = ownerSessionFingerprint(request.headers);
+    const { sessionHash, account } = await verifiedOwnerApproval(db, request, session.user.id);
     const secret = newWebAuthnBindingSecret();
     const options = await beginAdditionalOwnerPasskey({
       db,
       userId: session.user.id,
       sessionHash,
+      account,
       bindingSecret: secret,
       approvalToken: data.approvalToken,
     });
@@ -52,7 +53,7 @@ async function performAuditedOwnerPost(request: Request, session: Session | null
 }
 
 export async function POST(request: Request) {
-  const session = await auth().catch(() => null);
+  const session = await verifiedAccountSession(db, request).catch(() => null);
   let response: Response;
   try {
     response = await performAuditedOwnerPost(request, session);

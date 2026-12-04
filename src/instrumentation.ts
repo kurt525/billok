@@ -11,6 +11,9 @@ export async function register() {
         const { db } = await import('@/server/db');
         const { startEmailChangeMaintenance } = await import('@/server/lib/email-change-notification');
         startEmailChangeMaintenance(db);
+        const { startBrowserSecurityMaintenance } = await import('@/server/lib/browser-session-maintenance');
+        startBrowserSecurityMaintenance(db);
+
         const { startUpstreamMaintenance } = await import('@/server/lib/upstream-maintenance');
         startUpstreamMaintenance(db);
       }

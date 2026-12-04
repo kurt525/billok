@@ -1,18 +1,14 @@
+import { browserAccountMutation, browserAccountQuery } from './browser-account-api';
 import { expect, test, type Page } from '@playwright/test';
-import { authedPasskeyContext } from './passkey-auth';
-import { trpcMutation, trpcQuery, trpcResult } from './helpers';
+import { loginWithQaZeroCounter } from './passkey-auth';
+import { trpcResult } from './helpers';
 
 async function signIn(page: Page) {
-  const session = await authedPasskeyContext('bob@qa.billok.ru');
-  try {
-    await page.context().addCookies((await session.storageState()).cookies);
-  } finally {
-    await session.dispose();
-  }
+  await loginWithQaZeroCounter(page, 'bob@qa.billok.ru');
 }
 
 async function newGroup(page: Page, title: string) {
-  const created = await trpcMutation(page.request, 'groups.create', { name: title });
+  const created = await browserAccountMutation(page, 'groups.create', { name: title });
   const body = await created.json();
   expect(created.ok(), JSON.stringify(body)).toBe(true);
   const groupId = body.result?.data?.json?.id as string;
@@ -37,7 +33,7 @@ test('9.3: archive confirmation moves a group from active to archive view on mob
   await expect(dialog).toContainText('Архивировать группу?');
   await dialog.getByRole('button', { name: 'Отмена' }).click();
   await expect(dialog).toHaveCount(0);
-  const stillActive = await trpcResult(await trpcQuery(page.request, 'groups.get', { groupId }));
+  const stillActive = await trpcResult(await browserAccountQuery(page, 'groups.get', { groupId }));
   expect(stillActive.archivedAt).toBeNull();
 
   await archive.click();
@@ -61,7 +57,7 @@ test('9.3: archived group can be restored from Russian settings to active list',
   await signIn(page);
   const name = 'Восстановление группы UI ' + Date.now();
   const groupId = await newGroup(page, name);
-  const archived = await trpcMutation(page.request, 'groups.archive', { groupId });
+  const archived = await browserAccountMutation(page, 'groups.archive', { groupId });
   expect(archived.ok(), await archived.text()).toBe(true);
 
   await page.goto('/groups/' + groupId + '/settings');
@@ -69,7 +65,7 @@ test('9.3: archived group can be restored from Russian settings to active list',
   await expect(archivedMessage).toBeVisible();
   await page.getByRole('button', { name: 'Восстановить из архива' }).click();
   await expect(archivedMessage).toHaveCount(0);
-  const restored = await trpcResult(await trpcQuery(page.request, 'groups.get', { groupId }));
+  const restored = await trpcResult(await browserAccountQuery(page, 'groups.get', { groupId }));
   expect(restored.archivedAt).toBeNull();
 
   await page.goto('/groups');

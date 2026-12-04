@@ -71,27 +71,32 @@ export async function lockReceiptForSplit(
   const [receipt] = await tx.$queryRaw<{ isGuest: boolean; uploadedById: string | null; groupId: string | null }[]>`
     SELECT "isGuest", "uploadedById", "groupId" FROM "Receipt" WHERE "id" = ${receiptId} FOR KEY SHARE`;
   if (!receipt) return undefined;
-  if (receipt.isGuest) return receiptId;
-  if (userId !== undefined && (await canOpenReceipt(tx, receipt, userId))) return receiptId;
+  if (userId && (await canOpenHistoricalReceipt(tx, receiptId, receipt, userId))) return receiptId;
   throw new AppError('NOT_FOUND', 'receiptNotFound');
 }
 
-// The access the group's pages give (`verifyReceiptAccess` in the receipts router): a group's
-// receipt to its members, one outside a group to its uploader. The split procedures are public,
-// so the caller's session (a JWT, valid until it expires) is checked against the account here:
-// a suspended one, or one deleted into a placeholder, can't share a receipt
-async function canOpenReceipt(
-  tx: Prisma.TransactionClient,
-  receipt: { uploadedById: string | null; groupId: string | null },
+// The retired guest upload endpoint used an internal receipt ID as a
+// bearer secret. No new uploads use that contract. Historical records
+// remain readable/linkable only by the authenticated uploader, an active
+// group member, or the registered author of an existing guest split.
+export async function canOpenHistoricalReceipt(
+  tx: Pick<Prisma.TransactionClient, 'user' | 'groupMember' | 'guestSplit'>,
+  receiptId: string,
+  receipt: { isGuest: boolean; uploadedById: string | null; groupId: string | null },
   userId: string,
 ): Promise<boolean> {
   const user = await tx.user.findUnique({ where: { id: userId }, select: { suspendedAt: true, isPlaceholder: true } });
   if (!user || user.suspendedAt !== null || user.isPlaceholder) return false;
-  if (receipt.groupId === null) return receipt.uploadedById === userId;
-  const member = await tx.groupMember.findUnique({
-    where: { userId_groupId: { userId, groupId: receipt.groupId } },
-  });
-  return member !== null;
+  if (receipt.groupId !== null) {
+    const member = await tx.groupMember.findUnique({
+      where: { userId_groupId: { userId, groupId: receipt.groupId } },
+      select: { removedAt: true },
+    });
+    return member?.removedAt === null;
+  }
+  if (receipt.uploadedById === userId) return true;
+  if (!receipt.isGuest) return false;
+  return !!(await tx.guestSplit.findFirst({ where: { receiptId, userId }, select: { id: true } }));
 }
 
 type Db = { $transaction<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> };
@@ -102,8 +107,14 @@ type Db = { $transaction<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>): P
  * Recheck the status at DELETE to protect drafts finalized after selection.
  * Unused receipt records are removed only if no group, expense or split uses them.
  */
-export async function deleteExpiredSplits(db: Db, batchSize: number): Promise<number> {
+type BeforeCleanupBatch = (tx: Prisma.TransactionClient) => Promise<void>;
+export async function deleteExpiredSplits(
+  db: Db,
+  batchSize: number,
+  beforeBatch?: BeforeCleanupBatch,
+): Promise<number> {
   return db.$transaction(async (tx) => {
+    await beforeBatch?.(tx);
     const expired = await tx.guestSplit.findMany({
       where: { status: GuestSplitStatus.CLAIMING, expiresAt: { lt: new Date() } },
       select: { id: true, receiptId: true },
@@ -152,11 +163,17 @@ export async function countUnusedReceipts(db: RawDb): Promise<{ count: number }>
  * stays; it then no longer counts as unused, so the batches go on until none are left.
  * Returns how many were deleted.
  */
-export async function deleteUnusedReceipts(db: Db, batchSize: number): Promise<number> {
+export async function deleteUnusedReceipts(
+  db: Db,
+  batchSize: number,
+  beforeBatch?: BeforeCleanupBatch,
+  onCommitted?: (count: number) => void,
+): Promise<number> {
   const cutoff = unusedReceiptCutoff();
   let deletedCount = 0;
   for (;;) {
     const deleted = await db.$transaction(async (tx) => {
+      await beforeBatch?.(tx);
       const picked = await tx.$queryRaw<{ id: string }[]>(
         Prisma.sql`SELECT r."id" FROM ${unusedReceipts(cutoff)} ORDER BY r."id" LIMIT ${batchSize}`,
       );
@@ -169,5 +186,6 @@ export async function deleteUnusedReceipts(db: Db, batchSize: number): Promise<n
     });
     if (deleted === null) return deletedCount;
     deletedCount += deleted;
+    onCommitted?.(deleted);
   }
 }

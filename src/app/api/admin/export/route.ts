@@ -1,12 +1,12 @@
 import type { Session } from 'next-auth';
-import { auth } from '@/server/auth';
+import { verifiedAccountSession } from '@/server/lib/verified-account-request';
 import { recordOwnerSecurityEvent } from '@/server/lib/security-event-audit';
 import { readBoundedJson } from '@/server/lib/read-bounded-json';
 import { cookies } from 'next/headers';
 import { db } from '@/server/db';
 import { requireOwner } from '@/server/lib/owner-access';
 import { AppError } from '@/server/lib/app-error';
-import { ownerSessionFingerprint, consumeOwnerPasskeyActionProof } from '@/server/lib/owner-passkey-action-approval';
+import { verifiedOwnerApproval, consumeOwnerPasskeyActionProof } from '@/server/lib/owner-passkey-action-approval';
 
 // No GET export: old links and browser prefetch cannot bypass Passkey.
 export async function GET() {
@@ -42,7 +42,7 @@ async function performAuditedOwnerPost(req: Request, session: Session | null) {
     return new Response('Доступ запрещён', { status: 403 });
 
   try {
-    const sessionHash = ownerSessionFingerprint(req.headers);
+    const { sessionHash, account } = await verifiedOwnerApproval(db, req, session.user.id);
     const exportData = await db.$transaction(
       async (tx) => {
         await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', session.user.id);
@@ -52,6 +52,7 @@ async function performAuditedOwnerPost(req: Request, session: Session | null) {
           action: 'ADMIN_EXPORT',
           targetId: 'all-data:v1',
           sessionHash,
+          account,
           approvalToken: (body as { approvalToken: string }).approvalToken,
         });
         // Read data only after signature proof; audit is in the same transaction.
@@ -165,7 +166,7 @@ async function performAuditedOwnerPost(req: Request, session: Session | null) {
 }
 
 export async function POST(request: Request) {
-  const session = await auth().catch(() => null);
+  const session = await verifiedAccountSession(db, request).catch(() => null);
   let response: Response;
   try {
     response = await performAuditedOwnerPost(request, session);

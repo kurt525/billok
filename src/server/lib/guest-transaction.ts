@@ -11,14 +11,15 @@ import { transactionConflictCode, withTransactionRetry, TRANSACTION_RETRY_ATTEMP
 // under load (#196).
 // Read Committed + SELECT ... FOR UPDATE would queue writers instead of retrying them,
 // but needs raw SQL; this keeps plain Prisma queries.
-// Repeatable Read allows write skew across rows: if a transaction here ever writes a row
-// other than the one it read, revisit this choice.
+// BrowserSession creation/revocation is serialized by the same GuestSplit row version:
+// a credential transaction must write the receipt row (including a same-value MVCC fence)
+// before changing BrowserSession. Never introduce cross-receipt writes here.
 export const GUEST_TRANSACTION_ISOLATION = Prisma.TransactionIsolationLevel.RepeatableRead;
 
 /**
  * Run a guest claim-session transaction, re-running it on serialization conflicts.
- * `fn` must read and write only the one GuestSplit row it looks up (see
- * GUEST_TRANSACTION_ISOLATION), and may run more than once, so keep side effects
+ * `fn` may write one GuestSplit and its receipt-scoped BrowserSession rows only
+ * in that order (see GUEST_TRANSACTION_ISOLATION), and may run more than once, so keep side effects
  * such as logging outside it.
  * A conflict that outlasts the retry budget becomes a CONFLICT error with a generic
  * message, so the raw database error never reaches the client.

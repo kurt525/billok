@@ -5,6 +5,8 @@ const withNextIntl = createNextIntlPlugin('./src/i18n/request.ts');
 
 const nextConfig: NextConfig = {
   ...(process.env.DOCKER_BUILD === '1' ? { output: 'standalone' as const } : {}),
+  // The browser proof covers the exact URL, including Next's _rsc query.
+  skipMiddlewareUrlNormalize: true,
   serverExternalPackages: ['@rynfar/meridian', '@anthropic-ai/claude-agent-sdk'],
   async headers() {
     return [

@@ -3,10 +3,11 @@
 import { Suspense, useState } from 'react';
 import { startAuthentication } from '@simplewebauthn/browser';
 import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/browser';
-import { signIn, signOut } from 'next-auth/react';
+import { signOut } from 'next-auth/react';
+import { postBrowserEnrollmentJson, signInWithBrowserProof } from '@/lib/browser-enrollment-client';
 import { useTranslations } from 'next-intl';
 import { useSearchParams } from 'next/navigation';
-import { Link, useRouter } from '@/i18n/navigation';
+import { Link } from '@/i18n/navigation';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { KeyRound, Receipt } from 'lucide-react';
@@ -25,7 +26,6 @@ export default function LoginPage() {
 function LoginForm() {
   const t = useTranslations('auth.login');
   const tCommon = useTranslations('common');
-  const router = useRouter();
   const params = useSearchParams();
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -54,31 +54,17 @@ function LoginForm() {
       if (typeof window === 'undefined' || !window.PublicKeyCredential) {
         throw new Error('passkey unavailable');
       }
-      const start = await fetch('/api/webauthn/authentication/start', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-      if (!start.ok) throw new Error('challenge rejected');
-      const data = (await start.json()) as { options: PublicKeyCredentialRequestOptionsJSON };
+      const data = await postBrowserEnrollmentJson<{ options: PublicKeyCredentialRequestOptionsJSON }>(
+        '/api/webauthn/authentication/start',
+        {},
+      );
       const assertion = await startAuthentication({ optionsJSON: data.options });
-      const finish = await fetch('/api/webauthn/authentication/finish', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(assertion),
-      });
-      if (!finish.ok) throw new Error('assertion rejected');
-      const proof = (await finish.json()) as { loginTicket: string };
-      const result = await signIn('passkey', {
-        ticket: proof.loginTicket,
-        redirect: false,
-        callbackUrl: callbackPath,
-      });
-      if (result?.error) throw new Error('session rejected');
-      router.push(callbackHref);
-      router.refresh();
+      const proof = await postBrowserEnrollmentJson<{ loginTicket: string }>(
+        '/api/webauthn/authentication/finish',
+        assertion,
+      );
+      await signInWithBrowserProof(proof.loginTicket, callbackPath);
+      window.location.assign(callbackHref);
     } catch {
       setError('Не удалось войти с ключом доступа. Проверьте Passkey и попробуйте ещё раз.');
     } finally {

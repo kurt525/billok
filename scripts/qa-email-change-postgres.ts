@@ -2,11 +2,14 @@
  * WebAuthn and actual SMTP delivery are exercised separately in Chromium.
  * Here seed the already-approved request state to isolate commit races. */
 import assert from 'node:assert/strict';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../src/generated/prisma/client';
 import { assertDisposableQaDatabase } from './qa-fixture-database';
 import { completeEmailChange, emailChangeDigest, cancelEmailChange } from '../src/server/lib/email-change';
+import { createAccountBrowserSession } from '../src/server/lib/account-browser-session';
+import { parseBrowserPublicKey } from '../src/server/lib/browser-request-proof';
+import type { VerifiedBrowserEnrollment } from '../src/server/lib/browser-enrollment';
 import { decryptEmailChangeRecipient } from '../src/server/lib/email-change-notification';
 
 async function main() {
@@ -70,7 +73,25 @@ async function main() {
         include: { shares: true },
       });
       const token = randomBytes(32).toString('base64url');
+      const pub = parseBrowserPublicKey(
+        generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).publicKey.export({ format: 'jwk' }),
+      );
+      const enrollment = {
+        keyX: pub.jwk.x,
+        keyY: pub.jwk.y,
+        keyThumbprint: pub.thumbprint,
+      } as VerifiedBrowserEnrollment;
+      const browserSessionId = await db.$transaction((tx) =>
+        createAccountBrowserSession(tx, {
+          userId: user.id,
+          version: user.sessionSecurityVersion,
+          enrollment,
+          now: new Date(),
+        }),
+      );
       const session = {
+        browserSessionId,
+        keyThumbprint: pub.thumbprint,
         userId: user.id,
         version: user.sessionSecurityVersion,
         binding: randomBytes(32).toString('hex'),
@@ -201,7 +222,7 @@ async function main() {
     await assert.rejects(
       completeEmailChange({
         db,
-        session: { userId: owner.userId, version: ownerAccount.sessionSecurityVersion, binding: c.session.binding },
+        session: { ...c.session, userId: owner.userId, version: ownerAccount.sessionSecurityVersion },
         token: c.token,
         env,
       }),

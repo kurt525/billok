@@ -48,7 +48,13 @@ const idSchema = z.string().regex(/^[a-f0-9]{32}$/u);
 const ttl = 10 * 60_000;
 type Store = Prisma.TransactionClient;
 type Key = z.infer<typeof publicKeySchema>;
-type Actor = { ownerId: string; sessionHash: string };
+import { lockUpstreamSessionActor, type UpstreamSessionActor } from './upstream-session-binding';
+type Actor = UpstreamSessionActor;
+async function lockCryptoActor(tx: Store, actor: Actor) {
+  // User -> BrowserSession -> OwnerBootstrap -> upstream advisory lock.
+  await lockUpstreamSessionActor(tx, actor);
+  await lockUpdatesOwner(tx, actor.ownerId);
+}
 const actionFor = (kind: string): OwnerPasskeyAction => {
   if (kind === 'import') return 'UPSTREAM_IMPORT';
   if (kind === 'export') return 'UPSTREAM_EXPORT';
@@ -258,6 +264,7 @@ async function approve(tx: Store, actor: Actor, op: UpstreamCryptoOperation, tok
   await consumeOwnerPasskeyActionProof(tx, {
     userId: actor.ownerId,
     sessionHash: actor.sessionHash,
+    account: actor.account,
     approvalToken: token,
     action: actionFor(op.kind),
     targetId: op.targetId,
@@ -273,7 +280,7 @@ export async function validateUpstreamApprovalTarget(
   if (!cryptoEnabled() || typeof targetId !== 'string' || !digest.safeParse(targetId).success) return false;
   try {
     return await db.$transaction(async (tx) => {
-      await lockUpdatesOwner(tx, actor.ownerId);
+      await lockCryptoActor(tx, actor);
       return checkStagedUpstreamApproval(tx, actor, action, targetId);
     });
   } catch {
@@ -332,7 +339,7 @@ export async function prepareKeyRegistration(db: PrismaClient, actor: Actor, arm
   const challenge = await callCryptoWorker('inspect', { action: 'challenge', key, nonce: nonce.toString('base64') });
   reject(challenge.type === 'bytes');
   return db.$transaction(async (tx) => {
-    await lockUpdatesOwner(tx, actor.ownerId);
+    await lockCryptoActor(tx, actor);
     const current = await state(tx, actor.ownerId);
     const existing = await tx.upstreamCryptoKey.findUnique({ where: { fingerprint: key.fingerprint } });
     reject(!existing || (existing.ownerId === actor.ownerId && existing.status !== 'revoked'));
@@ -343,7 +350,7 @@ export async function prepareKeyRegistration(db: PrismaClient, actor: Actor, arm
 export async function proveKeyRegistration(db: PrismaClient, actor: Actor, id: string, signature: string) {
   enabled();
   return db.$transaction(async (tx) => {
-    await lockUpdatesOwner(tx, actor.ownerId);
+    await lockCryptoActor(tx, actor);
     const op = await findOperation(tx, actor, id, 'register');
     reject(!op.targetId && op.payload?.length === 32);
     const { key } = keyMetadata.parse(op.metadata);
@@ -373,7 +380,7 @@ export async function proveKeyRegistration(db: PrismaClient, actor: Actor, id: s
 export async function prepareKeyDisable(db: PrismaClient, actor: Actor) {
   enabled();
   return db.$transaction(async (tx) => {
-    await lockUpdatesOwner(tx, actor.ownerId);
+    await lockCryptoActor(tx, actor);
     const { current, key } = await ownerKey(tx, actor.ownerId, true);
     const op = await stage(tx, actor, 'disable', current.revision, { key });
     return { operationId: op.id, targetId: op.targetId!, key };
@@ -382,7 +389,7 @@ export async function prepareKeyDisable(db: PrismaClient, actor: Actor) {
 export async function prepareKeyRevocation(db: PrismaClient, actor: Actor, fingerprint: string, armor64: string) {
   enabled();
   return db.$transaction(async (tx) => {
-    await lockUpdatesOwner(tx, actor.ownerId);
+    await lockCryptoActor(tx, actor);
     const current = await state(tx, actor.ownerId);
     const row = await tx.upstreamCryptoKey.findUnique({ where: { fingerprint } });
     reject(row && row.ownerId === actor.ownerId && row.status !== 'revoked');
@@ -400,7 +407,7 @@ export async function prepareKeyRevocation(db: PrismaClient, actor: Actor, finge
 export async function confirmKeyChange(db: PrismaClient, actor: Actor, id: string, token: string) {
   enabled();
   return db.$transaction(async (tx) => {
-    await lockUpdatesOwner(tx, actor.ownerId);
+    await lockCryptoActor(tx, actor);
     const op = await findOperation(tx, actor, id);
     reject(actionFor(op.kind) === 'UPSTREAM_KEY_CHANGE');
     const current = await state(tx, actor.ownerId);
@@ -539,7 +546,7 @@ async function prepareVersionedAnalysisImport(
   const container = await readIncomingContainer(containerId);
   return withGenerationLease(() =>
     db.$transaction(async (tx) => {
-      await lockUpdatesOwner(tx, actor.ownerId);
+      await lockCryptoActor(tx, actor);
       if (
         await tx.upstreamAnalysisRequest.findFirst({
           where: { ownerId: actor.ownerId, importedContainerHash: container.containerHash, consumedAt: { not: null } },
@@ -659,7 +666,7 @@ export async function confirmAnalysisImport(db: PrismaClient, actor: Actor, id: 
   enabled();
   const completed = await withGenerationLease(() =>
     db.$transaction(async (tx) => {
-      await lockUpdatesOwner(tx, actor.ownerId);
+      await lockCryptoActor(tx, actor);
       const op = await findOperation(tx, actor, id, 'import');
       const meta = importMetadata.parse(op.metadata);
       const { key } = await ownerKey(tx, actor.ownerId);
@@ -741,7 +748,7 @@ export async function prepareDecisionExport(db: PrismaClient, actor: Actor, rele
   enabled();
   return withGenerationLease(() =>
     db.$transaction(async (tx) => {
-      await lockUpdatesOwner(tx, actor.ownerId);
+      await lockCryptoActor(tx, actor);
       const { current, key } = await ownerKey(tx, actor.ownerId);
       const server = await inspectServer();
       const release = await tx.upstreamRelease.findUnique({ where: { id: releaseId } });
@@ -776,7 +783,7 @@ export async function confirmDecisionExport(db: PrismaClient, actor: Actor, id: 
   enabled();
   return withGenerationLease(() =>
     db.$transaction(async (tx) => {
-      await lockUpdatesOwner(tx, actor.ownerId);
+      await lockCryptoActor(tx, actor);
       const op = await findOperation(tx, actor, id, 'export');
       const meta = exportMetadata.parse(op.metadata);
       const { key } = await ownerKey(tx, actor.ownerId);
@@ -848,7 +855,7 @@ export async function confirmDecisionExport(db: PrismaClient, actor: Actor, id: 
 export async function cancelCryptoOperation(db: PrismaClient, actor: Actor, id: string) {
   enabled();
   return db.$transaction(async (tx) => {
-    await lockUpdatesOwner(tx, actor.ownerId);
+    await lockCryptoActor(tx, actor);
     await tx.upstreamCryptoOperation.deleteMany({
       where: { id, ownerId: actor.ownerId, sessionHash: actor.sessionHash },
     });
@@ -865,7 +872,7 @@ export async function issueDecisionReviewRequest(
   enabled();
   return withGenerationLease(() =>
     db.$transaction(async (tx) => {
-      await lockUpdatesOwner(tx, actor.ownerId);
+      await lockCryptoActor(tx, actor);
       const { current, key } = await ownerKey(tx, actor.ownerId);
       const server = await inspectServer();
       const generation = await requireActiveGeneration();
@@ -898,7 +905,7 @@ export async function prepareDecisionReview(db: PrismaClient, actor: Actor, rele
   const container = await readIncomingContainer(containerId);
   return withGenerationLease(() =>
     db.$transaction(async (tx) => {
-      await lockUpdatesOwner(tx, actor.ownerId);
+      await lockCryptoActor(tx, actor);
       const { current, key } = await ownerKey(tx, actor.ownerId);
       const server = await inspectServer();
       const result = await callCryptoWorker('decrypt', {
@@ -995,7 +1002,7 @@ export async function confirmDecisionReview(db: PrismaClient, actor: Actor, id: 
   enabled();
   const completed = await withGenerationLease(() =>
     db.$transaction(async (tx) => {
-      await lockUpdatesOwner(tx, actor.ownerId);
+      await lockCryptoActor(tx, actor);
       const op = await findOperation(tx, actor, id, 'decision_review');
       const meta = reviewMetadataSchema.parse(op.metadata),
         b = meta.binding;

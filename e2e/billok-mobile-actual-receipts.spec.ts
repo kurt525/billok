@@ -1,15 +1,8 @@
 import { expect, test } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { loginWithPasskey } from './passkey-auth';
-import {
-  authedContext,
-  joinGuestSession,
-  rememberClaimIdentity,
-  trpcMutation,
-  trpcQuery,
-  trpcResult,
-  users,
-} from './helpers';
+import { authedContext, trpcMutation, trpcQuery, trpcResult, users } from './helpers';
+import { browserGuestIdentity, guestBrowserMutation, joinBrowserGuest } from './guest-browser-api.mjs';
 
 // 5.22.4: mobile-only end-to-end acceptance of actual received money.
 // No bank transfer is performed; only the payer enters bank-confirmed amounts.
@@ -50,31 +43,30 @@ test('5.22: payer corrects actual incoming RUB amount and accounts for returned 
     };
     token = created.shareToken;
     const payer = created.creator;
-    const sender = await joinGuestSession(other.request, { token, name: 'Участник' });
+    const snapshot = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+    const senderPage = await other.newPage();
+    const senderIdentity = await joinBrowserGuest(senderPage, token, 'Участник');
+    const sender = { personId: snapshot.people[1].id as string, personToken: senderIdentity.personToken };
+    await loginWithPasskey(page, users.alice.email);
+    await page.goto('/split/' + token + '/claim');
+    await browserGuestIdentity(page, token);
     for (const participant of [payer, sender]) {
-      const ctx = participant.personId === payer.personId ? owner : other.request;
-      const claim = await trpcMutation(ctx, 'guest.claimItems', {
+      const claim = await trpcMutation(owner, 'guest.claimItems', {
         token,
         personId: participant.personId,
-        personToken: participant.personToken,
         claimedItemIndices: [0],
       });
       expect(claim.ok(), await claim.text()).toBe(true);
     }
     const approval = await trpcMutation(owner, 'guest.confirmSessionParts', { token });
     expect(approval.ok(), await approval.text()).toBe(true);
-    const finalized = await trpcMutation(owner, 'guest.finalizeSession', {
-      token,
-      personId: payer.personId,
-      personToken: payer.personToken,
-    });
+    const finalized = await trpcMutation(owner, 'guest.finalizeSession', { token });
     expect(finalized.ok(), await finalized.text()).toBe(true);
-
-    await rememberClaimIdentity(page.context(), token, payer);
-    await rememberClaimIdentity(other, token, sender);
-    await page.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
-    const senderPage = await other.newPage();
-    await senderPage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+    await page.bringToFront();
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await senderPage.bringToFront();
+    await senderPage.reload({ waitUntil: 'domcontentloaded' });
+    await page.bringToFront();
     const privateReview = page.getByTestId('guest-payer-payment-review').filter({ visible: true });
     await expect(privateReview).toHaveCount(1, { timeout: 20_000 });
     const row = privateReview.getByTestId('guest-payer-payment-' + sender.personId);
@@ -86,12 +78,12 @@ test('5.22: payer corrects actual incoming RUB amount and accounts for returned 
     expect(sparse.summary).toHaveLength(2);
     await expect(privateReview.getByText('Без блюд', { exact: true })).toHaveCount(0);
     await expect(senderPage.getByTestId('guest-mark-paid')).toBeVisible();
-    const bank = await trpcMutation(other.request, 'guest.getPayerSbpForReimbursement', {
+    const bank = await guestBrowserMutation(senderPage, 'guest.getPayerSbpForReimbursement', {
       token,
       personId: sender.personId,
       personToken: sender.personToken,
     });
-    expect(bank.ok(), await bank.text()).toBe(true);
+    expect(bank.status).toBe(200);
 
     // Payer enters a real 6.60 transfer against a fixed 6.00 RUB debt.
     const receivedInput = row.getByTestId('guest-payer-received-input-' + sender.personId);
@@ -238,44 +230,44 @@ test('Issue #19 12.3: actual 1000 RUB transfer includes 35 RUB waiter tips on 12
     };
     token = created.shareToken;
     const payer = created.creator;
-    const andrey = await joinGuestSession(guestDevice.request, { token, name: 'Андрей' });
+    const initial = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+    const guestPage = await guestDevice.newPage();
+    const identity = await joinBrowserGuest(guestPage, token, 'Андрей');
+    const andrey = { personId: initial.people[1].id as string, personToken: identity.personToken };
+    await loginWithPasskey(page, users.alice.email);
+    await page.goto('/split/' + token + '/claim');
+    await browserGuestIdentity(page, token);
     for (const [participant, itemIndex] of [
       [payer, 0],
       [andrey, 1],
     ] as const) {
-      const ctx = participant.personId === payer.personId ? owner : guestDevice.request;
-      const claim = await trpcMutation(ctx, 'guest.claimItems', {
+      const claim = await trpcMutation(owner, 'guest.claimItems', {
         token,
         personId: participant.personId,
-        personToken: participant.personToken,
         claimedItemIndices: [itemIndex],
       });
       expect(claim.ok(), await claim.text()).toBe(true);
     }
     const approval = await trpcMutation(owner, 'guest.confirmSessionParts', { token });
     expect(approval.ok(), await approval.text()).toBe(true);
-    const final = await trpcMutation(owner, 'guest.finalizeSession', {
-      token,
-      personId: payer.personId,
-      personToken: payer.personToken,
-    });
+    const final = await trpcMutation(owner, 'guest.finalizeSession', { token });
     expect(final.ok(), await final.text()).toBe(true);
     const original = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
     expect(
       original.summary.map((entry: { total: number }) => entry.total).sort((a: number, b: number) => a - b),
     ).toEqual([30000, 96500]);
-    await rememberClaimIdentity(page.context(), token, payer);
-    await rememberClaimIdentity(guestDevice, token, andrey);
-    await page.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+    await page.bringToFront();
+    await page.reload({ waitUntil: 'domcontentloaded' });
     const review = page.getByTestId('guest-payer-payment-review').filter({ visible: true });
     await expect(review).toHaveCount(1, { timeout: 20_000 });
     await expect(page.getByTestId('finalized-bill-total')).toContainText('1 265,00', { timeout: 20_000 });
-    const guestPage = await guestDevice.newPage();
-    await guestPage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+    await guestPage.bringToFront();
+    await guestPage.reload({ waitUntil: 'domcontentloaded' });
     await expect(guestPage.getByTestId('guest-payer-payment-review')).toHaveCount(0);
     await expect(guestPage.getByTestId('finalized-extra-waiter-tips')).toHaveCount(0);
     await expect(guestPage.getByTestId('guest-mark-paid')).toBeVisible({ timeout: 20_000 });
     await expect(guestPage.getByTestId('guest-sender-extra-tip')).toHaveCount(0);
+    await page.bringToFront();
     const row = review.getByTestId('guest-payer-payment-' + andrey.personId);
     await row.getByTestId('guest-payer-received-input-' + andrey.personId).fill('1000');
     await row.getByTestId('guest-payer-excess-choice-' + andrey.personId).selectOption('tip');
@@ -300,6 +292,7 @@ test('Issue #19 12.3: actual 1000 RUB transfer includes 35 RUB waiter tips on 12
     await expect(guestPage.getByTestId('guest-sender-received')).toContainText('1 000,00');
     await expect(guestPage.getByTestId('guest-personal-reimbursement-amount')).toContainText('965,00');
     await expect(guestPage.getByTestId('guest-payment-verified')).toBeVisible();
+    await guestPage.bringToFront();
     await guestPage.reload({ waitUntil: 'domcontentloaded' });
     await expect(personalTip).toContainText('35,00', { timeout: 20_000 });
     await expect(guestPage.getByTestId('guest-own-finalized-extra-tip')).toContainText('35,00');
@@ -355,6 +348,11 @@ test('Issue #19 section 19: registered group representative alone sees actual ti
   const owner = await authedContext(users.alice.email, users.alice.password);
   const sender = await browser.newContext({ viewport: { width: 320, height: 760 }, isMobile: true, hasTouch: true });
   const member = await browser.newContext({ viewport: { width: 320, height: 760 }, isMobile: true, hasTouch: true });
+  const payerDevice = await browser.newContext({
+    viewport: { width: 320, height: 760 },
+    isMobile: true,
+    hasTouch: true,
+  });
   let token: string | undefined;
   try {
     const create = await trpcMutation(owner, 'guest.createClaimSession', {
@@ -376,22 +374,15 @@ test('Issue #19 section 19: registered group representative alone sees actual ti
     const initial = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
     const senderPage = await sender.newPage();
     await loginWithPasskey(senderPage, users.bob.email);
-    const joined = await trpcMutation(sender.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[1].id,
-      name: users.bob.name,
-      joinKey: randomUUID(),
-    });
-    expect(joined.ok(), await joined.text()).toBe(true);
-    const representative = (await joined.json()).result.data.json;
-    const joinedMember = await trpcMutation(member.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[2].id,
-      name: 'Член группы',
-      joinKey: randomUUID(),
-    });
-    expect(joinedMember.ok(), await joinedMember.text()).toBe(true);
-    const participant = (await joinedMember.json()).result.data.json;
+    const senderIdentity = await joinBrowserGuest(senderPage, token, users.bob.name, 1);
+    const representative = { personId: initial.people[1].id as string, personToken: senderIdentity.personToken };
+    const memberPage = await member.newPage();
+    const memberIdentity = await joinBrowserGuest(memberPage, token, 'Член группы', 2);
+    const participant = { personId: initial.people[2].id as string, personToken: memberIdentity.personToken };
+    const payerPage = await payerDevice.newPage();
+    await loginWithPasskey(payerPage, users.alice.email);
+    await payerPage.goto('/split/' + token + '/claim');
+    const payerIdentity = await browserGuestIdentity(payerPage, token);
     const groups = await trpcMutation(owner, 'guest.setPaymentGroups', {
       token,
       groups: [
@@ -412,22 +403,23 @@ test('Issue #19 section 19: registered group representative alone sees actual ti
       });
       expect(assigned.ok(), await assigned.text()).toBe(true);
     }
-    const tip = await trpcMutation(sender.request, 'guest.setPersonalTip', {
+    const tip = await guestBrowserMutation(senderPage, 'guest.setPersonalTip', {
       token,
       personId: representative.personId,
       personToken: representative.personToken,
       tipCents: 500,
     });
-    expect(tip.ok(), await tip.text()).toBe(true);
+    expect(tip.status).toBe(200);
     const approval = await trpcMutation(owner, 'guest.confirmSessionParts', { token });
     expect(approval.ok(), await approval.text()).toBe(true);
     const final = await trpcMutation(owner, 'guest.finalizeSession', { token });
     expect(final.ok(), await final.text()).toBe(true);
-    await rememberClaimIdentity(sender, token, representative);
-    await rememberClaimIdentity(member, token, participant);
-    const memberPage = await member.newPage();
-    await senderPage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
-    await memberPage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+    await senderPage.bringToFront();
+    await senderPage.reload({ waitUntil: 'domcontentloaded' });
+    await memberPage.bringToFront();
+    await memberPage.reload({ waitUntil: 'domcontentloaded' });
+    await payerPage.bringToFront();
+    await payerPage.reload({ waitUntil: 'domcontentloaded' });
     await expect(
       senderPage.getByTestId('finalized-person-badges-1').getByTestId('account-status-registered'),
     ).toBeVisible();
@@ -436,26 +428,26 @@ test('Issue #19 section 19: registered group representative alone sees actual ti
     const payer = {
       token,
       personId: created.creator.personId,
-      personToken: created.creator.personToken,
+      personToken: payerIdentity.personToken,
       debtorId: representative.personId,
     };
-    const first = await trpcMutation(owner, 'guest.recordGuestPaymentReceived', {
+    const first = await guestBrowserMutation(payerPage, 'guest.recordGuestPaymentReceived', {
       ...payer,
       requestId: randomUUID(),
       receivedAmountCents: 60000,
     });
-    expect(first.ok(), await first.text()).toBe(true);
+    expect(first.status).toBe(200);
     await expect(senderPage.getByTestId('guest-sender-received')).toContainText('600,00', { timeout: 20_000 });
     await expect(senderPage.getByTestId('guest-sender-outstanding')).toContainText('370,00');
     await expect(senderPage.getByTestId('guest-payment-verified')).toHaveCount(0);
     const secondId = randomUUID();
-    const second = await trpcMutation(owner, 'guest.recordGuestPaymentReceived', {
+    const second = await guestBrowserMutation(payerPage, 'guest.recordGuestPaymentReceived', {
       ...payer,
       requestId: secondId,
       receivedAmountCents: 40500,
       overpaymentChoice: 'tip',
     });
-    expect(second.ok(), await second.text()).toBe(true);
+    expect(second.status).toBe(200);
     await expect(senderPage.getByTestId('guest-sender-extra-tip')).toContainText('35,00', { timeout: 20_000 });
     await expect(senderPage.getByTestId('guest-own-finalized-extra-tip')).toContainText('35,00');
     await expect(senderPage.getByTestId('guest-sender-declared-tip')).toContainText('5,00');
@@ -465,17 +457,18 @@ test('Issue #19 section 19: registered group representative alone sees actual ti
     await expect(memberPage.getByTestId('guest-payment-verified')).toBeVisible({ timeout: 20_000 });
     await expect(memberPage.getByTestId('guest-actual-receipt-status')).toHaveCount(0);
     await expect(memberPage.getByTestId('guest-own-finalized-extra-tip')).toHaveCount(0);
-    const cancelled = await trpcMutation(owner, 'guest.cancelGuestReceivedTransfer', {
+    const cancelled = await guestBrowserMutation(payerPage, 'guest.cancelGuestReceivedTransfer', {
       ...payer,
       transferId: secondId,
     });
-    expect(cancelled.ok(), await cancelled.text()).toBe(true);
+    expect(cancelled.status).toBe(200);
     await expect(senderPage.getByTestId('guest-sender-outstanding')).toContainText('370,00', { timeout: 20_000 });
     await expect(senderPage.getByTestId('guest-sender-extra-tip')).toHaveCount(0);
     await expect(senderPage.getByTestId('guest-own-finalized-extra-tip')).toHaveCount(0);
     await expect(senderPage.getByTestId('guest-payment-verified')).toHaveCount(0);
   } finally {
     if (token) await trpcMutation(owner, 'guest.expireSession', { token }).catch(() => undefined);
+    await payerDevice.close();
     await sender.close();
     await member.close();
     await owner.dispose();

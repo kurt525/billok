@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import type { AuthenticationResponseJSON } from '@simplewebauthn/server';
 import type { Session } from 'next-auth';
-import { auth } from '@/server/auth';
+import { verifiedAccountSession } from '@/server/lib/verified-account-request';
 import { recordOwnerSecurityEvent } from '@/server/lib/security-event-audit';
 import { db } from '@/server/db';
 import { upstreamSessionFingerprint } from '@/server/lib/upstream-session-binding';
@@ -9,7 +9,7 @@ import { requireOwner } from '@/server/lib/owner-access';
 import { allowOwnerWebAuthnRequest } from '@/server/lib/owner-webauthn-burst';
 import {
   finishOwnerPasskeyActionApproval,
-  ownerSessionFingerprint,
+  verifiedOwnerApproval,
   OWNER_APPROVAL_BINDING_COOKIE,
 } from '@/server/lib/owner-passkey-action-approval';
 import { readBillokWebAuthnRelyingParty } from '@/server/lib/webauthn-relying-party';
@@ -41,8 +41,8 @@ async function performAuditedOwnerPost(request: Request, session: Session | null
     const result = await finishOwnerPasskeyActionApproval({
       db,
       userId: session.user.id,
-      sessionHash: ownerSessionFingerprint(request.headers),
-      resolveUpstreamSessionHash: () => upstreamSessionFingerprint(db, request.headers, userId),
+      ...(await verifiedOwnerApproval(db, request, session.user.id)),
+      resolveUpstreamSessionHash: () => upstreamSessionFingerprint(db, request, userId),
       bindingSecret,
       response: JSON.parse(raw) as AuthenticationResponseJSON,
     });
@@ -61,7 +61,7 @@ async function performAuditedOwnerPost(request: Request, session: Session | null
 }
 
 export async function POST(request: Request) {
-  const session = await auth().catch(() => null);
+  const session = await verifiedAccountSession(db, request).catch(() => null);
   let response: Response;
   try {
     response = await performAuditedOwnerPost(request, session);

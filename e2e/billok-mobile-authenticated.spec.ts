@@ -3,11 +3,13 @@ import {
   signedQaAssertion,
   installSelectedQaPasskey,
   loginWithPasskey,
+  loginWithQaZeroCounter,
   enableVirtualPasskey,
 } from './passkey-auth';
-import { expect, test, type Locator, type APIRequestContext, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type Locator, type APIRequestContext, type Page } from '@playwright/test';
 import { auditMobileViewport, auditMobileTarget } from './billok-mobile-viewport-audit';
 import { createTestGroup, trpcMutation, trpcQuery, trpcResult, users } from './helpers';
+import { browserAccountRequest, browserAccountMutation, browserAccountQuery } from './browser-account-api';
 import { systemInviteCreateApprovalTarget } from '@/lib/system-invite-approval-target';
 
 // Only against the disposable seed database created by the Mobile Chromium CI job.
@@ -81,46 +83,15 @@ async function checkPhoneLayout(page: Page, width: number, allowInnerTables = fa
   if (!allowInnerTables) expect(result.clipped).toEqual([]);
 }
 
-// Real WebAuthn assertions produce these Auth.js cookies. Cache a signed
-// session per Playwright worker instead of initiating 25 browser login
-// ceremonies against the same disposable QA account in one short run.
-// This is NOT a mock session or a bypass: the session is issued only after
-// a valid WebAuthn challenge is verified by the real QA server.
-type SignedQaCookies = Awaited<ReturnType<BrowserContext['storageState']>>['cookies'];
-const signedQaSessions = new Map<string, Promise<SignedQaCookies>>();
-
-async function signedQaCookies(email: string): Promise<SignedQaCookies> {
-  let pending = signedQaSessions.get(email);
-  if (!pending) {
-    pending = (async () => {
-      const session = await authedPasskeyContext(email, 0);
-      try {
-        return (await session.storageState()).cookies;
-      } finally {
-        await session.dispose();
-      }
-    })();
-    signedQaSessions.set(email, pending);
-  }
-  try {
-    return await pending;
-  } catch (error) {
-    signedQaSessions.delete(email);
-    throw error;
-  }
-}
-
+// Every new browser authenticates and owns its own non-extractable request
+// key. Only the disposable authenticator assertion is simulated; no session
+// cookie or private browser key is transferred between browser contexts.
 async function signInAsSeedAdmin(page: Page) {
-  // "alice@qa.billok.ru" is an ordinary QA account despite ADMIN_EMAIL.
-  await page.context().addCookies(await signedQaCookies('alice@qa.billok.ru'));
-  await page.goto('/dashboard', { waitUntil: 'networkidle' });
+  await loginWithQaZeroCounter(page, 'alice@qa.billok.ru');
   await expect(page.getByRole('heading', { name: 'Главная' })).toBeVisible();
 }
-
-// The single completed OwnerBootstrap record references this distinct account.
 async function signInAsOwnerAdmin(page: Page) {
-  await page.context().addCookies(await signedQaCookies('owner-qa@mail.ru'));
-  await page.goto('/dashboard', { waitUntil: 'networkidle' });
+  await loginWithQaZeroCounter(page, 'owner-qa@mail.ru');
   await expect(page.getByRole('heading', { name: 'Главная' })).toBeVisible();
 }
 
@@ -130,13 +101,13 @@ async function signInAsOwnerAdmin(page: Page) {
 // #0–#2 AFTER this suite. Never install a counter-incrementing CTAP2 authenticator
 // for the shared API key here: it would invalidate subsequent QA logins.
 async function approveQaOwnerAction(
-  context: APIRequestContext,
+  context: APIRequestContext | Page,
   action: 'SYSTEM_INVITE_CREATE' | 'SYSTEM_INVITE_REVOKE' | 'IMPERSONATE',
   targetId: string,
 ) {
-  const started = await context.post('/api/webauthn/owner/approval/start', {
-    data: { action, targetId },
-  });
+  const send = (path: string, data: unknown) =>
+    'locator' in context ? browserAccountRequest(context, path, 'POST', data) : context.post(path, { data });
+  const started = await send('/api/webauthn/owner/approval/start', { action, targetId });
   expect(started.ok(), 'WebAuthn start rejected: ' + (await started.text())).toBe(true);
   const { options } = (await started.json()) as { options: { challenge: string; rpId: string } };
   const signed = signedQaAssertion({
@@ -145,7 +116,7 @@ async function approveQaOwnerAction(
     challenge: options.challenge,
     rpId: options.rpId,
   });
-  const finished = await context.post('/api/webauthn/owner/approval/finish', { data: signed });
+  const finished = await send('/api/webauthn/owner/approval/finish', signed);
   expect(finished.ok(), 'WebAuthn signature rejected: ' + (await finished.text())).toBe(true);
   const { approvalToken } = (await finished.json()) as { approvalToken: string };
   expect(approvalToken).toMatch(/^[A-Za-z0-9_-]{43}$/u);
@@ -191,8 +162,7 @@ test('ADMIN_EMAIL-matched account cannot impersonate or export without sole owne
   // OwnerBootstrap row instead references owner-qa@mail.ru.
   const ordinary = await authedPasskeyContext('alice@qa.billok.ru', 0);
   try {
-    await page.context().addCookies((await ordinary.storageState()).cookies);
-    await page.goto('/dashboard', { waitUntil: 'networkidle' });
+    await signInAsSeedAdmin(page);
     // GET export is intentionally disabled for everyone. A signed-form POST
     // by this non-owner is still denied by immutable ownerId.
     const exportResponse = await ordinary.get('/api/admin/export');
@@ -376,6 +346,18 @@ test('Russian mobile dashboard, groups and expenses at all 4 phone widths', asyn
   }
 });
 
+async function saveProfileAndCheck(page: Page) {
+  const saved = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === '/api/trpc/auth.updateProfile' && r.request().method() === 'POST',
+  );
+  await page.getByTestId('save-profile-btn').click();
+  const response = await saved;
+  expect(response.status(), 'Signed profile mutation').toBe(200);
+  const result = await response.json();
+  expect((Array.isArray(result) ? result[0] : result)?.result?.data?.json?.id).toBeTruthy();
+  await expect(page.getByText('Профиль обновлён!')).toBeVisible();
+}
+
 test('mobile SBP profile persists phone and selected bank without verification claims', async ({ page }) => {
   test.setTimeout(90_000);
   await signInAsSeedAdmin(page);
@@ -426,8 +408,7 @@ test('mobile SBP profile persists phone and selected bank without verification c
   await expect(page.getByTestId('sbp-bank-no-results')).toBeVisible();
   await expect(selectedTbank).toBeChecked();
   await search.fill('');
-  await page.getByTestId('save-profile-btn').click();
-  await expect(page.getByText('Профиль обновлён!')).toBeVisible();
+  await saveProfileAndCheck(page);
   await page.reload({ waitUntil: 'networkidle' });
   await expect(page.getByTestId('sbp-phone-input')).toHaveValue('+79991234567');
   await expect(page.getByTestId('sbp-bank-radio-tbank')).toBeChecked();
@@ -437,8 +418,7 @@ test('mobile SBP profile persists phone and selected bank without verification c
   await page.getByTestId('sbp-bank-search').fill('Озон Банк');
   await page.getByTestId('sbp-bank-option-100000000273').click();
   await expect(page.getByTestId('sbp-bank-radio-100000000273')).toBeChecked();
-  await page.getByTestId('save-profile-btn').click();
-  await expect(page.getByText('Профиль обновлён!')).toBeVisible();
+  await saveProfileAndCheck(page);
   await page.reload({ waitUntil: 'networkidle' });
   await expect(page.getByTestId('sbp-bank-radio-100000000273')).toBeChecked();
   await expect(page.getByTestId('sbp-bank-selected').locator('img')).toHaveAttribute(
@@ -456,8 +436,7 @@ test('mobile SBP profile persists phone and selected bank without verification c
   expect(changedName.length).toBeLessThanOrEqual(100);
   await name.fill(changedName);
   await page.getByTestId('sbp-phone-input').fill('89991234567');
-  await page.getByTestId('save-profile-btn').click();
-  await expect(page.getByText('Профиль обновлён!')).toBeVisible();
+  await saveProfileAndCheck(page);
   await page.reload({ waitUntil: 'networkidle' });
   await expect(page.locator('#name')).toHaveValue(changedName);
   await expect(page.getByTestId('sbp-phone-input')).toHaveValue('+79991234567');
@@ -487,8 +466,7 @@ test('mobile SBP profile persists phone and selected bank without verification c
   // Leave the disposable CI account as it was before this test.
   await page.getByTestId('sbp-phone-input').fill('');
   await page.getByTestId('sbp-bank-option-none').click();
-  await page.getByTestId('save-profile-btn').click();
-  await expect(page.getByText('Профиль обновлён!')).toBeVisible();
+  await saveProfileAndCheck(page);
 });
 
 test('Issue 19.18: strict profile SBP phone characters, digit ceiling, paste and reload', async ({ page }) => {
@@ -538,14 +516,12 @@ test('Issue 19.18: strict profile SBP phone characters, digit ceiling, paste and
   await expect(error).toContainText('полный российский номер');
   await phone.fill('89991234567');
   await page.getByTestId('sbp-bank-option-tbank').click();
-  await save.click();
-  await expect(page.getByText('Профиль обновлён!')).toBeVisible();
+  await saveProfileAndCheck(page);
   await page.reload({ waitUntil: 'networkidle' });
   await expect(page.getByTestId('sbp-phone-input')).toHaveValue('+79991234567');
   const again = page.getByTestId('sbp-phone-input');
   await again.fill('79991234567');
-  await page.getByTestId('save-profile-btn').click();
-  await expect(page.getByText('Профиль обновлён!')).toBeVisible();
+  await saveProfileAndCheck(page);
   await page.reload({ waitUntil: 'networkidle' });
   await expect(page.getByTestId('sbp-phone-input')).toHaveValue('+79991234567');
   await page.addStyleTag({ content: 'html {font-size:20px !important}' });
@@ -561,8 +537,7 @@ test('Issue 19.18: strict profile SBP phone characters, digit ceiling, paste and
   // Restore the disposable seeded user's contact.
   await page.getByTestId('sbp-phone-input').fill('');
   await page.getByTestId('sbp-bank-option-none').click();
-  await page.getByTestId('save-profile-btn').click();
-  await expect(page.getByText('Профиль обновлён!')).toBeVisible();
+  await saveProfileAndCheck(page);
 });
 
 test('long group history links stay readable and open on all mobile widths', async ({ page }) => {
@@ -797,11 +772,11 @@ test('mobile invitation management keeps registration controls accessible at six
   // UI audit by creating the disposable invite using a REAL server-verified
   // QA WebAuthn signature rather than bypassing the security gate.
   const createApproval = await approveQaOwnerAction(
-    page.request,
+    page,
     'SYSTEM_INVITE_CREATE',
     systemInviteCreateApprovalTarget(label),
   );
-  const createResponse = await trpcMutation(page.request, 'admin.createSystemInvite', {
+  const createResponse = await browserAccountMutation(page, 'admin.createSystemInvite', {
     label,
     expiresInDays: 7,
     approvalToken: createApproval,
@@ -872,8 +847,8 @@ test('mobile invitation management keeps registration controls accessible at six
   // Revoke the same disposable code with a DIFFERENT freshly signed approval.
   // The mobile revoke dialog's real CTAP2 click path is covered by the owner
   // recovery Chromium suite, after this shared-key layout suite finishes.
-  const revokeApproval = await approveQaOwnerAction(page.request, 'SYSTEM_INVITE_REVOKE', inviteId);
-  const revokeResponse = await trpcMutation(page.request, 'admin.revokeSystemInvite', {
+  const revokeApproval = await approveQaOwnerAction(page, 'SYSTEM_INVITE_REVOKE', inviteId);
+  const revokeResponse = await browserAccountMutation(page, 'admin.revokeSystemInvite', {
     inviteId,
     approvalToken: revokeApproval,
   });
@@ -980,7 +955,7 @@ test('TASK-BILLOK-011 invitation cards and UUID journal fit 32 mobile combinatio
       configurable: true,
     });
   });
-  await page.route('**/api/trpc/**', async (route) => {
+  await page.context().route('**/api/trpc/**', async (route) => {
     const url = new URL(route.request().url());
     const procedures = url.pathname.split('/api/trpc/')[1]?.split(',') ?? [];
     const invitesIndex = procedures.indexOf('admin.listSystemInvites');
@@ -1011,8 +986,24 @@ test('TASK-BILLOK-011 invitation cards and UUID journal fit 32 mobile combinatio
         url.searchParams.set('input', JSON.stringify(input));
       }
     }
-    const response = await route.fetch({ url: url.toString() });
-    const body = await response.json();
+    let response: Awaited<ReturnType<typeof route.fetch>>;
+    let body;
+    if (url.href !== route.request().url()) {
+      // The mock cursor is not a real cursor. Fetch the corrected read with
+      // an independently authenticated API key, rather than forwarding a
+      // proof that was signed over a different query string.
+      const api = await authedPasskeyContext('owner-qa@mail.ru');
+      try {
+        response = await api.get(url.pathname + url.search);
+        expect(response.status()).toBe(200);
+        body = await response.json();
+      } finally {
+        await api.dispose();
+      }
+    } else {
+      response = await route.fetch();
+      body = await response.json();
+    }
     const entries = Array.isArray(body) ? body : [body];
     if (invitesIndex >= 0) {
       expect(entries[invitesIndex]?.result?.data).toBeDefined();
@@ -1044,7 +1035,7 @@ test('TASK-BILLOK-011 invitation cards and UUID journal fit 32 mobile combinatio
         });
       }
     }
-    await route.fulfill({ response, json: Array.isArray(body) ? entries : entries[0] });
+    await route.fulfill({ status: 200, json: Array.isArray(body) ? entries : entries[0] });
   });
   const dateText = (value: string) =>
     page.evaluate((v) => {
@@ -1279,7 +1270,7 @@ test('mobile admin tools confirm cleanup safely at six widths', async ({ page })
   let cleanupCalls = 0;
   // Queries can be part of a tRPC batch: preserve the other procedures.
   let countMocked = 0;
-  await page.route('**/api/trpc/**', async (route) => {
+  await page.context().route('**/api/trpc/**', async (route) => {
     const procedurePath = new URL(route.request().url()).pathname.split('/api/trpc/')[1] ?? '';
     const procedures = procedurePath.split(',');
     const index = procedures.indexOf('admin.getExpiredSplitCount');
@@ -1351,7 +1342,7 @@ test('mobile admin announcement controls remain accessible at six widths', async
   test.setTimeout(170_000);
   await signInAsOwnerAdmin(page);
   let writes = 0;
-  await page.route('**/api/trpc/**', async (route) => {
+  await page.context().route('**/api/trpc/**', async (route) => {
     const procedures = new URL(route.request().url()).pathname.split('/api/trpc/')[1]?.split(',') ?? [];
     if (procedures.includes('admin.setAnnouncement')) {
       writes++;
@@ -1430,7 +1421,7 @@ test('TASK-BILLOK-010 mobile journals fit all widths and preserve paginated reco
           : null,
     createdAt: index < 41 ? timestamp : '2026-11-27T10:00:32.000Z',
   }));
-  await page.route('**/api/trpc/**', async (route) => {
+  await page.context().route('**/api/trpc/**', async (route) => {
     const url = new URL(route.request().url());
     const procedures = url.pathname.split('/api/trpc/')[1]?.split(',') ?? [];
     if (route.request().method() !== 'GET') {
@@ -1682,7 +1673,7 @@ test('mobile group table sort and local scroll at six widths', async ({ page }) 
   await signInAsOwnerAdmin(page);
   const groupName = 'ОченьДлинноеИмяГруппыБезПробелов'.repeat(3);
   let reads = 0;
-  await page.route('**/api/trpc/**', async (route) => {
+  await page.context().route('**/api/trpc/**', async (route) => {
     const procedures = new URL(route.request().url()).pathname.split('/api/trpc/')[1]?.split(',') ?? [];
     const index = procedures.indexOf('admin.listGroups');
     if (index < 0) return route.continue();
@@ -1753,7 +1744,7 @@ test('mobile admin group deletion dialog is safe at six widths', async ({ page }
   await signInAsOwnerAdmin(page);
   let deletions = 0;
   const name = 'ДлинноеИмяГруппыБезПробелов'.repeat(5);
-  await page.route('**/api/trpc/**', async (route) => {
+  await page.context().route('**/api/trpc/**', async (route) => {
     const procedures = new URL(route.request().url()).pathname.split('/api/trpc/')[1]?.split(',') ?? [];
     if (procedures.includes('admin.deleteGroup')) {
       deletions++;
@@ -1828,7 +1819,7 @@ test('mobile admin health and manual receipt cards fit eight widths', async ({ p
   const longValue = 'АдаптивнаяПроверкаОченьДлинногоЗначенияБезПробелов'.repeat(3);
   let healthReads = 0;
   let storageReads = 0;
-  await page.route('**/api/trpc/**', async (route) => {
+  await page.context().route('**/api/trpc/**', async (route) => {
     const procedures = new URL(route.request().url()).pathname.split('/api/trpc/')[1]?.split(',') ?? [];
     const healthIndex = procedures.indexOf('admin.getSystemHealth');
     const storageIndex = procedures.indexOf('admin.getStorageStats');
@@ -1934,7 +1925,7 @@ test('TASK-BILLOK-008 release metadata is local and an unconfirmed deployment da
 test('TASK-BILLOK-008 statistics failure is not displayed as zero and can be retried', async ({ page }) => {
   await signInAsOwnerAdmin(page);
   let fail = true;
-  await page.route('**/api/trpc/**', async (route) => {
+  await page.context().route('**/api/trpc/**', async (route) => {
     const procedures = new URL(route.request().url()).pathname.split('/api/trpc/')[1]?.split(',') ?? [];
     const index = procedures.indexOf('admin.getStorageStats');
     if (index < 0) return route.continue();
@@ -1965,7 +1956,7 @@ test('mobile unused receipt cleanup confirmation cancels without deleting at eig
   test.setTimeout(170_000);
   await signInAsOwnerAdmin(page);
   let cleanupMutations = 0;
-  await page.route('**/api/trpc/**', async (route) => {
+  await page.context().route('**/api/trpc/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
     const procedures = path.split('/api/trpc/')[1]?.split(',') ?? [];
     if (procedures.some((name) => ['admin.cleanupUnusedReceipts'].includes(name))) {
@@ -2104,7 +2095,7 @@ test('mobile invite modal survives long content and a short keyboard viewport', 
   test.setTimeout(170_000);
   await signInAsSeedAdmin(page);
   let interceptedInvites = 0;
-  await page.route('**/api/trpc/groups.createInvite*', async (route) => {
+  await page.context().route('**/api/trpc/groups.createInvite*', async (route) => {
     interceptedInvites++;
     const token = 'long-test-token-'.repeat(12);
     const result = { result: { data: { json: { token } } } };
@@ -2171,7 +2162,7 @@ test('TASK-BILLOK-002: unified item creation and editing fit six mobile keyboard
   test.setTimeout(170_000);
   await signInAsSeedAdmin(page);
   let saveRequests = 0;
-  await page.route('**/api/trpc/**', async (route) => {
+  await page.context().route('**/api/trpc/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (route.request().method() === 'POST' && /guest\.(createSplit|createClaimSession)/.test(path)) {
       saveRequests++;
@@ -2307,7 +2298,7 @@ test('receipt-linked history layout is usable on six keyboard-sized phones', asy
   try {
     await signInAsSeedAdmin(page);
     // Mocked visual history only: no payment record is created.
-    await page.route('**/api/trpc/**', async (route) => {
+    await page.context().route('**/api/trpc/**', async (route) => {
       const names = new URL(route.request().url()).pathname.split('/api/trpc/')[1]?.split(',') ?? [];
       if (names.includes('settlements.delete')) {
         deleted++;
@@ -2413,7 +2404,7 @@ test('mobile group and expense dialogs remain reachable without mutations', asyn
       'settlements.create',
       'settlements.delete',
     ]);
-    await page.route('**/api/trpc/**', async (route) => {
+    await page.context().route('**/api/trpc/**', async (route) => {
       const names = new URL(route.request().url()).pathname.split('/api/trpc/')[1]?.split(',') ?? [];
       for (const name of names) {
         if (mutations.has(name)) {
@@ -2537,7 +2528,7 @@ test('admin forms remain keyboard-accessible at 300 CSS px on six mobile widths'
     'admin.cleanupExpiredSplits',
     'admin.cleanupUnusedReceipts',
   ]);
-  await page.route('**/api/trpc/**', async (route) => {
+  await page.context().route('**/api/trpc/**', async (route) => {
     const procedures = new URL(route.request().url()).pathname.split('/api/trpc/')[1]?.split(',') ?? [];
     if (procedures.some((procedure) => adminMutations.has(procedure))) {
       blockedWrites++;
@@ -2644,46 +2635,63 @@ test('admin forms remain keyboard-accessible at 300 CSS px on six mobile widths'
   }
 });
 
-test('six-width final authenticated mobile adaptation audit across main screens', async ({ page }) => {
+test('six-width final authenticated mobile adaptation audit across main screens', async ({ page, browser }) => {
   test.setTimeout(260_000);
   await signInAsSeedAdmin(page);
-  const screens = [
-    { path: '/dashboard', control: 'button[aria-label="Открыть меню"]' },
-    { path: '/groups', control: '[data-testid="mobile-groups-search"]' },
-    { path: '/groups/new', control: 'form button[type="submit"]' },
-    { path: '/splits', control: 'a[href="/split"]' },
-    { path: '/settings', control: '[data-testid="sbp-bank-search"]' },
-    { path: '/admin', control: '[data-testid="admin-groups-search"]' },
-    { path: '/split', control: '[data-testid="manual-receipt-name"]' },
-  ] as const;
+  const adminDevice = await browser.newContext({
+    viewport: { width: 320, height: 300 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  const adminPage = await adminDevice.newPage();
+  try {
+    await signInAsOwnerAdmin(adminPage);
+    const screens = [
+      { path: '/dashboard', control: 'button[aria-label="Открыть меню"]' },
+      { path: '/groups', control: '[data-testid="mobile-groups-search"]' },
+      { path: '/groups/new', control: 'form button[type="submit"]' },
+      { path: '/splits', control: 'a[href="/split"]' },
+      { path: '/settings', control: '[data-testid="sbp-bank-search"]' },
+      { path: '/split', control: '[data-testid="manual-receipt-name"]' },
+    ] as const;
 
-  // The seeded group is only viewed; no changes to actual receipts, balances or members.
-  await page.goto('/groups', { waitUntil: 'networkidle' });
-  const seededGroup = page.locator('a[href^="/groups/"]').filter({ hasText: 'Apartment' }).first();
-  await expect(seededGroup).toBeVisible();
-  const groupPath = await seededGroup.getAttribute('href');
-  expect(groupPath, 'Existing seeded group URL').toMatch(/^\/groups\/[^/]+$/);
+    // The seeded group is only viewed; no changes to actual receipts, balances or members.
+    await page.goto('/groups', { waitUntil: 'networkidle' });
+    const seededGroup = page.locator('a[href^="/groups/"]').filter({ hasText: 'Apartment' }).first();
+    await expect(seededGroup).toBeVisible();
+    const groupPath = await seededGroup.getAttribute('href');
+    expect(groupPath, 'Existing seeded group URL').toMatch(/^\/groups\/[^/]+$/);
 
-  for (const width of [320, 360, 430, 480, 600, 720]) {
-    await page.setViewportSize({ width, height: 300 });
-    for (const screen of screens) {
-      await page.goto(screen.path, { waitUntil: 'networkidle' });
+    for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
+      await adminPage.bringToFront();
+      await adminPage.setViewportSize({ width, height: 300 });
+      await adminPage.goto('/admin', { waitUntil: 'domcontentloaded' });
+      await adminPage.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+      await auditMobileViewport(adminPage, width, 'admin');
+      await auditMobileTarget(adminPage.getByTestId('admin-groups-search'), width, 'admin primary control');
+      await page.bringToFront();
+      await page.setViewportSize({ width, height: 300 });
+      for (const screen of screens) {
+        await page.goto(screen.path, { waitUntil: 'networkidle' });
+        await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+        await expect(page.locator('main')).toBeVisible();
+        await auditMobileViewport(page, width, screen.path);
+        await auditMobileTarget(page.locator(screen.control).first(), width, screen.path + ' primary control');
+      }
+
+      await page.goto(groupPath!, { waitUntil: 'networkidle' });
       await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
       await expect(page.locator('main')).toBeVisible();
-      await auditMobileViewport(page, width, screen.path);
-      await auditMobileTarget(page.locator(screen.control).first(), width, screen.path + ' primary control');
+      await auditMobileViewport(page, width, 'group details');
+
+      await page.goto(groupPath! + '/expenses/new', { waitUntil: 'networkidle' });
+      await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+      await expect(page.getByTestId('manual-group-receipt-entry')).toBeVisible();
+      await auditMobileViewport(page, width, 'manual group receipt creation');
+      await auditMobileTarget(page.locator('#title'), width, 'new group expense title');
     }
-
-    await page.goto(groupPath!, { waitUntil: 'networkidle' });
-    await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
-    await expect(page.locator('main')).toBeVisible();
-    await auditMobileViewport(page, width, 'group details');
-
-    await page.goto(groupPath! + '/expenses/new', { waitUntil: 'networkidle' });
-    await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
-    await expect(page.getByTestId('manual-group-receipt-entry')).toBeVisible();
-    await auditMobileViewport(page, width, 'manual group receipt creation');
-    await auditMobileTarget(page.locator('#title'), width, 'new group expense title');
+  } finally {
+    await adminDevice.close();
   }
 });
 
@@ -2724,11 +2732,29 @@ test('Issue 6.12.3: real Passkey owner impersonation cannot access owner APIs', 
     const underlying = (await (await owner.get('/api/auth/session')).json()) as { user?: { id?: string } };
     expect(underlying.user?.id).toBe(ownerSession.user?.id);
 
+    // A copied cookie is deliberately rejected by 2.0; the real mobile
+    // browser must approve impersonation in its own authenticated session.
     await page.context().addCookies((await owner.storageState()).cookies);
+    await page.goto('/login', { waitUntil: 'domcontentloaded' });
+    expect((await (await page.request.get('/api/auth/session')).json())?.user).toBeUndefined();
+    await page.context().clearCookies();
+    await signInAsOwnerAdmin(page);
+    const mobileApproval = await approveQaOwnerAction(page, 'IMPERSONATE', targetId);
+    expect(
+      (
+        await browserAccountRequest(page, '/api/admin/impersonate', 'POST', {
+          userId: targetId,
+          approvalToken: mobileApproval,
+        })
+      ).status(),
+    ).toBe(200);
     await page.goto('/dashboard', { waitUntil: 'domcontentloaded' });
-    // The real mobile browser uses the same signed JWT + impersonation cookie.
-    const mobileStatus = await trpcResult(await trpcQuery(page.request, 'admin.getImpersonationStatus'));
+    const mobileStatus = await trpcResult(await browserAccountQuery(page, 'admin.getImpersonationStatus'));
     expect(mobileStatus).toMatchObject({ isImpersonating: true, targetEmail: 'alice@qa.billok.ru' });
+    expect((await browserAccountRequest(page, '/api/admin/impersonate', 'DELETE')).status()).toBe(200);
+    expect(await trpcResult(await browserAccountQuery(page, 'admin.getImpersonationStatus'))).toMatchObject({
+      isImpersonating: false,
+    });
 
     const end = await owner.delete('/api/admin/impersonate');
     expect(end.status(), await end.text()).toBe(200);
@@ -2762,8 +2788,8 @@ test('TASK-BILLOK-012 real Passkey email change and mobile profile in 32 combina
   // Owner is a real separate signed session, not a client role flag.
   const owner = await browser.newContext({ viewport: { width: 320, height: 780 } });
   try {
-    await owner.addCookies(await signedQaCookies('owner-qa@mail.ru'));
     const ownerPage = await owner.newPage();
+    await signInAsOwnerAdmin(ownerPage);
     await ownerPage.goto('/settings', { waitUntil: 'networkidle' });
     await expect(ownerPage.getByTestId('email-change-owner-blocked')).toBeVisible();
     await expect(ownerPage.getByTestId('email-change-open')).toHaveCount(0);
@@ -2773,7 +2799,7 @@ test('TASK-BILLOK-012 real Passkey email change and mobile profile in 32 combina
       ['complete', { token: 'X'.repeat(43) }],
       ['cancel', {}],
     ] as const) {
-      expect((await owner.request.post(api + action, { data })).status()).toBe(403);
+      expect((await browserAccountRequest(ownerPage, api + action, 'POST', data)).status()).toBe(403);
     }
     await expect(ownerPage.locator('#email')).toHaveValue('owner-qa@mail.ru');
   } finally {
@@ -2785,8 +2811,8 @@ test('TASK-BILLOK-012 real Passkey email change and mobile profile in 32 combina
   await loginWithPasskey(page);
   await page.goto('/settings', { waitUntil: 'networkidle' });
   await expect(page.getByTestId('email-change-open')).toBeVisible();
-  const previous = await trpcResult(await trpcQuery(page.request, 'auth.getProfile', undefined));
-  const keysBefore = await trpcResult(await trpcQuery(page.request, 'auth.listPasskeys', undefined));
+  const previous = await trpcResult(await browserAccountQuery(page, 'auth.getProfile', undefined));
+  const keysBefore = await trpcResult(await browserAccountQuery(page, 'auth.listPasskeys', undefined));
   expect(previous.email).toBe(oldEmail);
   expect(keysBefore.activeCount).toBe(1);
   // A raw POST or a cross-origin request cannot act as the current Passkey.
@@ -2799,9 +2825,11 @@ test('TASK-BILLOK-012 real Passkey email change and mobile profile in 32 combina
     ).status(),
   ).toBe(403);
   expect((await page.request.post(api + 'complete', { data: { token: 'X'.repeat(43) } })).status()).toBe(403);
-  expect((await page.request.post(api + 'start', { data: { email: 'other@example.com' } })).status()).toBe(400);
-  expect((await page.request.post(api + 'start', { data: { email: 'OWNER-QA@MAIL.RU' } })).status()).toBe(409);
-  expect((await page.request.post(api + 'start', { data: { email: oldEmail.toUpperCase() } })).status()).toBe(400);
+  expect((await browserAccountRequest(page, api + 'start', 'POST', { email: 'other@example.com' })).status()).toBe(400);
+  expect((await browserAccountRequest(page, api + 'start', 'POST', { email: 'OWNER-QA@MAIL.RU' })).status()).toBe(409);
+  expect((await browserAccountRequest(page, api + 'start', 'POST', { email: oldEmail.toUpperCase() })).status()).toBe(
+    400,
+  );
   await page.getByTestId('email-change-open').click();
   await section.getByLabel('Новый адрес электронной почты').fill(newEmail);
   for (const theme of ['light', 'dark']) {
@@ -2853,24 +2881,26 @@ test('TASK-BILLOK-012 real Passkey email change and mobile profile in 32 combina
   await section.getByRole('button', { name: 'Подтвердить ключом доступа' }).click();
   await expect(page.getByTestId('email-change-pending')).toContainText(newEmail);
   const first = await mailLinks(1);
-  expect((await trpcResult(await trpcQuery(page.request, 'auth.getProfile', undefined))).email).toBe(oldEmail);
+  expect((await trpcResult(await browserAccountQuery(page, 'auth.getProfile', undefined))).email).toBe(oldEmail);
   // Resending requires a new actual browser assertion, and replaces the token.
   await section.getByRole('button', { name: 'Отправить письмо повторно' }).click();
   const second = await mailLinks(2);
   expect(second).not.toBe(first);
   expect(
-    (await page.request.post(api + 'complete', { data: { token: new URL(first).hash.split('=')[1] } })).status(),
+    (
+      await browserAccountRequest(page, api + 'complete', 'POST', { token: new URL(first).hash.split('=')[1] })
+    ).status(),
   ).toBe(403);
   // A mail scanner or an authenticated GET cannot consume a confirmation.
   expect((await page.request.get(new URL(second).origin + '/settings')).ok()).toBe(true);
   expect((await page.request.get(api + 'complete')).status()).toBe(405);
-  expect((await trpcResult(await trpcQuery(page.request, 'auth.getProfile', undefined))).email).toBe(oldEmail);
+  expect((await trpcResult(await browserAccountQuery(page, 'auth.getProfile', undefined))).email).toBe(oldEmail);
   const stale = await browser.newContext({ storageState: await page.context().storageState() });
   try {
     await page.goto(second, { waitUntil: 'networkidle' });
     await expect(page.getByTestId('email-change-confirm')).toBeVisible();
     expect(new URL(page.url()).hash).toBe('');
-    expect((await trpcResult(await trpcQuery(page.request, 'auth.getProfile', undefined))).email).toBe(oldEmail);
+    expect((await trpcResult(await browserAccountQuery(page, 'auth.getProfile', undefined))).email).toBe(oldEmail);
     await page.getByTestId('email-change-confirm').click();
     await expect(page.getByTestId('email-change-completed')).toBeVisible();
     expect(
@@ -2884,15 +2914,17 @@ test('TASK-BILLOK-012 real Passkey email change and mobile profile in 32 combina
     await loginWithPasskey(page);
     await page.goto('/settings', { waitUntil: 'networkidle' });
     await expect(page.locator('#email')).toHaveValue(newEmail);
-    const current = await trpcResult(await trpcQuery(page.request, 'auth.getProfile', undefined));
+    const current = await trpcResult(await browserAccountQuery(page, 'auth.getProfile', undefined));
     expect(current).toMatchObject({ ...previous, email: newEmail });
-    const keysAfter = await trpcResult(await trpcQuery(page.request, 'auth.listPasskeys', undefined));
+    const keysAfter = await trpcResult(await browserAccountQuery(page, 'auth.listPasskeys', undefined));
     expect(keysAfter.activeCount).toBe(1);
     expect(keysAfter.credentials.map((key: { id: string }) => key.id)).toEqual(
       keysBefore.credentials.map((key: { id: string }) => key.id),
     );
     expect(
-      (await page.request.post(api + 'complete', { data: { token: new URL(second).hash.split('=')[1] } })).status(),
+      (
+        await browserAccountRequest(page, api + 'complete', 'POST', { token: new URL(second).hash.split('=')[1] })
+      ).status(),
     ).toBe(403);
 
     // Recovery must now resolve the new address, never the former address.
@@ -2919,7 +2951,7 @@ test('TASK-BILLOK-012 real Passkey email change and mobile profile in 32 combina
       await recovered.getByTestId('create-recovered-passkey').click();
       await expect(recovered.getByRole('status')).toContainText('Новый Passkey создан', { timeout: 30_000 });
       await loginWithPasskey(recovered);
-      const recoveredProfile = await trpcResult(await trpcQuery(recovered.request, 'auth.getProfile', undefined));
+      const recoveredProfile = await trpcResult(await browserAccountQuery(recovered, 'auth.getProfile', undefined));
       expect(recoveredProfile).toMatchObject({ ...previous, email: newEmail });
     } finally {
       await recovery.close();
@@ -2940,17 +2972,19 @@ test('TASK-BILLOK-013: раздел обновлений доступен тол
   await expect(page.getByTestId('owner-updates-page')).toBeVisible();
   await expect(page.getByTestId('upstream-crypto-keys')).toContainText('Криптографические службы пока не подключены.');
   const status = page.getByTestId('upstream-snapshot-status');
-  const actualReleases = await trpcResult(await trpcQuery(page.request, 'admin.upstream.releases', undefined));
+  const actualReleases = await trpcResult(await browserAccountQuery(page, 'admin.upstream.releases', undefined));
   expect(actualReleases.snapshotStatus).toBe('not_configured');
   await expect(status).toHaveText('Канал сборщика не подключён.');
 
-  expect(await trpcResult(await trpcQuery(page.request, 'admin.upstream.keys', undefined))).toMatchObject({
+  expect(await trpcResult(await browserAccountQuery(page, 'admin.upstream.keys', undefined))).toMatchObject({
     enabled: false,
     server: null,
     keys: [],
   });
-  expect((await trpcMutation(page.request, 'admin.upstream.prepareExport', { releaseId: 'initial' })).ok()).toBe(false);
-  expect((await trpcMutation(page.request, 'admin.upstream.prepareKey', { armor: 'YWJj' })).ok()).toBe(false);
+  expect((await browserAccountMutation(page, 'admin.upstream.prepareExport', { releaseId: 'initial' })).ok()).toBe(
+    false,
+  );
+  expect((await browserAccountMutation(page, 'admin.upstream.prepareKey', { armor: 'YWJj' })).ok()).toBe(false);
   const historical = page.getByRole('button', { name: 'Первичный исторический выпуск' });
   await expect(historical).toBeVisible({ timeout: 90000 });
   await historical.click();
@@ -2960,7 +2994,7 @@ test('TASK-BILLOK-013: раздел обновлений доступен тол
   ).toBeVisible();
   await expect(page.locator('input[type="file"]')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Выгрузить решения (.gpg)', exact: true })).toBeDisabled();
-  expect((await trpcQuery(page.request, 'admin.upstream.export', { releaseId: 'initial' })).status()).toBe(404);
+  expect((await browserAccountQuery(page, 'admin.upstream.export', { releaseId: 'initial' })).status()).toBe(404);
   let shownStatus: 'not_configured' | 'waiting' | 'ok' | 'error' = 'not_configured';
   const display = {
     not_configured: 'Канал сборщика не подключён.',
@@ -2989,7 +3023,7 @@ test('TASK-BILLOK-013: раздел обновлений доступен тол
     }
     await route.fulfill({ response, json });
   };
-  await page.route('**/api/trpc/**', routeReleases);
+  await page.context().route('**/api/trpc/**', routeReleases);
   for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
     await page.setViewportSize({ width, height: 300 });
     await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
@@ -3008,15 +3042,15 @@ test('TASK-BILLOK-013: раздел обновлений доступен тол
       await auditMobileViewport(page, width, 'Статус сборщика: ' + variant);
     }
   }
-  await page.unroute('**/api/trpc/**', routeReleases);
+  await page.context().unroute('**/api/trpc/**', routeReleases);
   await page.context().clearCookies();
   await signInAsSeedAdmin(page);
   await page.goto('/admin/updates', { waitUntil: 'domcontentloaded' });
   await expect(page.getByTestId('owner-updates-page')).toHaveCount(0);
-  expect((await trpcQuery(page.request, 'admin.upstream.keys', undefined)).ok()).toBe(false);
+  expect((await browserAccountQuery(page, 'admin.upstream.keys', undefined)).ok()).toBe(false);
   await expect(page.getByText('/var/lib/billok-import/incoming/', { exact: true })).toHaveCount(0);
-  expect((await trpcQuery(page.request, 'admin.upstream.inbox', undefined)).ok()).toBe(false);
-  expect((await trpcQuery(page.request, 'admin.upstream.releases', undefined)).ok()).toBe(false);
+  expect((await browserAccountQuery(page, 'admin.upstream.inbox', undefined)).ok()).toBe(false);
+  expect((await browserAccountQuery(page, 'admin.upstream.releases', undefined)).ok()).toBe(false);
 });
 
 // Genuine authorized voting against a separate disposable QA release.
@@ -3027,7 +3061,7 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
   test.setTimeout(180_000);
   await signInAsOwnerAdmin(page);
   const releaseId = '2000-01-01';
-  const actual = await trpcResult(await trpcQuery(page.request, 'admin.upstream.release', { releaseId }));
+  const actual = await trpcResult(await browserAccountQuery(page, 'admin.upstream.release', { releaseId }));
   expect(actual.cards).toHaveLength(1);
   const first = actual.cards[0];
   const baseRevision = first.decision.revision as number;
@@ -3065,7 +3099,7 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
       },
     });
   });
-  await page.route('**/api/trpc/**', async (route) => {
+  await page.context().route('**/api/trpc/**', async (route) => {
     const url = new URL(route.request().url());
     const procedures = url.pathname.split('/api/trpc/')[1]?.split(',') ?? [];
     const get = route.request().method() === 'GET';
@@ -3178,7 +3212,7 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
     .map((c) => c.value)
     .join('');
   expect(beforeRefresh.length).toBeGreaterThan(0);
-  const refreshResponse = await page.request.get('/api/auth/session');
+  const refreshResponse = await browserAccountRequest(page, '/api/auth/session');
   expect(refreshResponse.ok()).toBe(true);
   const afterRefresh = (await page.context().cookies())
     .filter((c) => /authjs\.session-token/u.test(c.name))
@@ -3261,12 +3295,12 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
     await expect(card.getByTestId('upstream-saved-comment')).toHaveText(comment);
     await expect
       .poll(async () => {
-        const current = await trpcResult(await trpcQuery(page.request, 'admin.upstream.release', { releaseId }));
+        const current = await trpcResult(await browserAccountQuery(page, 'admin.upstream.release', { releaseId }));
         latestDecision = current.cards[0].decision;
         return latestDecision;
       })
       .toMatchObject({ decision: vote, comment, revision: baseRevision + i + 1 });
-    const historyResponse = await trpcResult(await trpcQuery(page.request, 'admin.upstream.history', { cardId }));
+    const historyResponse = await trpcResult(await browserAccountQuery(page, 'admin.upstream.history', { cardId }));
     expect(historyResponse.items[0]).toMatchObject({ revision: committedRevision, value: vote, comment });
     const historyButton = card.getByRole('button', { name: 'История решений' });
     await expect(historyButton).toHaveAttribute('aria-expanded', 'false');
@@ -3316,7 +3350,7 @@ test('TASK-BILLOK-013: голосование и экраны защищённо
     await expect(exportButton).toBeEnabled();
   }
   expect({ previews, exports, cancels }).toEqual({ previews: 8, exports: 8, cancels: 16 });
-  const history = await trpcResult(await trpcQuery(page.request, 'admin.upstream.history', { cardId }));
+  const history = await trpcResult(await browserAccountQuery(page, 'admin.upstream.history', { cardId }));
   expect(history.items.slice(0, 8).map((item: { revision: number }) => item.revision)).toEqual(
     Array.from({ length: 8 }, (_, i) => baseRevision + 8 - i),
   );
@@ -3328,7 +3362,7 @@ test('TASK-BILLOK-017: пять рекомендаций, фильтры, кон
   test.setTimeout(180_000);
   await signInAsOwnerAdmin(page);
   const releaseId = '2000-01-01';
-  const base = await trpcResult(await trpcQuery(page.request, 'admin.upstream.release', { releaseId }));
+  const base = await trpcResult(await browserAccountQuery(page, 'admin.upstream.release', { releaseId }));
   expect(base.cards).toHaveLength(1);
   const categories = ['recommend_adopt', 'candidate', 'analyze', 'excluded', 'implemented'] as const;
   const labels = [
@@ -3361,7 +3395,7 @@ test('TASK-BILLOK-017: пять рекомендаций, фильтры, кон
     },
   }));
   await page.addInitScript(() => localStorage.setItem('theme', 'system'));
-  await page.route('**/api/trpc/**', async (route) => {
+  await page.context().route('**/api/trpc/**', async (route) => {
     const names = new URL(route.request().url()).pathname.split('/api/trpc/')[1]?.split(',') ?? [];
     if (route.request().method() !== 'GET' || !names.includes('admin.upstream.release')) return route.continue();
     const response = await route.fetch();
@@ -3472,7 +3506,7 @@ test('TASK-BILLOK-019: V2 частичный объём, история внед
   test.setTimeout(180_000);
   await signInAsOwnerAdmin(page);
   const releaseId = '2000-01-01';
-  const base = await trpcResult(await trpcQuery(page.request, 'admin.upstream.release', { releaseId }));
+  const base = await trpcResult(await browserAccountQuery(page, 'admin.upstream.release', { releaseId }));
   expect(base.cards).toHaveLength(1);
   const first = base.cards[0];
   const unitId = '1'.repeat(64),
@@ -3586,7 +3620,7 @@ test('TASK-BILLOK-019: V2 частичный объём, история внед
     targetId = 'e'.repeat(64);
   let prepares = 0,
     cancels = 0;
-  await page.route('**/api/trpc/**', async (route) => {
+  await page.context().route('**/api/trpc/**', async (route) => {
     const url = new URL(route.request().url()),
       names = url.pathname.split('/api/trpc/')[1]?.split(',') ?? [];
     if (

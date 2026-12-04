@@ -19,6 +19,56 @@ model Session {
   @@index([userId])
 }
 
+// TASK-BILLOK-021: server-owned logical sessions, separate from JWT bytes,
+// personal link secrets and OpenPGP keys. A row is not a bearer credential.
+enum BrowserSessionKind {
+  ACCOUNT
+  GUEST
+}
+
+model BrowserSession {
+  id                  String @id @default(uuid()) @db.Uuid
+  kind                BrowserSessionKind
+  userId              String?
+  guestSplitId        String?
+  personId            String? @db.Uuid
+  userSecurityVersion Int?
+  keyThumbprint       String @db.VarChar(64)
+  keyX                String @db.VarChar(43)
+  keyY                String @db.VarChar(43)
+  createdAt           DateTime @default(now())
+  expiresAt           DateTime
+  revokedAt           DateTime?
+  lastSeenAt          DateTime?
+
+  user       User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+  guestSplit GuestSplit? @relation(fields: [guestSplitId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([guestSplitId, personId, revokedAt])
+  @@index([expiresAt])
+}
+
+// One consumed proof per browser key and nonce, across processes.
+model BrowserRequestProof {
+  keyThumbprint String @db.VarChar(64)
+  proofId       String @db.Uuid
+  expiresAt     DateTime
+
+  @@id([keyThumbprint, proofId])
+  @@index([expiresAt])
+}
+
+// Inserted only by the explicit atomic cutover after data invariants pass.
+model SessionSecurityCutover {
+  id              Int @id
+  protocolVersion Int
+  migrationId     String @unique @db.Uuid
+  migratedAt      DateTime @default(now())
+  auditCounts     Json
+  invariantHash   String @db.VarChar(64)
+}
+
 // BillOK WebAuthn foundations. Public keys are never password substitutes
 // that can be used without a signed, verified assertion.
 model PasskeyCredential {
@@ -92,6 +142,7 @@ model PasskeyLoginTicket {
   id         String    @id @default(cuid())
   tokenHash  String    @unique @db.VarChar(64)
   userId     String
+  browserKeyThumbprint String? @db.VarChar(64)
   expiresAt  DateTime
   consumedAt DateTime?
   createdAt  DateTime  @default(now())
@@ -105,6 +156,7 @@ model WebAuthnChallenge {
   id            String                   @id @default(cuid())
   challengeHash String                   @unique @db.VarChar(64)
   bindingHash   String                   @db.VarChar(64)
+  browserKeyThumbprint String? @db.VarChar(64)
   purpose       WebAuthnChallengePurpose
   userId        String?
   // Bind owner signed revocation to one selected credential row.
@@ -249,6 +301,7 @@ model User {
   sessions        Session[]
   passkeyCredentials PasskeyCredential[]
   passkeyLoginTickets PasskeyLoginTicket[]
+  browserSessions BrowserSession[]
   ownerPasskeyActionProofs OwnerPasskeyActionProof[]
   ownerBootstrap OwnerBootstrap?
   webAuthnChallenges WebAuthnChallenge[]
@@ -650,6 +703,7 @@ model GuestSplit {
   userId           String?
   createdBy   User?    @relation("GuestSplits", fields: [userId], references: [id], onDelete: SetNull)
   presence    GuestPresence[]
+  browserSessions BrowserSession[]
   expiresAt   DateTime
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt

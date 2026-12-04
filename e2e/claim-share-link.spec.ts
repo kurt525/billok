@@ -1,15 +1,10 @@
+import { browserAccountMutation } from './browser-account-api';
 import { expect, test, type Page } from '@playwright/test';
-import { authedPasskeyContext } from './passkey-auth';
-import { trpcMutation } from './helpers';
+import { loginWithQaZeroCounter } from './passkey-auth';
 
-// The same real signed CI Passkey session as the mandatory mobile acceptance suite.
+// The same real signed CI Passkey ceremony as the mobile acceptance suite.
 async function signIn(page: Page) {
-  const api = await authedPasskeyContext('bob@qa.billok.ru');
-  try {
-    await page.context().addCookies((await api.storageState()).cookies);
-  } finally {
-    await api.dispose();
-  }
+  await loginWithQaZeroCounter(page, 'bob@qa.billok.ru');
 }
 
 async function startUnifiedReceipt(page: Page, initialGuests: number, payerGuestSlot: number) {
@@ -102,17 +97,17 @@ test('TASK-BILLOK-002: creator retains account-owned place without localStorage'
 
 test('9.3: sharing a manual group receipt joins the signed-in group member', async ({ page }) => {
   await signIn(page);
-  const group = await trpcMutation(page.request, 'groups.create', { name: 'Group Share ' + Date.now() });
+  const group = await browserAccountMutation(page, 'groups.create', { name: 'Group Share ' + Date.now() });
   const groupBody = await group.json();
   expect(group.ok(), JSON.stringify(groupBody)).toBe(true);
   const groupId = groupBody.result?.data?.json?.id as string;
   expect(groupId).toBeTruthy();
-  const created = await trpcMutation(page.request, 'receipts.createManual', { groupId });
+  const created = await browserAccountMutation(page, 'receipts.createManual', { groupId });
   const receiptBody = await created.json();
   expect(created.ok(), JSON.stringify(receiptBody)).toBe(true);
   const receiptId = receiptBody.result?.data?.json?.receiptId as string;
   expect(receiptId).toBeTruthy();
-  const added = await trpcMutation(page.request, 'receipts.addItem', {
+  const added = await browserAccountMutation(page, 'receipts.addItem', {
     receiptId,
     name: 'Суп',
     quantity: 1,

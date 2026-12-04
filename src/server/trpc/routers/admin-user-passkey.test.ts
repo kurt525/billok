@@ -11,7 +11,7 @@ const { confirm, fingerprint, changeSuspension, requireOwner, events } = vi.hois
 vi.mock('@/server/lib/owner-access', () => ({ requireOwner }));
 vi.mock('@/server/lib/owner-passkey-action-approval', () => ({
   consumeOwnerPasskeyActionProof: confirm,
-  ownerSessionFingerprint: fingerprint,
+  verifiedOwnerApproval: fingerprint,
 }));
 vi.mock('@/server/lib/owner-user-admin', () => ({
   listOwnerRegisteredUsers: vi.fn(),
@@ -82,7 +82,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   events.length = 0;
   requireOwner.mockResolvedValue(undefined);
-  fingerprint.mockReturnValue('a'.repeat(64));
+  fingerprint.mockReturnValue({
+    sessionHash: 'a'.repeat(64),
+    account: { id: '11111111-1111-4111-8111-111111111111', userId: 'owner', version: 2, keyThumbprint: 'a'.repeat(64) },
+  });
   changeSuspension.mockImplementation(async (input: { userId: string; suspend: boolean }) => ({
     suspended: input.suspend,
     userId: input.userId,

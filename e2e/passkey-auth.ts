@@ -4,11 +4,17 @@
  * The Playwright UI uses Chromium's CTAP2 virtual authenticator. API contexts
  * sign an assertion over a real, browser-bound server challenge.
  */
-import { createHash, createPrivateKey, sign } from 'node:crypto';
+import { createHash, createPrivateKey, randomUUID, sign } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readFileSync } from 'node:fs';
-import { expect, request, test, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 
-import { ACTUAL_RECEIPTS_PASSKEY_RESERVE } from './qa-passkey-reserve';
+import { newQaProofContext, qaAccountSelector } from './browser-proof-api';
+import {
+  ACTUAL_RECEIPTS_PASSKEY_RESERVE,
+  RECEIPT_TITLE_PASSKEY_RESERVE,
+  GROUP_ALLOCATION_PASSKEY_RESERVE,
+  EXTRA_MOBILE_PASSKEY_RESERVE,
+} from './qa-passkey-reserve';
 
 type Entry = { id: string; privateKey: string; rowId?: string };
 type UserFixture = { userHandle: string; credentials: Entry[] };
@@ -96,15 +102,22 @@ export async function installSeedPasskey(page: Page, email: string) {
     { spec: 'billok-mobile-wide.spec.ts', from: 0.9, to: 0.95 },
     { spec: 'billok-passkey-smoke.spec.ts', from: 0.95, to: 1 },
   ] as const;
-  const actualReceiptsSpec = 'billok-mobile-actual-receipts.spec.ts';
-  const actualReceipts = info.file.endsWith('/' + actualReceiptsSpec);
+  const reserves = [
+    { spec: 'billok-mobile-actual-receipts.spec.ts', count: ACTUAL_RECEIPTS_PASSKEY_RESERVE },
+    { spec: 'billok-mobile-receipt-title.spec.ts', count: RECEIPT_TITLE_PASSKEY_RESERVE },
+    { spec: 'billok-mobile-author-group-allocations.spec.ts', count: GROUP_ALLOCATION_PASSKEY_RESERVE },
+  ];
+  const reserved = reserves.findIndex(({ spec }) => info.file.endsWith('/' + spec));
   const allocation = allocations.find(({ spec }) => info.file.endsWith('/' + spec));
-  if (!actualReceipts && !allocation) throw new Error('Unallocated disposable Passkey test file: ' + info.file);
-  const usable = user.credentials.length - 1 - ACTUAL_RECEIPTS_PASSKEY_RESERVE;
+  if (reserved < 0 && !allocation) throw new Error('Unallocated disposable Passkey test file: ' + info.file);
+  const usable = user.credentials.length - 1 - EXTRA_MOBILE_PASSKEY_RESERVE;
   if (usable <= 0) throw new Error('Disposable browser Passkey reserve missing for ' + email);
-  const spec = actualReceipts ? actualReceiptsSpec : allocation!.spec;
-  const rangeStart = actualReceipts ? 1 + usable : 1 + Math.floor(usable * allocation!.from);
-  const rangeEnd = actualReceipts ? user.credentials.length : 1 + Math.floor(usable * allocation!.to);
+  const spec = reserved >= 0 ? reserves[reserved]!.spec : allocation!.spec;
+  const rangeStart =
+    reserved >= 0
+      ? 1 + usable + reserves.slice(0, reserved).reduce((sum, range) => sum + range.count, 0)
+      : 1 + Math.floor(usable * allocation!.from);
+  const rangeEnd = reserved >= 0 ? rangeStart + reserves[reserved]!.count : 1 + Math.floor(usable * allocation!.to);
   const offset = Number.parseInt(process.env.BILLOK_QA_PASSKEY_OFFSET || '0', 10);
   if (!Number.isInteger(offset) || offset < 0 || offset > 20) throw new Error('Invalid test credential offset');
   const leases = '/tmp/billok-qa-passkey-leases/' + spec + '/' + email.split('@', 1)[0];
@@ -195,9 +208,81 @@ export function signedQaAssertion(input: {
   };
 }
 
+/**
+ * Zero-counter authenticator fixture for non-destructive owner UI scenarios.
+ * Only the authenticator assertion is simulated; the real login UI generates
+ * and binds its own non-extractable browser key, performs enrollment, verifies
+ * the actual signed server challenge and creates its own Auth.js session.
+ * The owner has exactly three credentials, shared with destructive lifecycle
+ * tests, so these checks must run before any fixture credential is revoked.
+ */
+export async function loginWithQaZeroCounter(page: Page, email: string, credentialIndex = 0) {
+  const origin = new URL(BASE);
+  if (origin.protocol !== 'http:' || !['localhost', '127.0.0.1'].includes(origin.hostname) || !origin.port)
+    throw Error('Disposable loopback QA origin required');
+  await page.bringToFront();
+  await page.goto('/login', { waitUntil: 'domcontentloaded' });
+  const bindingName = '__billokQaZeroCounterAssertion_' + randomUUID().replaceAll('-', '');
+  await page.exposeFunction(bindingName, (challenge: string, rpId: string) => {
+    if (new URL(page.url()).origin !== origin.origin || rpId !== 'localhost')
+      throw Error('Unexpected QA authenticator origin');
+    return signedQaAssertion({ email, credentialIndex, challenge, rpId, origin: origin.origin });
+  });
+  await page.evaluate((bindingName) => {
+    const original = navigator.credentials.get.bind(navigator.credentials);
+    const decode = (value: string) =>
+      Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)).buffer;
+    const encode = (value: BufferSource) => {
+      const bytes =
+        value instanceof ArrayBuffer
+          ? new Uint8Array(value)
+          : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      return btoa(String.fromCharCode(...bytes))
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=/g, '');
+    };
+    const fixture = window as unknown as Record<
+      string,
+      (challenge: string, rpId: string) => Promise<ReturnType<typeof signedQaAssertion>>
+    >;
+    navigator.credentials.get = async (options) => {
+      if (!options?.publicKey) return original(options);
+      if (location.pathname !== '/login' || !['localhost', '127.0.0.1'].includes(location.hostname))
+        throw Error('Disposable QA login only');
+      navigator.credentials.get = original;
+      const result = await fixture[bindingName]!(
+        encode(options.publicKey.challenge),
+        options.publicKey.rpId ?? location.hostname,
+      );
+      return {
+        id: result.id,
+        rawId: decode(result.rawId),
+        type: result.type,
+        response: {
+          clientDataJSON: decode(result.response.clientDataJSON),
+          authenticatorData: decode(result.response.authenticatorData),
+          signature: decode(result.response.signature),
+          userHandle: decode(result.response.userHandle),
+        },
+        authenticatorAttachment: result.authenticatorAttachment,
+        getClientExtensionResults: () => ({}),
+        toJSON: () => result,
+      } as PublicKeyCredential;
+    };
+  }, bindingName);
+  await page.getByTestId('passkey-login').click();
+  await expect(page).toHaveURL(/\/dashboard(?:\?.*)?$/, { timeout: 20_000 });
+  const result = await page.evaluate(async () => {
+    const response = await fetch('/api/auth/session', { cache: 'no-store', credentials: 'same-origin' });
+    return { status: response.status, email: (await response.json())?.user?.email };
+  });
+  expect(result).toEqual({ status: 200, email });
+}
+
 export async function authedPasskeyContext(email: string, credentialIndex = 0) {
   fixture(email);
-  const ctx = await request.newContext({ baseURL: BASE });
+  const ctx = await newQaProofContext();
   try {
     const start = await ctx.post('/api/webauthn/authentication/start', { data: {} });
     if (!start.ok()) throw new Error('WebAuthn start denied: ' + start.status());
@@ -218,9 +303,13 @@ export async function authedPasskeyContext(email: string, credentialIndex = 0) {
     const { csrfToken } = (await csrf.json()) as { csrfToken: string };
     const result = await ctx.post('/api/auth/callback/passkey', {
       form: { csrfToken, ticket: loginTicket, callbackUrl: BASE + '/dashboard' },
+      headers: { 'X-Auth-Return-Redirect': '1' },
       maxRedirects: 0,
     });
     if (result.status() >= 400) throw new Error('Auth.js passkey session rejected: ' + result.status());
+    if (!qaAccountSelector(ctx)) throw Error('Auth.js did not issue a logical QA session');
+    const confirmed = await ctx.get('/api/auth/session');
+    if (!confirmed.ok() || (await confirmed.json())?.user?.email !== email) throw Error('QA login not confirmed');
     return ctx;
   } catch (error) {
     await ctx.dispose();

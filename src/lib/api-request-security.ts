@@ -18,7 +18,7 @@ export function trustedApiMutation(
   trustedOrigin: string,
 ): boolean {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) return true;
-  if (!/^\/api\/(?:admin|webauthn|trpc)(?:\/|$)/u.test(request.pathname)) return true;
+  if (!/^\/api\/(?:admin|webauthn|trpc|guest)(?:\/|$)/u.test(request.pathname)) return true;
   // Auth.js already enforces its own anti-CSRF tokens for login/logout.
   if (request.pathname.startsWith('/api/auth/')) return true;
 

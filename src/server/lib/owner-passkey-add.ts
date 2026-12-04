@@ -1,3 +1,5 @@
+import { lockOwnerApprovalSession } from './owner-approval-session';
+import type { AccountSessionAuthority } from './account-session-binding';
 import { createHash } from 'node:crypto';
 import { generateRegistrationOptions, verifyRegistrationResponse } from '@simplewebauthn/server';
 import type { RegistrationResponseJSON } from '@simplewebauthn/server';
@@ -40,6 +42,7 @@ export async function beginAdditionalOwnerPasskey(input: {
   db: PrismaClient;
   userId: string;
   sessionHash: string;
+  account: AccountSessionAuthority;
   bindingSecret: string;
   approvalToken: unknown;
   env?: Env;
@@ -48,93 +51,98 @@ export async function beginAdditionalOwnerPasskey(input: {
   if (!input.userId || !HASH.test(input.sessionHash)) throw new AppError('FORBIDDEN');
   const tokenHash = requireToken(input.approvalToken);
   const bindingHash = hashWebAuthnBinding(input.bindingSecret);
-  const now = input.now ?? new Date();
-  const proof = await input.db.ownerPasskeyActionProof.findUnique({
-    where: { tokenHash },
-  });
-  if (
-    !proof ||
-    proof.userId !== input.userId ||
-    proof.action !== 'ADD' ||
-    proof.targetCredentialRowId !== null ||
-    proof.consumedAt ||
-    proof.expiresAt <= now ||
-    proof.sessionBindingHash !== input.sessionHash
-  ) {
-    throw new AppError('FORBIDDEN');
-  }
-  const [owner, user, keys] = await Promise.all([
-    input.db.ownerBootstrap.findUnique({ where: { id: 1 }, select: { userId: true, completedAt: true } }),
-    input.db.user.findUnique({
-      where: { id: input.userId },
-      select: {
-        id: true,
-        email: true,
-        name: true,
-        webAuthnUserHandle: true,
-        emailVerified: true,
-        suspendedAt: true,
-        isPlaceholder: true,
-        sessionSecurityVersion: true,
+  return input.db.$transaction(async (tx) => {
+    await lockOwnerApprovalSession(tx, input, false);
+    await tx.$queryRawUnsafe('SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE');
+    const now = input.now ?? new Date();
+    const proof = await tx.ownerPasskeyActionProof.findUnique({
+      where: { tokenHash },
+    });
+    if (
+      !proof ||
+      proof.userId !== input.userId ||
+      proof.action !== 'ADD' ||
+      proof.targetCredentialRowId !== null ||
+      proof.consumedAt ||
+      proof.expiresAt <= now ||
+      proof.sessionBindingHash !== input.sessionHash
+    ) {
+      throw new AppError('FORBIDDEN');
+    }
+    const [owner, user, keys] = await Promise.all([
+      tx.ownerBootstrap.findUnique({ where: { id: 1 }, select: { userId: true, completedAt: true } }),
+      tx.user.findUnique({
+        where: { id: input.userId },
+        select: {
+          id: true,
+          email: true,
+          name: true,
+          webAuthnUserHandle: true,
+          emailVerified: true,
+          suspendedAt: true,
+          isPlaceholder: true,
+          sessionSecurityVersion: true,
+        },
+      }),
+      tx.passkeyCredential.findMany({
+        where: { userId: input.userId, revokedAt: null },
+        select: { id: true, credentialId: true, transports: true },
+        take: 4,
+      }),
+    ]);
+    if (
+      !owner?.completedAt ||
+      owner.userId !== input.userId ||
+      !user?.emailVerified ||
+      !isAllowedRegistrationEmailDomain(user.email) ||
+      user.suspendedAt ||
+      user.isPlaceholder ||
+      !user.webAuthnUserHandle ||
+      user.sessionSecurityVersion !== proof.sessionSecurityVersion ||
+      keys.length < 1 ||
+      keys.length >= 3 ||
+      !keys.some((key) => key.id === proof.signerCredentialRowId)
+    ) {
+      throw new AppError('FORBIDDEN');
+    }
+    const rp = readBillokWebAuthnRelyingParty(input.env ?? process.env);
+    const options = await generateRegistrationOptions({
+      rpName: rp.rpName,
+      rpID: rp.rpId,
+      userID: new Uint8Array(Buffer.from(user.webAuthnUserHandle, 'base64url')),
+      userName: user.email,
+      userDisplayName: user.name ?? user.email,
+      attestationType: WEBAUTHN_PASSKEY_POLICY.attestationType,
+      authenticatorSelection: {
+        residentKey: WEBAUTHN_PASSKEY_POLICY.residentKey,
+        userVerification: WEBAUTHN_PASSKEY_POLICY.userVerification,
       },
-    }),
-    input.db.passkeyCredential.findMany({
-      where: { userId: input.userId, revokedAt: null },
-      select: { id: true, credentialId: true, transports: true },
-      take: 4,
-    }),
-  ]);
-  if (
-    !owner?.completedAt ||
-    owner.userId !== input.userId ||
-    !user?.emailVerified ||
-    !isAllowedRegistrationEmailDomain(user.email) ||
-    user.suspendedAt ||
-    user.isPlaceholder ||
-    !user.webAuthnUserHandle ||
-    user.sessionSecurityVersion !== proof.sessionSecurityVersion ||
-    keys.length < 1 ||
-    keys.length >= 3 ||
-    !keys.some((key) => key.id === proof.signerCredentialRowId)
-  ) {
-    throw new AppError('FORBIDDEN');
-  }
-  const rp = readBillokWebAuthnRelyingParty(input.env ?? process.env);
-  const options = await generateRegistrationOptions({
-    rpName: rp.rpName,
-    rpID: rp.rpId,
-    userID: new Uint8Array(Buffer.from(user.webAuthnUserHandle, 'base64url')),
-    userName: user.email,
-    userDisplayName: user.name ?? user.email,
-    attestationType: WEBAUTHN_PASSKEY_POLICY.attestationType,
-    authenticatorSelection: {
-      residentKey: WEBAUTHN_PASSKEY_POLICY.residentKey,
-      userVerification: WEBAUTHN_PASSKEY_POLICY.userVerification,
-    },
-    excludeCredentials: keys.map((key) => ({
-      id: key.credentialId,
-      transports: key.transports as ('usb' | 'nfc' | 'ble' | 'internal' | 'hybrid')[],
-    })),
-    timeout: WEBAUTHN_CHALLENGE_TTL_MS,
+      excludeCredentials: keys.map((key) => ({
+        id: key.credentialId,
+        transports: key.transports as ('usb' | 'nfc' | 'ble' | 'internal' | 'hybrid')[],
+      })),
+      timeout: WEBAUTHN_CHALLENGE_TTL_MS,
+    });
+    await tx.webAuthnChallenge.create({
+      data: {
+        userId: input.userId,
+        purpose: 'ADD_KEY',
+        challengeHash: digest(options.challenge),
+        bindingHash,
+        sessionBindingHash: input.sessionHash,
+        approvalProofTokenHash: tokenHash,
+        expiresAt: new Date(now.getTime() + WEBAUTHN_CHALLENGE_TTL_MS),
+      },
+    });
+    return options;
   });
-  await input.db.webAuthnChallenge.create({
-    data: {
-      userId: input.userId,
-      purpose: 'ADD_KEY',
-      challengeHash: digest(options.challenge),
-      bindingHash,
-      sessionBindingHash: input.sessionHash,
-      approvalProofTokenHash: tokenHash,
-      expiresAt: new Date(now.getTime() + WEBAUTHN_CHALLENGE_TTL_MS),
-    },
-  });
-  return options;
 }
 
 export async function finishAdditionalOwnerPasskey(input: {
   db: PrismaClient;
   userId: string;
   sessionHash: string;
+  account: AccountSessionAuthority;
   bindingSecret: string;
   approvalToken: unknown;
   response: RegistrationResponseJSON;
@@ -200,9 +208,12 @@ export async function finishAdditionalOwnerPasskey(input: {
         capacity.activeCount < 1
       )
         throw new AppError('FORBIDDEN');
+      await lockOwnerApprovalSession(tx, input, false);
+      const now = input.now ?? new Date();
       await consumeOwnerPasskeyActionProof(tx, {
         userId: input.userId,
         sessionHash: input.sessionHash,
+        account: input.account,
         action: 'ADD',
         approvalToken: input.approvalToken,
         targetId: null,

@@ -79,8 +79,11 @@ class ObsoleteReceiptMediaCleanupTests(unittest.TestCase):
                     "createdAt", "updatedAt"):
             self.assertIn(key + ": true", select)
         for security in ("consumeOwnerPasskeyActionProof", "requireOwner",
-                         "ownerSessionFingerprint", "recordOwnerSecurityEvent"):
+                         "verifiedOwnerApproval", "verifiedAccountSession", "recordOwnerSecurityEvent"):
             self.assertIn(security, code)
+        approval = source("src/server/lib/owner-passkey-action-approval.ts")
+        self.assertIn("verifiedAccountBinding(db, request, 'billok:owner-approval:v2')", approval)
+        self.assertIn("account,", code)
         self.assertIn("tx.receiptItem.findMany()", code)
         self.assertIn("Cache-Control': 'no-store, private'", code)
 

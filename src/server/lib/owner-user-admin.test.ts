@@ -8,6 +8,12 @@ vi.mock('./owner-passkey-action-approval', () => ({
   consumeOwnerPasskeyActionProof: vi.fn().mockResolvedValue(undefined),
 }));
 
+const account = {
+  id: '11111111-1111-4111-8111-111111111111',
+  userId: 'owner-id',
+  version: 2,
+  keyThumbprint: 'a'.repeat(64),
+};
 const now = new Date('2026-11-12T12:00:00Z');
 function fixture() {
   const bootstrap = { userId: 'owner-id', completedAt: now as Date | null };
@@ -71,6 +77,7 @@ function fixture() {
     passkeyLoginTicket: { deleteMany: vi.fn().mockResolvedValue({ count: 2 }) },
     webAuthnChallenge: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
     session: { deleteMany: vi.fn().mockResolvedValue({ count: 3 }) },
+    browserSession: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
     adminAuditLog: { create: vi.fn().mockResolvedValue({ id: 'audit' }) },
     $queryRawUnsafe: vi.fn().mockResolvedValue([{ id: 'member-id' }]),
     $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(db)),
@@ -87,6 +94,7 @@ const mutation = (db: DB, suspend: boolean, patch: Record<string, unknown> = {})
     suspend,
     now,
     sessionHash: 'a'.repeat(64),
+    account,
     approvalToken: 'b'.repeat(43),
     ...patch,
   });
@@ -263,6 +271,7 @@ describe('Issue 6.12.4.2: WebAuthn proof is mandatory and atomic for user suspen
         targetId: 'member-id',
         action: 'USER_SUSPEND',
         sessionHash: 'a'.repeat(64),
+        account,
         approvalToken: 'b'.repeat(43),
       }),
     );

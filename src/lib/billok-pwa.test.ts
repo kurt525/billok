@@ -28,13 +28,16 @@ describe('BillOK mobile PWA manifest', () => {
     expect(manifest.lang).toBe('ru-RU');
   });
 
-  it('offers an opt-in Push worker without intercepting receipt fetches or leaking credentials', () => {
+  it('preserves the existing opt-in Push worker with same-origin proof transport and no private response cache', () => {
     const worker = readFileSync(resolve(process.cwd(), 'public/billok-push-sw.js'), 'utf8');
     expect(worker).toContain("addEventListener('push'");
     expect(worker).toContain("addEventListener('notificationclick'");
     expect(worker).toContain('showNotification(');
     expect(worker).toContain('clients.openWindow');
-    expect(worker).not.toContain("addEventListener('fetch'");
+    expect(worker).toContain("addEventListener('fetch'");
+    expect(worker).toContain('url.origin !== self.location.origin');
+    expect(worker).toContain("cache: 'no-store'");
+    expect(worker).not.toMatch(/caches\.(?:open|match|put)|CacheStorage/u);
     expect(worker).not.toMatch(/personToken|payerSbpPhone|authorizationHeader/i);
   });
 

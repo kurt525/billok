@@ -24,14 +24,16 @@ describe('Issue #1 6.10.4: passwordless cutover must not leave a hidden sign-in 
     expect(providerImports).toEqual(['credentials']);
     expect(auth).toContain("id: 'passkey'");
     expect(auth).toContain('providers: [');
-    expect(auth).toMatch(/authorize:\s*\(credentials\)\s*=>\s*consumePasskeyLoginTicket\(/u);
+    expect(auth).toContain('const enrollment = currentBrowserEnrollment()');
+    expect(auth).toContain('if (!enrollment) return null');
+    expect(auth).toContain('await consumePasskeyLoginTicket(');
     expect(auth).not.toMatch(/(?:passwordHash|comparePassword|bcrypt|argon2|sha256Password)/iu);
     expect(auth).not.toMatch(/(?:google|oidc|nodemailer|email|github|keycloak|azure|facebook|apple)\s*\(/iu);
     expect(auth).not.toContain('PrismaAdapter');
     expect(auth).not.toContain('sendVerificationRequest');
     expect(auth).toMatch(/session:\s*\{\s*strategy:\s*['"]jwt['"]/u);
     const login = source('src/app/[locale]/(auth)/login/page.tsx');
-    expect(login).toContain("signIn('passkey'");
+    expect(login).toContain('signInWithBrowserProof(proof.loginTicket');
     expect(login).not.toContain('type="password"');
     expect(login).not.toMatch(/signIn\(['"](?:google|oidc|email|nodemailer|credentials)['"]/iu);
   });
@@ -62,9 +64,13 @@ describe('Issue #1 6.10.4: passwordless cutover must not leave a hidden sign-in 
       'src/app/[locale]/(auth)/login/page.tsx',
       'src/app/[locale]/(auth)/recover-passkey/page.tsx',
       'src/app/[locale]/(auth)/register/page.tsx',
+      'src/app/[locale]/(auth)/session-bootstrap/page.tsx',
       'src/app/[locale]/(auth)/setup-owner/page.tsx',
       'src/app/[locale]/(auth)/verify-email/page.tsx',
     ]);
+    const transportBootstrap = source('src/app/[locale]/(auth)/session-bootstrap/page.tsx');
+    expect(transportBootstrap).toContain("fetch('/api/auth/session'");
+    expect(transportBootstrap).not.toMatch(/signIn\(|loginTicket|callback\/passkey|passkeyLoginTicket/u);
     const directAuthRoutes = filesBelow('src/app/api/auth').filter((file) => file.endsWith('/route.ts'));
     expect(directAuthRoutes).toEqual(['src/app/api/auth/[...nextauth]/route.ts']);
     const loginConfig = source('src/server/trpc/routers/auth.ts');

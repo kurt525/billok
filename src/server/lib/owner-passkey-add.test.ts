@@ -11,6 +11,13 @@ vi.mock('@simplewebauthn/server', () => ({
   verifyRegistrationResponse: vi.fn(),
 }));
 
+vi.mock('./owner-approval-session', () => ({ lockOwnerApprovalSession: vi.fn().mockResolvedValue(undefined) }));
+const account = {
+  id: '11111111-1111-4111-8111-111111111111',
+  userId: 'owner-id',
+  version: 2,
+  keyThumbprint: 'a'.repeat(64),
+};
 const now = new Date('2026-11-12T12:00:00Z');
 const secret = 'b'.repeat(43);
 const approvalToken = 'a'.repeat(43);
@@ -115,6 +122,7 @@ function begin(db: ReturnType<typeof fixture>['db'], overrides: Record<string, u
     userId: 'owner-id',
     bindingSecret: secret,
     sessionHash,
+    account,
     approvalToken,
     now,
     env,
@@ -127,6 +135,7 @@ function finish(db: ReturnType<typeof fixture>['db'], overrides: Record<string, 
     userId: 'owner-id',
     bindingSecret: secret,
     sessionHash,
+    account,
     approvalToken,
     response,
     now,

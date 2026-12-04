@@ -1,16 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { loginWithPasskey } from './passkey-auth';
-import { expect, test, request, type Page } from '@playwright/test';
 import {
-  authedContext,
-  joinGuestSession,
-  rememberClaimIdentity,
-  trpcMutation,
-  trpcQuery,
-  trpcError,
-  trpcResult,
-  users,
-} from './helpers';
+  browserGuestIdentity,
+  browserReceiptEvent,
+  guestBrowserMutation,
+  joinBrowserGuest,
+  prepareGuestApiJoin,
+  verifyBrowserReceiptIsolation,
+} from './guest-browser-api.mjs';
+import { expect, test, type Page } from '@playwright/test';
+import { authedContext, trpcMutation, trpcQuery, trpcError, trpcResult, users } from './helpers';
 
 // Claim pages maintain a persistent SSE connection (3.16); waiting for
 // networkidle on their navigation/reload would never settle. Assert the
@@ -227,6 +226,7 @@ test('TASK-BILLOK-002: one mobile flow keeps all dish names and expands guests a
 
   await page.getByTestId('share-for-claiming-btn').click();
   await expect(page).toHaveURL(/\/split\/[^/]+\/claim(?:\?.*)?$/);
+  await browserGuestIdentity(page, new URL(page.url()).pathname.split('/').at(-2)!);
   await page.getByTestId('claim-tab-people').click();
   await ensureReceiptTab(page, 'people');
   await expect(page.getByTestId('creator-add-guest-place')).toBeVisible();
@@ -304,7 +304,7 @@ test('TASK-BILLOK-002: one mobile flow keeps all dish names and expands guests a
   });
   try {
     const visitor = await visitorContext.newPage();
-    await visitor.goto(page.url(), { waitUntil: 'networkidle' });
+    await visitor.goto(page.url(), { waitUntil: 'domcontentloaded' });
     await expect(visitor.getByTestId('claim-join-form')).toBeVisible();
     await visitor.getByTestId('claim-name-input').fill('Борис');
     await visitor.getByTestId('guest-slot-option-3').click();
@@ -322,10 +322,12 @@ test('TASK-BILLOK-002: one mobile flow keeps all dish names and expands guests a
   expect(remoteCalls).toEqual([]);
 });
 
-test('TASK-BILLOK-002 23–30: compact real mobile portions 4/2/1, single-tap claim and contrast', async ({ page }) => {
+test('TASK-BILLOK-002 23–30: compact real mobile portions 4/2/1, single-tap claim and contrast', async ({
+  page,
+  browser,
+}) => {
   test.setTimeout(150_000);
   const owner = await authedContext(users.alice.email, users.alice.password);
-  const anonymous = await request.newContext({ baseURL: process.env.BASE_URL || 'http://localhost:3001' });
   try {
     const created = await trpcMutation(owner, 'guest.createClaimSession', {
       receiptData: {
@@ -342,20 +344,19 @@ test('TASK-BILLOK-002 23–30: compact real mobile portions 4/2/1, single-tap cl
     });
     expect(created.ok(), await created.text()).toBe(true);
     const { shareToken, creator } = (await created.json()).result.data.json;
-    const first = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token: shareToken }));
     for (const [index, name] of ['Гость 1', 'Анна Александровна Петрова'].entries()) {
-      const joined = await trpcMutation(anonymous, 'guest.joinGuestSlot', {
-        token: shareToken,
-        slotId: first.people[index + 1].id,
-        name,
-        joinKey: randomUUID(),
-      });
-      expect(joined.ok(), await joined.text()).toBe(true);
+      const guestDevice = await browser.newContext({ viewport: { width: 320, height: 720 }, isMobile: true });
+      try {
+        await joinBrowserGuest(await guestDevice.newPage(), shareToken, name, index + 1);
+      } finally {
+        await guestDevice.close();
+      }
     }
 
     await loginWithPasskey(page, users.alice.email);
     await page.setViewportSize({ width: 320, height: 720 });
     await page.goto('/split/' + shareToken + '/claim');
+    await browserGuestIdentity(page, shareToken);
     await ensureReceiptTab(page, 'items');
     await expect(page.getByTestId('claim-item-0')).toBeVisible();
     await ensureReceiptTab(page, 'items');
@@ -436,7 +437,8 @@ test('TASK-BILLOK-002 23–30: compact real mobile portions 4/2/1, single-tap cl
     expect(badgeBounds).not.toBeNull();
     expect(badgeBounds!.x).toBeGreaterThanOrEqual(textBounds!.x + textBounds!.width);
 
-    for (const width of [320, 360, 375, 430, 600, 720]) {
+    await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+    for (const width of [320, 360, 375, 393, 412, 430, 480, 600, 720]) {
       await page.setViewportSize({ width, height: 720 });
       await fitsPhone(page);
       for (let index = 0; index < 3; index++) {
@@ -444,7 +446,6 @@ test('TASK-BILLOK-002 23–30: compact real mobile portions 4/2/1, single-tap cl
       }
     }
   } finally {
-    await anonymous.dispose();
     await owner.dispose();
   }
 });
@@ -533,7 +534,8 @@ test('TASK-BILLOK-002 20–22: new receipt keeps visible items, edits, deletions
   // Test both narrow and wide phones, with a larger accessibility font. A
   // long name must wrap in its own row; no horizontal clipping/overlap with
   // the amount, the top header or the fixed creation footer is acceptable.
-  for (const width of [320, 360, 375, 430, 600, 720]) {
+  await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+  for (const width of [320, 360, 375, 393, 412, 430, 480, 600, 720]) {
     await page.setViewportSize({ width, height: 720 });
     await fitsPhone(page);
     for (let index = 0; index < 3; index++) {
@@ -634,27 +636,26 @@ test('TASK-BILLOK-002 10–15: one public link auto-expands after two occupied s
     await expect(preview.guest.getByTestId('claim-join-form')).toBeVisible();
     await expect(preview.guest.getByTestId('guest-slot-option-2')).toContainText('Гость 2');
     expect((await readSession()).people).toHaveLength(3);
+    await prepareGuestApiJoin(preview.guest);
 
     const joinApi = async (name: string, key = randomUUID()) => {
-      const context = await browser.newContext({
-        baseURL: new URL(url).origin,
-        viewport: { width: 320, height: 800 },
-      });
-      contexts.push(context);
-      const response = await trpcMutation(context.request, 'guest.joinGuestSlot', {
+      const { guest } = await guestBrowser();
+      await guest.goto(url);
+      await expect(guest.getByTestId('claim-join-form')).toBeVisible();
+      await prepareGuestApiJoin(guest);
+      const response = await guestBrowserMutation(guest, 'guest.joinGuestSlot', {
         token: shareToken,
         name,
         joinKey: key,
       });
-      const body = await response.text();
-      expect(response.ok(), body).toBe(true);
-      const joined = JSON.parse(body).result.data.json as {
+      expect(response.status).toBe(200);
+      const joined = response.body.result.data.json as {
         personId: string;
         personToken: string;
         name: string;
         personIndex: number;
       };
-      return { joined, context, key };
+      return { joined, guest, key };
     };
 
     await page.getByTestId('claim-tab-people').click();
@@ -706,51 +707,59 @@ test('TASK-BILLOK-002 10–15: one public link auto-expands after two occupied s
 
     // A lost response replay cannot insert an eighth guest or return someone
     // else's secret. An old personal link still resumes its original holder.
-    const retry = await trpcMutation(fifth.context.request, 'guest.joinGuestSlot', {
+    const retry = await guestBrowserMutation(fifth.guest, 'guest.joinGuestSlot', {
       token: shareToken,
       name: ' ТАНЯ ',
       joinKey: fifth.key,
     });
-    expect(retry.ok(), await retry.text()).toBe(true);
-    const retried = (await retry.json()).result.data.json;
+    expect(retry.status).toBe(200);
+    const retried = retry.body.result.data.json;
     expect(retried.personId).toBe(fifth.joined.personId);
     expect(retried.personToken).toBe(fifth.joined.personToken);
+    const copied = await guestBrowserMutation(preview.guest, 'guest.joinGuestSlot', {
+      token: shareToken,
+      name: 'Таня',
+      joinKey: fifth.key,
+    });
+    expect(copied.status).toBe(403);
+    expect((await browserReceiptEvent(preview.guest, shareToken, fifth.joined.personToken)).status).toBe(404);
+    expect((await browserReceiptEvent(fifth.guest, shareToken, fifth.joined.personToken)).status).toBe(200);
     expect((await readSession()).people).toHaveLength(7);
-    const resumed = await trpcMutation(first.context.request, 'guest.resumeSession', {
+    const resumed = await guestBrowserMutation(first.guest, 'guest.resumeSession', {
       token: shareToken,
       personToken: first.joined.personToken,
     });
-    expect(resumed.ok(), await resumed.text()).toBe(true);
-    expect((await resumed.json()).result.data.json.personId).toBe(first.joined.personId);
+    expect(resumed.status).toBe(200);
+    expect(resumed.body.result.data.json.personId).toBe(first.joined.personId);
 
     // Creator addition coexists with auto-join without moving earlier people.
-    const added = await trpcMutation(page.request, 'guest.addGuestPlace', {
+    const added = await guestBrowserMutation(page, 'guest.addGuestPlace', {
       token: shareToken,
       requestKey: randomUUID(),
     });
-    expect(added.ok(), await added.text()).toBe(true);
+    expect(added.status).toBe(200);
     const invited = await joinApi('Валера');
-    expect(invited.joined.personId).toBe((await added.json()).result.data.json.personId);
+    expect(invited.joined.personId).toBe(added.body.result.data.json.personId);
     expect((await readSession()).people).toHaveLength(8);
 
     // Empty names, duplicate names, and a closed receipt must not expand.
     for (const badName of ['', ' Лена ']) {
-      const bad = await trpcMutation(preview.context.request, 'guest.joinGuestSlot', {
+      const bad = await guestBrowserMutation(preview.guest, 'guest.joinGuestSlot', {
         token: shareToken,
         name: badName,
         joinKey: randomUUID(),
       });
-      expect(bad.ok(), 'Invalid or duplicate name must fail: ' + badName).toBe(false);
+      expect(bad.status, 'Invalid or duplicate name must fail: ' + badName).toBe(badName ? 409 : 400);
     }
     expect((await readSession()).people).toHaveLength(8);
-    const ended = await trpcMutation(page.request, 'guest.expireSession', { token: shareToken });
-    expect(ended.ok(), await ended.text()).toBe(true);
-    const tooLate = await trpcMutation(preview.context.request, 'guest.joinGuestSlot', {
+    const ended = await guestBrowserMutation(page, 'guest.expireSession', { token: shareToken });
+    expect(ended.status).toBe(200);
+    const tooLate = await guestBrowserMutation(preview.guest, 'guest.joinGuestSlot', {
       token: shareToken,
       name: 'Поздний гость',
       joinKey: randomUUID(),
     });
-    expect(tooLate.ok()).toBe(false);
+    expect(tooLate.status).toBe(404);
   } finally {
     await Promise.all(contexts.map((ctx) => ctx.close()));
   }
@@ -791,7 +800,6 @@ test('TASK-BILLOK-002: obsolete create API is closed while existing finalized su
         {
           token: shareToken,
           personId: creator.personId,
-          personToken: creator.personToken,
           claimedItemIndices: [0],
         },
       ],
@@ -817,8 +825,8 @@ test('anonymous participant chooses only own voluntary tips on mobile', async ({
   const created = await trpcMutation(owner, 'guest.createClaimSession', {
     receiptData: { merchantName: 'Кафе чаевые', subtotal: 1050, tax: 0, tip: 0, total: 1050, currency: 'RUB' },
     items: [{ name: 'Чай', quantity: 1, unitPrice: 1050, totalPrice: 1050 }],
-    people: ['Анна', 'Борис'],
-    creatorName: 'Анна',
+    people: ['Анна', 'Борис', 'Организатор'],
+    creatorName: 'Организатор',
     paidByName: 'Анна',
   });
   const raw = await created.text();
@@ -837,6 +845,7 @@ test('anonymous participant chooses only own voluntary tips on mobile', async ({
     await expect(page.getByTestId('personal-tip-card')).toHaveCount(0);
 
     await page.getByTestId('rejoin-person-0').click();
+    await browserGuestIdentity(page, token);
     await expect(page.getByTestId('personal-tip-card')).toBeVisible({ timeout: 15_000 });
     const amount = page.getByTestId('personal-tip-input');
     const save = page.getByTestId('personal-tip-save');
@@ -857,6 +866,7 @@ test('anonymous participant chooses only own voluntary tips on mobile', async ({
     await expect(page.getByTestId('dish-person-0-0')).toBeEnabled();
     await ensureReceiptTab(page, 'items');
     await expect(page.getByTestId('dish-person-0-1')).toBeDisabled();
+    await expect(page.getByTestId('dish-person-0-2')).toBeDisabled();
     await expect(amount).toHaveValue('1.25');
     await amount.fill('0');
     await save.click();
@@ -866,6 +876,7 @@ test('anonymous participant chooses only own voluntary tips on mobile', async ({
     const visitor = await second.newPage();
     await visitor.goto('/split/' + token + '/claim');
     await visitor.getByTestId('rejoin-person-1').click();
+    await browserGuestIdentity(visitor, token);
     const visitorTip = visitor.getByTestId('personal-tip-input');
     await expect(visitorTip).toHaveValue('0.00', { timeout: 15_000 });
     await visitorTip.fill('3,50');
@@ -889,6 +900,7 @@ test('anonymous participant chooses only own voluntary tips on mobile', async ({
     expect(state.people.map((person: { name: string; tipCents: number }) => [person.name, person.tipCents])).toEqual([
       ['Анна', 0],
       ['Борис', 1],
+      ['Организатор', 0],
     ]);
     await page.reload();
     await expect(page.getByTestId('personal-tip-input')).toHaveValue('0.00', { timeout: 15_000 });
@@ -936,12 +948,35 @@ test('anonymous participant chooses only own voluntary tips on mobile', async ({
     ).toEqual([
       ['Анна', 2],
       ['Борис', 1],
+      ['Организатор', 0],
     ]);
   } finally {
     await second.close();
     await owner.dispose();
   }
 });
+
+// Recover an account-bound creator's legitimate personal link on a fresh
+// anonymous browser, without transferring their account session or private key.
+async function openAnonymousCreator(page: Page, authenticated: Page, token: string) {
+  const identity = await browserGuestIdentity(authenticated, token);
+  const link = await guestBrowserMutation(authenticated, 'guest.getOwnGuestPersonalLink', {
+    token,
+    personToken: identity.personToken,
+  });
+  expect(link.status).toBe(200);
+  const secret = link.body.result.data.json.linkSecret as string;
+  expect(secret).toHaveLength(43);
+  await page.bringToFront();
+  await page.goto('/split/' + token + '/claim#me=' + secret);
+  await expect(page.getByTestId('personal-link-offer')).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId('personal-link-accept').click();
+  const recovered = await browserGuestIdentity(page, token);
+  expect(recovered.name).toBe(identity.name);
+  expect(recovered.personToken === identity.personToken).toBe(false);
+  await expect(page.getByTestId('claim-join-form')).toHaveCount(0, { timeout: 20_000 });
+  return recovered;
+}
 
 test('Issue 2.14 / 2.20.3: guest unknown and known original portions, real mobile approval, exact RUB', async ({
   page,
@@ -950,6 +985,11 @@ test('Issue 2.14 / 2.20.3: guest unknown and known original portions, real mobil
   test.setTimeout(180_000);
   const owner = await authedContext(users.alice.email, users.alice.password);
   const second = await browser.newContext({ viewport: { width: 320, height: 520 }, isMobile: true, hasTouch: true });
+  const creatorDevice = await browser.newContext({
+    viewport: { width: 320, height: 520 },
+    isMobile: true,
+    hasTouch: true,
+  });
   try {
     const response = await trpcMutation(owner, 'guest.createClaimSession', {
       receiptData: { merchantName: 'Пицца на двоих', subtotal: 800, tax: 0, tip: 0, total: 800, currency: 'RUB' },
@@ -966,10 +1006,17 @@ test('Issue 2.14 / 2.20.3: guest unknown and known original portions, real mobil
       creator: { personId: string; personToken: string; name: string };
     };
     const token = created.shareToken;
-    const anna = created.creator;
-    const boris = await joinGuestSession(second.request, { token, name: 'Борис' });
-    await rememberClaimIdentity(page.context(), token, anna);
-    await rememberClaimIdentity(second, token, boris);
+    const initial = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+    const authenticated = await creatorDevice.newPage();
+    await loginWithPasskey(authenticated, users.alice.email);
+    await authenticated.goto('/split/' + token + '/claim');
+    const recovered = await openAnonymousCreator(page, authenticated, token);
+    await creatorDevice.close();
+    const anna = { personId: created.creator.personId, personToken: recovered.personToken };
+    const bobPage = await second.newPage();
+    const bobIdentity = await joinBrowserGuest(bobPage, token, 'Борис');
+    const boris = { personId: initial.people[1].id as string, personToken: bobIdentity.personToken };
+    await page.bringToFront();
 
     // Restoration is async: wait for the joined view, not the public guest
     // preview that uses the same URL and has no allocation progress.
@@ -1000,18 +1047,17 @@ test('Issue 2.14 / 2.20.3: guest unknown and known original portions, real mobil
     });
 
     for (const guest of [anna, boris]) {
-      const ctx = guest.personId === anna.personId ? owner : second.request;
-      const res = await trpcMutation(ctx, 'guest.claimItems', {
+      const guestPage = guest.personId === anna.personId ? page : bobPage;
+      const res = await guestBrowserMutation(guestPage, 'guest.claimItems', {
         token,
         personId: guest.personId,
         personToken: guest.personToken,
         claimedItemIndices: [0],
       });
-      expect(res.ok(), await res.text()).toBe(true);
+      expect(res.status).toBe(200);
     }
 
     const alicePage = page;
-    const bobPage = await second.newPage();
     await alicePage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
     await bobPage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
     await expect(alicePage.getByTestId('dish-people-0')).toBeVisible({ timeout: 25_000 });
@@ -1077,14 +1123,14 @@ test('Issue 2.14 / 2.20.3: guest unknown and known original portions, real mobil
       'Осталось нераспределённых частей: 2',
       { timeout: 15_000 },
     );
-    const overLimit = await trpcMutation(second.request, 'guest.setMyItemParts', {
+    const overLimit = await guestBrowserMutation(bobPage, 'guest.setMyItemParts', {
       token,
       personId: boris.personId,
       personToken: boris.personToken,
       itemIndex: 0,
       parts: 8,
     });
-    expect(overLimit.ok()).toBe(false);
+    expect(overLimit.status).toBe(412);
     const knownEight = await trpcMutation(owner, 'guest.setKnownItemParts', {
       token,
       itemIndex: 0,
@@ -1118,14 +1164,14 @@ test('Issue 2.14 / 2.20.3: guest unknown and known original portions, real mobil
     // Both devices can write the same session concurrently. The row-level
     // transaction retry must preserve both changes rather than last-write-wins.
     const simultaneous = await Promise.all([
-      trpcMutation(owner, 'guest.setMyItemParts', {
+      guestBrowserMutation(alicePage, 'guest.setMyItemParts', {
         token,
         personId: anna.personId,
         personToken: anna.personToken,
         itemIndex: 0,
         parts: 4,
       }),
-      trpcMutation(second.request, 'guest.setMyItemParts', {
+      guestBrowserMutation(bobPage, 'guest.setMyItemParts', {
         token,
         personId: boris.personId,
         personToken: boris.personToken,
@@ -1133,7 +1179,7 @@ test('Issue 2.14 / 2.20.3: guest unknown and known original portions, real mobil
         parts: 6,
       }),
     ]);
-    for (const response of simultaneous) expect(response.ok(), await response.text()).toBe(true);
+    for (const response of simultaneous) expect(response.status).toBe(200);
     await expect
       .poll(
         async () => {
@@ -1143,22 +1189,22 @@ test('Issue 2.14 / 2.20.3: guest unknown and known original portions, real mobil
         { timeout: 15_000 },
       )
       .toEqual({ [anna.personId]: 4, [boris.personId]: 6 });
-    const restoreAnna = await trpcMutation(owner, 'guest.setMyItemParts', {
+    const restoreAnna = await guestBrowserMutation(alicePage, 'guest.setMyItemParts', {
       token,
       personId: anna.personId,
       personToken: anna.personToken,
       itemIndex: 0,
       parts: 3,
     });
-    expect(restoreAnna.ok(), await restoreAnna.text()).toBe(true);
-    const restoreBoris = await trpcMutation(second.request, 'guest.setMyItemParts', {
+    expect(restoreAnna.status).toBe(200);
+    const restoreBoris = await guestBrowserMutation(bobPage, 'guest.setMyItemParts', {
       token,
       personId: boris.personId,
       personToken: boris.personToken,
       itemIndex: 0,
       parts: 5,
     });
-    expect(restoreBoris.ok(), await restoreBoris.text()).toBe(true);
+    expect(restoreBoris.status).toBe(200);
     await expect
       .poll(
         async () => {
@@ -1176,26 +1222,26 @@ test('Issue 2.14 / 2.20.3: guest unknown and known original portions, real mobil
     const otherInput = alicePage.getByTestId('dish-parts-input-0-1');
     await expect(otherInput).toHaveValue('5');
     await aliceInput.fill('2');
-    const remoteUpdate = await trpcMutation(second.request, 'guest.setMyItemParts', {
+    const remoteUpdate = await guestBrowserMutation(bobPage, 'guest.setMyItemParts', {
       token,
       personId: boris.personId,
       personToken: boris.personToken,
       itemIndex: 0,
       parts: 6,
     });
-    expect(remoteUpdate.ok(), await remoteUpdate.text()).toBe(true);
+    expect(remoteUpdate.status).toBe(200);
     await expect(otherInput).toHaveValue('6', { timeout: 15_000 });
     await expect(aliceInput).toHaveValue('2');
     // Untouched field reflects the concurrent write; it is not included
     // in the local save. Restore the remote value for the existing flow.
-    const remoteRestore = await trpcMutation(second.request, 'guest.setMyItemParts', {
+    const remoteRestore = await guestBrowserMutation(bobPage, 'guest.setMyItemParts', {
       token,
       personId: boris.personId,
       personToken: boris.personToken,
       itemIndex: 0,
       parts: 5,
     });
-    expect(remoteRestore.ok(), await remoteRestore.text()).toBe(true);
+    expect(remoteRestore.status).toBe(200);
     await expect(otherInput).toHaveValue('5', { timeout: 15_000 });
     await expect(aliceInput).toHaveValue('2');
     await aliceInput.fill('3');
@@ -1214,14 +1260,14 @@ test('Issue 2.14 / 2.20.3: guest unknown and known original portions, real mobil
     await expect(alicePage.getByTestId('person-total-1')).toContainText('5,00', { timeout: 15_000 });
 
     // Knowing a different guest's personId is not enough to edit their count.
-    const forbidden = await trpcMutation(second.request, 'guest.setMyItemParts', {
+    const forbidden = await guestBrowserMutation(bobPage, 'guest.setMyItemParts', {
       token,
       personId: anna.personId,
       personToken: boris.personToken,
       itemIndex: 0,
       parts: 99,
     });
-    expect(forbidden.ok()).toBe(false);
+    expect(forbidden.status).toBe(403);
     const unchanged = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
     expect(unchanged.assignments[0].partsByPersonId).toEqual({ [anna.personId]: 3, [boris.personId]: 5 });
 
@@ -1293,11 +1339,7 @@ test('Issue 2.14 / 2.20.3: guest unknown and known original portions, real mobil
     await expect(alicePage.getByTestId('guest-confirm-parts-btn')).toHaveCount(0);
     const premature = await trpcMutation(owner, 'guest.confirmSessionParts', { token });
     expect(premature.ok()).toBe(false);
-    const unfinished = await trpcMutation(owner, 'guest.finalizeSession', {
-      token,
-      personId: anna.personId,
-      personToken: anna.personToken,
-    });
+    const unfinished = await trpcMutation(owner, 'guest.finalizeSession', { token });
     expect(unfinished.ok()).toBe(false);
     await original.fill('8');
     await saveOriginal.click();
@@ -1306,14 +1348,14 @@ test('Issue 2.14 / 2.20.3: guest unknown and known original portions, real mobil
       { timeout: 15_000 },
     );
     // An extra slice cannot be saved by another device when all 8 are taken.
-    const exceed = await trpcMutation(second.request, 'guest.setMyItemParts', {
+    const exceed = await guestBrowserMutation(bobPage, 'guest.setMyItemParts', {
       token,
       personId: boris.personId,
       personToken: boris.personToken,
       itemIndex: 0,
       parts: 6,
     });
-    expect(exceed.ok()).toBe(false);
+    expect(exceed.status).toBe(412);
     const stillEight = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
     expect(stillEight.assignments[0].partsByPersonId).toEqual({ [anna.personId]: 3, [boris.personId]: 5 });
     for (const width of [320, 360, 430, 480, 600, 720]) {
@@ -1357,6 +1399,7 @@ test('Issue 2.14 / 2.20.3: guest unknown and known original portions, real mobil
     expect(finalized.summary.reduce((sum: number, entry: { total: number }) => sum + entry.total, 0)).toBe(800);
     expect(finalized.assignments[0].portions).toEqual([3, 5]);
   } finally {
+    await creatorDevice.close();
     await second.close();
     await owner.dispose();
   }
@@ -1373,6 +1416,7 @@ test('Issue 2.16.3: nine one-kopeck guest dishes balance 3:3:3 in preview, final
     isMobile: true,
     hasTouch: true,
   });
+  const thirdDevice = await browser.newContext({ viewport: { width: 360, height: 520 }, isMobile: true });
   try {
     const inputItems = Array.from({ length: 9 }, (_, index) => ({
       name: 'Блюдо ' + (index + 1),
@@ -1395,16 +1439,18 @@ test('Issue 2.16.3: nine one-kopeck guest dishes balance 3:3:3 in preview, final
       creator: { personId: string; personToken: string; name: string };
     };
     const token = created.shareToken;
-    const anna = created.creator;
-    const boris = await joinGuestSession(otherDevice.request, { token, name: 'Борис' });
-    const victor = await joinGuestSession(owner, { token, name: 'Виктор' });
-    await rememberClaimIdentity(page.context(), token, anna);
-    for (const participant of [anna, boris, victor]) {
-      const ctx = participant.personId === boris.personId ? otherDevice.request : owner;
-      const response = await trpcMutation(ctx, 'guest.claimItems', {
+    const initial = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+    const borisPage = await otherDevice.newPage();
+    const victorPage = await thirdDevice.newPage();
+    await joinBrowserGuest(borisPage, token, 'Борис');
+    await joinBrowserGuest(victorPage, token, 'Виктор');
+    await loginWithPasskey(page, users.alice.email);
+    await page.goto('/split/' + token + '/claim');
+    await browserGuestIdentity(page, token);
+    for (const participant of initial.people) {
+      const response = await trpcMutation(owner, 'guest.claimItems', {
         token,
-        personId: participant.personId,
-        personToken: participant.personToken,
+        personId: participant.id,
         claimedItemIndices: inputItems.map((_, index) => index),
       });
       expect(response.ok(), await response.text()).toBe(true);
@@ -1435,11 +1481,7 @@ test('Issue 2.16.3: nine one-kopeck guest dishes balance 3:3:3 in preview, final
 
     const approved = await trpcMutation(owner, 'guest.confirmSessionParts', { token });
     expect(approved.ok(), await approved.text()).toBe(true);
-    const finish = await trpcMutation(owner, 'guest.finalizeSession', {
-      token,
-      personId: anna.personId,
-      personToken: anna.personToken,
-    });
+    const finish = await trpcMutation(owner, 'guest.finalizeSession', { token });
     expect(finish.ok(), await finish.text()).toBe(true);
     const result = await trpcResult(await trpcQuery(owner, 'guest.getSplit', { token }));
     expect(result.receiptData.total).toBe(9);
@@ -1476,6 +1518,7 @@ test('Issue 2.16.3: nine one-kopeck guest dishes balance 3:3:3 in preview, final
       await fitsPhone(page);
     }
   } finally {
+    await thirdDevice.close();
     await otherDevice.close();
     await owner.dispose();
   }
@@ -1496,6 +1539,16 @@ test('mobile guest finalization reconciles personal tips for three dining partic
     isMobile: true,
     hasTouch: true,
   });
+  const creatorDevice = await browser.newContext({
+    viewport: { width: 320, height: 560 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  const thirdDevice = await browser.newContext({
+    viewport: { width: 320, height: 560 },
+    isMobile: true,
+    hasTouch: true,
+  });
   try {
     const response = await trpcMutation(owner, 'guest.createClaimSession', {
       receiptData: { merchantName: 'Ужин без налога', subtotal: 1001, tax: 0, tip: 0, total: 1001, currency: 'RUB' },
@@ -1512,22 +1565,33 @@ test('mobile guest finalization reconciles personal tips for three dining partic
       creator: { personId: string; personToken: string; name: string };
     };
     const token = created.shareToken;
-    const anna = created.creator;
-    const boris = await joinGuestSession(otherDevice.request, { token, name: 'Борис' });
-    const victor = await joinGuestSession(owner, { token, name: 'Виктор' });
-
-    await rememberClaimIdentity(page.context(), token, { name: anna.name, personToken: anna.personToken });
-    await rememberClaimIdentity(otherDevice, token, { name: boris.name, personToken: boris.personToken });
-    for (const guest of [anna, boris, victor]) {
-      const claimant = guest.personToken === anna.personToken ? page.request : otherDevice.request;
-      const claimed = await trpcMutation(claimant, 'guest.claimItems', {
+    const initial = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+    const creatorPage = await creatorDevice.newPage();
+    await loginWithPasskey(creatorPage, users.alice.email);
+    await creatorPage.goto('/split/' + token + '/claim');
+    const recovered = await openAnonymousCreator(page, creatorPage, token);
+    await creatorDevice.close();
+    const anna = { personId: created.creator.personId, personToken: recovered.personToken };
+    const otherPage = await otherDevice.newPage();
+    const payerIdentity = await joinBrowserGuest(otherPage, token, 'Борис');
+    const boris = { personId: initial.people[1].id as string, personToken: payerIdentity.personToken };
+    const victorPage = await thirdDevice.newPage();
+    const victorIdentity = await joinBrowserGuest(victorPage, token, 'Виктор');
+    const victor = { personId: initial.people[2].id as string, personToken: victorIdentity.personToken };
+    for (const [guestPage, guest] of [
+      [page, anna],
+      [otherPage, boris],
+      [victorPage, victor],
+    ] as const) {
+      const claimed = await guestBrowserMutation(guestPage, 'guest.claimItems', {
         token,
         personId: guest.personId,
         personToken: guest.personToken,
         claimedItemIndices: [0],
       });
-      expect(claimed.ok(), await claimed.text()).toBe(true);
+      expect(claimed.status).toBe(200);
     }
+    await page.bringToFront();
 
     // Anna voluntarily tips 1.25 RUB via the actual mobile editor. Boris leaves
     // zero by default, and Victor tips 0.75 RUB for his shared portion.
@@ -1536,13 +1600,14 @@ test('mobile guest finalization reconciles personal tips for three dining partic
     await page.getByTestId('personal-tip-input').fill('1,25');
     await page.getByTestId('personal-tip-save').click();
     await expect(page.getByTestId('personal-tip-input')).toHaveValue('1.25', { timeout: 15_000 });
-    const victorTip = await trpcMutation(owner, 'guest.setPersonalTip', {
+    const victorTip = await guestBrowserMutation(victorPage, 'guest.setPersonalTip', {
       token,
       personId: victor.personId,
       personToken: victor.personToken,
       tipCents: 75,
     });
-    expect(victorTip.ok(), await victorTip.text()).toBe(true);
+    expect(victorTip.status).toBe(200);
+    await thirdDevice.close();
 
     await page.reload({ waitUntil: 'domcontentloaded' });
     await expect(page.getByTestId('finalize-btn')).toHaveCount(0);
@@ -1556,17 +1621,14 @@ test('mobile guest finalization reconciles personal tips for three dining partic
     // 3.4: the original personal token on this anonymous device does NOT
     // authorize finalization. Only the logged-in creator may finish by API.
     await expect(page.getByTestId('finalize-btn')).toHaveCount(0);
-    const unauthorized = await trpcMutation(page.request, 'guest.finalizeSession', {
+    const unauthorized = await guestBrowserMutation(page, 'guest.finalizeSession', {
       token,
       personId: anna.personId,
       personToken: anna.personToken,
     });
-    expect((await trpcError(unauthorized))?.data?.code).toBe('UNAUTHORIZED');
-    const finishedByCreator = await trpcMutation(owner, 'guest.finalizeSession', {
-      token,
-      personId: anna.personId,
-      personToken: anna.personToken,
-    });
+    expect(unauthorized.status).toBe(401);
+    expect(unauthorized.body.error.json.data.code).toBe('UNAUTHORIZED');
+    const finishedByCreator = await trpcMutation(owner, 'guest.finalizeSession', { token });
     expect(finishedByCreator.ok(), await finishedByCreator.text()).toBe(true);
 
     await expect(page.getByText('Расчёт завершён')).toBeVisible({ timeout: 15_000 });
@@ -1733,7 +1795,7 @@ test('mobile guest finalization reconciles personal tips for three dining partic
     ]);
     expect(session.summary.reduce((sum: number, person: { total: number }) => sum + person.total, 0)).toBe(1201);
 
-    const otherPage = await otherDevice.newPage();
+    await otherPage.bringToFront();
     await monitorPayerReviewDuplicates(otherPage);
     await otherPage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
     await expect(otherPage.getByTestId('finalized-bill-total')).toContainText('12,01', { timeout: 15_000 });
@@ -2358,16 +2420,18 @@ test('mobile guest finalization reconciles personal tips for three dining partic
     await expect(otherPage.getByText('Итого с чаевыми')).toBeVisible();
     await fitsPhone(otherPage);
 
-    const lateTip = await trpcMutation(otherDevice.request, 'guest.setPersonalTip', {
+    const lateTip = await guestBrowserMutation(otherPage, 'guest.setPersonalTip', {
       token,
       personId: boris.personId,
       personToken: boris.personToken,
       tipCents: 100,
     });
-    expect(lateTip.ok()).toBe(false);
+    expect(lateTip.status).toBe(400);
     const after = await trpcResult(await trpcQuery(otherDevice.request, 'guest.getSession', { token }));
     expect(after.summary).toEqual(session.summary);
   } finally {
+    await thirdDevice.close();
+    await creatorDevice.close();
     await otherDevice.close();
     await owner.dispose();
   }
@@ -2397,15 +2461,17 @@ test('5.14: payer confirms an undeclared receipt without an invented sender paym
       shareToken: string;
       creator: { personId: string; personToken: string; name: string };
     };
-    const boris = await joinGuestSession(payerDevice.request, { token, name: 'Борис' });
-    await rememberClaimIdentity(page.context(), token, { name: anna.name, personToken: anna.personToken });
-    await rememberClaimIdentity(payerDevice, token, { name: boris.name, personToken: boris.personToken });
-    for (const person of [anna, boris]) {
-      const requester = person.personId === anna.personId ? page.request : payerDevice.request;
-      const claimed = await trpcMutation(requester, 'guest.claimItems', {
+    const snapshot = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+    const payerPage = await payerDevice.newPage();
+    await joinBrowserGuest(payerPage, token, 'Борис');
+    await loginWithPasskey(page, users.alice.email);
+    await page.goto('/split/' + token + '/claim');
+    const identity = await browserGuestIdentity(page, token);
+    expect(identity.personToken).not.toBe(anna.personToken);
+    for (const participant of snapshot.people) {
+      const claimed = await trpcMutation(owner, 'guest.claimItems', {
         token,
-        personId: person.personId,
-        personToken: person.personToken,
+        personId: participant.id,
         claimedItemIndices: [0],
       });
       expect(claimed.ok(), await claimed.text()).toBe(true);
@@ -2417,7 +2483,6 @@ test('5.14: payer confirms an undeclared receipt without an invented sender paym
 
     await page.setViewportSize({ width: 320, height: 640 });
     await page.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
-    const payerPage = await payerDevice.newPage();
     await payerPage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
     await expect(page.getByTestId('guest-mark-paid')).toBeVisible({ timeout: 20_000 });
     await expect(page.getByTestId('guest-payment-declared')).toHaveCount(0);
@@ -2457,25 +2522,25 @@ test('5.14: payer confirms an undeclared receipt without an invented sender paym
     await expect(summary.getByTestId('guest-payer-summary-unpaid')).toContainText('0,00');
     await expect(summary.getByTestId('guest-payer-summary-outstanding')).toContainText('0,00');
 
-    const status = await trpcMutation(page.request, 'guest.getMyPaymentDeclaration', {
+    const status = await guestBrowserMutation(page, 'guest.getMyPaymentDeclaration', {
       token,
       personId: anna.personId,
-      personToken: anna.personToken,
+      personToken: identity.personToken,
     });
-    expect(status.ok()).toBe(true);
+    expect(status.status).toBe(200);
     // Mutations return a single tRPC object; trpcResult only decodes batched
     // GET queries. Decode exactly the mutation envelope here.
-    const privateStatus = (await status.json()).result.data.json;
+    const privateStatus = status.body.result.data.json;
     expect(privateStatus.declaredPaidAt).toBeNull();
     expect(privateStatus.declaredAmountCents).toBeNull();
     expect(privateStatus.verifiedAt).toBeTruthy();
-    const lateDeclaration = await trpcMutation(page.request, 'guest.markMyPayment', {
+    const lateDeclaration = await guestBrowserMutation(page, 'guest.markMyPayment', {
       token,
       personId: anna.personId,
-      personToken: anna.personToken,
+      personToken: identity.personToken,
     });
-    expect(lateDeclaration.ok()).toBe(true);
-    expect((await lateDeclaration.json()).result.data.json).toEqual({
+    expect(lateDeclaration.status).toBe(200);
+    expect(lateDeclaration.body.result.data.json).toEqual({
       declaredPaidAt: null,
       declaredAmountCents: null,
     });
@@ -2781,11 +2846,14 @@ test('Issue 2.19.3: guest personal links count 0, 3, 8 portions and cannot final
     };
     const token = created.shareToken;
     const anna = created.creator;
-    const boris = await joinGuestSession(second.request, { token, name: 'Борис' });
-    await rememberClaimIdentity(page.context(), token, anna);
-    await rememberClaimIdentity(second, token, boris);
-
-    await page.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+    const initialPeople = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+    const guest = await joinBrowserGuest(page, token, 'Борис');
+    const boris = { personId: initialPeople.people[1].id as string, personToken: guest.personToken };
+    const creatorPage = await second.newPage();
+    await loginWithPasskey(creatorPage, users.alice.email);
+    await creatorPage.goto('/split/' + token + '/claim');
+    const creatorIdentity = await browserGuestIdentity(creatorPage, token);
+    await page.bringToFront();
     const pizzaProgress = page.getByTestId('guest-claimed-parts-progress-0');
     const waterProgress = page.getByTestId('guest-claimed-parts-progress-1');
     await expect(pizzaProgress).toContainText('Всего заявлено частей: 0');
@@ -2795,52 +2863,48 @@ test('Issue 2.19.3: guest personal links count 0, 3, 8 portions and cannot final
     await expect(page.getByTestId('finalize-btn')).toHaveCount(0);
     const earlyApproval = await trpcMutation(owner, 'guest.confirmSessionParts', { token });
     expect(earlyApproval.ok()).toBe(false);
-    const earlyFinish = await trpcMutation(owner, 'guest.finalizeSession', {
-      token,
-      personId: anna.personId,
-      personToken: anna.personToken,
-    });
+    const earlyFinish = await trpcMutation(owner, 'guest.finalizeSession', { token });
     expect(earlyFinish.ok()).toBe(false);
     const initial = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
     expect(initial.status).toBe('CLAIMING');
     expect(initial.partsConfirmed).toBe(false);
     expect(initial.items.map((entry: { totalPrice: number }) => entry.totalPrice)).toEqual([800, 201]);
 
-    const annaClaim = await trpcMutation(owner, 'guest.claimItems', {
+    const annaClaim = await guestBrowserMutation(creatorPage, 'guest.claimItems', {
       token,
       personId: anna.personId,
-      personToken: anna.personToken,
+      personToken: creatorIdentity.personToken,
       claimedItemIndices: [0],
     });
-    expect(annaClaim.ok(), await annaClaim.text()).toBe(true);
-    const three = await trpcMutation(owner, 'guest.setMyItemParts', {
+    expect(annaClaim.status).toBe(200);
+    const three = await guestBrowserMutation(creatorPage, 'guest.setMyItemParts', {
       token,
       personId: anna.personId,
-      personToken: anna.personToken,
+      personToken: creatorIdentity.personToken,
       itemIndex: 0,
       parts: 3,
     });
-    expect(three.ok(), await three.text()).toBe(true);
+    expect(three.status).toBe(200);
     await expect(pizzaProgress).toContainText('Всего заявлено частей: 3', { timeout: 15_000 });
     await expect(waterProgress).toContainText('Всего заявлено частей: 0');
     await expect(pizzaProgress).toContainText('Исходное количество неизвестно');
     await expect(page.getByTestId('finalize-btn')).toHaveCount(0);
 
-    const borisClaim = await trpcMutation(second.request, 'guest.claimItems', {
+    const borisClaim = await guestBrowserMutation(page, 'guest.claimItems', {
       token,
       personId: boris.personId,
       personToken: boris.personToken,
       claimedItemIndices: [0, 1],
     });
-    expect(borisClaim.ok(), await borisClaim.text()).toBe(true);
-    const five = await trpcMutation(second.request, 'guest.setMyItemParts', {
+    expect(borisClaim.status).toBe(200);
+    const five = await guestBrowserMutation(page, 'guest.setMyItemParts', {
       token,
       personId: boris.personId,
       personToken: boris.personToken,
       itemIndex: 0,
       parts: 5,
     });
-    expect(five.ok(), await five.text()).toBe(true);
+    expect(five.status).toBe(200);
     await expect(pizzaProgress).toContainText('Всего заявлено частей: 8', { timeout: 15_000 });
     await expect(waterProgress).toContainText('Всего заявлено частей: 1');
     await expect(pizzaProgress).not.toContainText('Осталось');
@@ -2851,11 +2915,13 @@ test('Issue 2.19.3: guest personal links count 0, 3, 8 portions and cannot final
 
     // Two real devices: the guest's anonymous link never approves the receipt
     // for the signed-in creator, but both see the saved counts and provisional amount.
-    const guestPage = await second.newPage();
+    const guestPage = await page.context().newPage();
     await guestPage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+    await browserGuestIdentity(guestPage, token);
     await expect(guestPage.getByTestId('guest-claimed-parts-progress-0')).toContainText('Всего заявлено частей: 8');
     await expect(guestPage.getByTestId('guest-confirm-parts-btn')).toHaveCount(0);
-    for (const width of [320, 360, 430, 480, 600, 720]) {
+    await page.bringToFront();
+    for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
       await page.setViewportSize({ width, height: 360 });
       await page.reload({ waitUntil: 'domcontentloaded' });
       await expect(page.getByTestId('guest-claimed-parts-progress-0')).toContainText('Всего заявлено частей: 8', {
@@ -2885,52 +2951,45 @@ test('Issue 2.19.3: guest personal links count 0, 3, 8 portions and cannot final
       .toBe(true);
     // 3.4: a personal guest link alone never confers creator permissions.
     await expect(page.getByTestId('finalize-btn')).toHaveCount(0);
-    const noGuestFinalization = await trpcMutation(page.request, 'guest.finalizeSession', {
+    const noGuestFinalization = await guestBrowserMutation(page, 'guest.finalizeSession', {
       token,
-      personId: anna.personId,
-      personToken: anna.personToken,
+      personId: boris.personId,
+      personToken: boris.personToken,
     });
-    expect((await trpcError(noGuestFinalization))?.data?.code).toBe('UNAUTHORIZED');
+    expect(noGuestFinalization.status).toBe(401);
+    expect(noGuestFinalization.body.error.json.data.code).toBe('UNAUTHORIZED');
 
     // Any further claim change invalidates even a previously approved receipt.
-    const modified = await trpcMutation(second.request, 'guest.setMyItemParts', {
+    const modified = await guestBrowserMutation(page, 'guest.setMyItemParts', {
       token,
       personId: boris.personId,
       personToken: boris.personToken,
       itemIndex: 0,
       parts: 6,
     });
-    expect(modified.ok(), await modified.text()).toBe(true);
+    expect(modified.status).toBe(200);
     await expect
       .poll(async () => (await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }))).partsConfirmed)
       .toBe(false);
     await expect(page.getByTestId('finalize-btn')).toHaveCount(0, { timeout: 15_000 });
-    const staleFinish = await trpcMutation(owner, 'guest.finalizeSession', {
-      token,
-      personId: anna.personId,
-      personToken: anna.personToken,
-    });
+    const staleFinish = await trpcMutation(owner, 'guest.finalizeSession', { token });
     expect(staleFinish.ok()).toBe(false);
     const stillClaiming = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
     expect(stillClaiming.status).toBe('CLAIMING');
-    const restore = await trpcMutation(second.request, 'guest.setMyItemParts', {
+    const restore = await guestBrowserMutation(page, 'guest.setMyItemParts', {
       token,
       personId: boris.personId,
       personToken: boris.personToken,
       itemIndex: 0,
       parts: 5,
     });
-    expect(restore.ok(), await restore.text()).toBe(true);
+    expect(restore.status).toBe(200);
     await expect(page.getByTestId('guest-claimed-parts-progress-0')).toContainText('Всего заявлено частей: 8', {
       timeout: 15_000,
     });
     const approvedAgain = await trpcMutation(owner, 'guest.confirmSessionParts', { token });
     expect(approvedAgain.ok(), await approvedAgain.text()).toBe(true);
-    const finish = await trpcMutation(owner, 'guest.finalizeSession', {
-      token,
-      personId: anna.personId,
-      personToken: anna.personToken,
-    });
+    const finish = await trpcMutation(owner, 'guest.finalizeSession', { token });
     expect(finish.ok(), await finish.text()).toBe(true);
     const result = await trpcResult(await trpcQuery(owner, 'guest.getSplit', { token }));
     expect(result.receiptData.total).toBe(1001);
@@ -2979,7 +3038,6 @@ test('Issue 3.3: guest joins by name without account or email, shares a dish and
     const creatorClaim = await trpcMutation(owner, 'guest.claimItems', {
       token,
       personId: created.creator.personId,
-      personToken: created.creator.personToken,
       claimedItemIndices: [0],
     });
     expect(creatorClaim.ok(), await creatorClaim.text()).toBe(true);
@@ -3056,13 +3114,22 @@ test('Issue 3.3: guest joins by name without account or email, shares a dish and
       ['receipts.createManual', { groupId: 'not-a-member' }],
     ] as const) {
       const denied = await trpcMutation(page.request, proc, input);
-      const error = await trpcError(denied);
-      expect(error?.data?.code, proc).toBe('UNAUTHORIZED');
+      if (proc === 'guest.createClaimSession') {
+        expect(denied.status(), proc).toBe(403);
+        expect(await denied.json()).toEqual({ error: 'Не удалось подтвердить ключ браузера.' });
+        const enrolledGuest = await guestBrowserMutation(page, proc, input);
+        expect(enrolledGuest.status).toBe(403);
+        expect(enrolledGuest.body).toEqual({ error: 'Не удалось подтвердить ключ браузера.' });
+      } else {
+        expect(denied.status(), proc).toBe(401);
+        const error = await trpcError(denied);
+        expect(error?.data?.code, proc).toBe('UNAUTHORIZED');
+      }
     }
 
     // TASK-BILLOK-002 16–19: the obsolete direct-finalized creation
     // procedure must not exist, even for an authenticated user.
-    const removedLegacyCreate = await trpcMutation(page.request, 'guest.createSplit', {
+    const removedLegacyCreate = await trpcMutation(owner, 'guest.createSplit', {
       receiptData: { subtotal: 100, total: 100, tax: 0, tip: 0, currency: 'RUB' },
       items: [{ name: 'Чай', quantity: 1, unitPrice: 100, totalPrice: 100 }],
       people: [{ name: 'Борис' }],
@@ -3076,10 +3143,12 @@ test('Issue 3.3: guest joins by name without account or email, shares a dish and
 
 test('Issue 3.11: account binding, not guest token or name, controls mobile Registered vs Guest labels', async ({
   page,
+  browser,
 }) => {
   test.setTimeout(150_000);
   const creator = await authedContext(users.alice.email, users.alice.password);
-  const registeredGuest = await authedContext(users.bob.email, users.bob.password);
+  const anonymousDevice = await browser.newContext({ viewport: { width: 320, height: 740 }, isMobile: true });
+  const registeredDevice = await browser.newContext({ viewport: { width: 360, height: 740 }, isMobile: true });
   let token: string | undefined;
   try {
     const created = await trpcMutation(creator, 'guest.createClaimSession', {
@@ -3101,32 +3170,19 @@ test('Issue 3.11: account binding, not guest token or name, controls mobile Regi
     expect(initial.people.map((p: { isRegistered: boolean }) => p.isRegistered)).toEqual([true, false, false]);
     expect(initial.people[0].name).toBe(users.alice.name);
 
-    // Possessing a valid personal bearer credential without an account is
-    // NOT equivalent to a confirmed server-side registration.
-    const joinedAnonymous = await trpcMutation(page.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[1].id,
-      name: 'Гость с токеном',
-    });
-    expect(joinedAnonymous.ok(), await joinedAnonymous.text()).toBe(true);
-    const anonymousToken = (
-      JSON.parse(await joinedAnonymous.text()).result.data.json as {
-        personToken: string;
-      }
-    ).personToken;
-    expect(anonymousToken).toBeTruthy();
-
-    const joinedRegistered = await trpcMutation(registeredGuest, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[2].id,
-      name: 'Борис',
-    });
-    expect(joinedRegistered.ok(), await joinedRegistered.text()).toBe(true);
+    // A real anonymous key-bound session does not establish registration.
+    const anonymousPage = await anonymousDevice.newPage();
+    const anonymous = await joinBrowserGuest(anonymousPage, token, 'Гость с токеном', 1);
+    const anonymousToken = anonymous.personToken;
+    const registeredPage = await registeredDevice.newPage();
+    await loginWithPasskey(registeredPage, users.bob.email);
+    await joinBrowserGuest(registeredPage, token, 'Борис', 2);
+    await page.bringToFront();
 
     const serverView = await trpcResult(await trpcQuery(page.request, 'guest.getSession', { token }));
     expect(serverView.people.map((p: { isRegistered: boolean }) => p.isRegistered)).toEqual([true, false, true]);
     expect(serverView.people.map((p: { hasJoined: boolean }) => p.hasJoined)).toEqual([true, true, true]);
-    expect(JSON.stringify(serverView)).not.toContain(anonymousToken);
+    expect(JSON.stringify(serverView).includes(anonymousToken)).toBe(false);
     expect(JSON.stringify(serverView)).not.toContain('accountUserId');
 
     await page.goto('/split/' + token + '/claim');
@@ -3153,7 +3209,13 @@ test('Issue 3.11: account binding, not guest token or name, controls mobile Regi
       newName: 'Борис Незарегистрированный',
     });
     expect(rename.ok(), await rename.text()).toBe(true);
-    await expect(anonymousRow).toContainText('Борис Незарегистрированный', { timeout: 15_000 });
+    await anonymousPage.bringToFront();
+    await ensureReceiptTab(anonymousPage, 'people');
+    await expect(anonymousPage.getByTestId('guest-display-name-1')).toContainText('Борис Незарегистрированный', {
+      timeout: 15_000,
+    });
+    await page.bringToFront();
+    await expect(anonymousRow).toContainText('Борис Незарегистрированный', { timeout: 25_000 });
     await expect(anonymousRow.getByTestId('account-status-guest')).toBeVisible();
     await page.reload();
     await ensureReceiptTab(page, 'people');
@@ -3169,7 +3231,8 @@ test('Issue 3.11: account binding, not guest token or name, controls mobile Regi
     expect(final.people.map((p: { isRegistered: boolean }) => p.isRegistered)).toEqual([true, false, true]);
   } finally {
     if (token) await trpcMutation(creator, 'guest.expireSession', { token }).catch(() => undefined);
-    await registeredGuest.dispose();
+    await anonymousDevice.close();
+    await registeredDevice.close();
     await creator.dispose();
   }
 });
@@ -3331,25 +3394,11 @@ test('Issue 3.8.3: a clean Android browser restores exactly one guest, saved dis
     const initial = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
     const guestId = initial.people[1].id as string;
     const secondId = initial.people[2].id as string;
-    const joinedRes = await trpcMutation(page.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: guestId,
-      name: 'Андрей',
-    });
-    expect(joinedRes.ok(), await joinedRes.text()).toBe(true);
-    const joined = JSON.parse(await joinedRes.text()).result.data.json as {
-      personId: string;
-      personToken: string;
-    };
-    const secondRes = await trpcMutation(page.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: secondId,
-      name: 'Сергей',
-    });
-    expect(secondRes.ok(), await secondRes.text()).toBe(true);
-    const second = JSON.parse(await secondRes.text()).result.data.json as { personToken: string };
-
-    const saved = await trpcMutation(page.request, 'guest.claimItems', {
+    const joined = await joinBrowserGuest(page, token, 'Андрей', 1);
+    const switchPage = await switching.newPage();
+    const second = await joinBrowserGuest(switchPage, token, 'Сергей', 2);
+    await page.bringToFront();
+    const saved = await guestBrowserMutation(page, 'guest.claimItems', {
       token,
       personId: guestId,
       personToken: joined.personToken,
@@ -3357,14 +3406,14 @@ test('Issue 3.8.3: a clean Android browser restores exactly one guest, saved dis
       removeItemIndices: [],
       saveKey: '123e4567-e89b-42d3-a456-426614174083',
     });
-    expect(saved.ok(), await saved.text()).toBe(true);
-    const tipped = await trpcMutation(page.request, 'guest.setPersonalTip', {
+    expect(saved.status).toBe(200);
+    const tipped = await guestBrowserMutation(page, 'guest.setPersonalTip', {
       token,
       personId: guestId,
       personToken: joined.personToken,
       tipCents: 175,
     });
-    expect(tipped.ok(), await tipped.text()).toBe(true);
+    expect(tipped.status).toBe(200);
     const before = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
     expect(before.people).toHaveLength(3);
     expect(before.people[1]).toMatchObject({ id: guestId, personalLinkReady: true, tipCents: 175 });
@@ -3373,7 +3422,8 @@ test('Issue 3.8.3: a clean Android browser restores exactly one guest, saved dis
     const secret = await trpcMutation(creator, 'guest.getGuestPersonalLink', { token, personId: guestId });
     expect(secret.ok(), await secret.text()).toBe(true);
     const recoveryToken = (JSON.parse(await secret.text()).result.data.json as { personToken: string }).personToken;
-    expect(recoveryToken).toBe(joined.personToken);
+    expect(recoveryToken).toHaveLength(43);
+    expect(recoveryToken).not.toBe(joined.personToken);
     const cleanPage = await fresh.newPage();
     await cleanPage.goto('/split/' + token + '/claim#me=' + recoveryToken);
     expect(await cleanPage.evaluate((key) => localStorage.getItem(key), 'sharetab-claim:' + token)).toBeNull();
@@ -3382,8 +3432,11 @@ test('Issue 3.8.3: a clean Android browser restores exactly one guest, saved dis
     await expect.poll(() => cleanPage.url()).not.toContain('#me=');
     await cleanPage.getByTestId('personal-link-accept').click();
     await expect(cleanPage.getByTestId('claim-join-form')).toHaveCount(0, { timeout: 20_000 });
-    const persisted = await cleanPage.evaluate((key) => localStorage.getItem(key), 'sharetab-claim:' + token);
-    expect(persisted).toContain(recoveryToken);
+    const persisted = await browserGuestIdentity(cleanPage, token);
+    expect(persisted.name).toBe('Андрей');
+    expect(persisted.personToken).not.toBe(joined.personToken);
+    expect(JSON.stringify(persisted)).not.toContain(recoveryToken);
+    expect((await browserReceiptEvent(cleanPage, token, persisted.personToken)).status).toBe(200);
     await expect(cleanPage.getByTestId('personal-tip-input')).toHaveValue(/1[.,]75/);
     await fitsPhone(cleanPage);
 
@@ -3393,27 +3446,26 @@ test('Issue 3.8.3: a clean Android browser restores exactly one guest, saved dis
     await reopened.goto('/split/' + token + '/claim');
     await expect(reopened.getByTestId('claim-join-form')).toHaveCount(0, { timeout: 20_000 });
     await expect(reopened.getByTestId('personal-link-offer')).toHaveCount(0);
+    expect(await browserGuestIdentity(reopened, token)).toEqual(persisted);
+    await expect(reopened.getByTestId('personal-tip-input')).toHaveValue(/1[.,]75/);
     const after = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
     expect(after.people.map((p: { id: string }) => p.id)).toEqual(before.people.map((p: { id: string }) => p.id));
     expect(after.people[1]).toMatchObject({ id: guestId, tipCents: 175 });
     expect(after.assignments).toEqual(before.assignments);
-    const illegal = await trpcMutation(page.request, 'guest.joinGuestSlot', {
+    await page.bringToFront();
+    const illegal = await guestBrowserMutation(page, 'guest.joinGuestSlot', {
       token,
       slotId: guestId,
       name: 'Ещё один гость',
     });
-    expect(illegal.ok()).toBe(false);
-    expect((await trpcError(illegal))?.data?.code).toBe('CONFLICT');
+    expect(illegal.status).toBe(409);
+    expect(illegal.body.error.json.data.code).toBe('CONFLICT');
 
-    // If another person already uses this browser, the personal link must
-    // never silently replace their local identity. They can decline or
-    // explicitly accept switching, and both server person IDs stay intact.
-    const switchPage = await switching.newPage();
-    await switchPage.goto('/split/' + token + '/claim');
-    await switchPage.evaluate(({ key, saved }) => localStorage.setItem(key, saved), {
-      key: 'sharetab-claim:' + token,
-      saved: JSON.stringify({ name: 'Сергей', personToken: second.personToken }),
-    });
+    // The second person was actually enrolled on this browser. No copied
+    // selector can grant their identity to a new device.
+    await switchPage.bringToFront();
+    expect((await browserReceiptEvent(switchPage, token, second.personToken)).status).toBe(200);
+    expect((await browserReceiptEvent(switchPage, token, persisted.personToken)).status).toBe(404);
     await switchPage.goto('about:blank');
     await switchPage.goto('/split/' + token + '/claim#me=' + recoveryToken);
     await expect(switchPage.getByTestId('personal-link-offer-replaces')).toContainText('Сергей', {
@@ -3432,18 +3484,28 @@ test('Issue 3.8.3: a clean Android browser restores exactly one guest, saved dis
     });
     await switchPage.getByTestId('personal-link-accept').click();
     await expect(switchPage.getByTestId('claim-join-form')).toHaveCount(0, { timeout: 20_000 });
-    expect(await switchPage.evaluate((key) => localStorage.getItem(key), 'sharetab-claim:' + token)).toContain(
-      recoveryToken,
-    );
+    const receiptToken = token;
+    await expect
+      .poll(async () => (await browserGuestIdentity(switchPage, receiptToken)).name, { timeout: 20000 })
+      .toBe('Андрей');
+    const switched = await browserGuestIdentity(switchPage, token);
+    expect(switched.name).toBe('Андрей');
+    expect(switched.personToken).not.toBe(second.personToken);
+    expect(switched.personToken).not.toBe(persisted.personToken);
+    expect(JSON.stringify(switched)).not.toContain(recoveryToken);
     await fitsPhone(switchPage);
 
-    // Another participant's token remains bound to their separate person ID.
-    const secondResume = await trpcMutation(page.request, 'guest.resumeSession', {
+    // Explicit local switching does not merge or revoke the other person.
+    const secondResume = await guestBrowserMutation(switchPage, 'guest.resumeSession', {
       token,
       personToken: second.personToken,
     });
-    expect(secondResume.ok(), await secondResume.text()).toBe(true);
-    expect((JSON.parse(await secondResume.text()).result.data.json as { personId: string }).personId).toBe(secondId);
+    expect(secondResume.status).toBe(200);
+    expect(secondResume.body.result.data.json.personId).toBe(secondId);
+    const final = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
+    expect(final.people.map((p: { id: string }) => p.id)).toEqual(before.people.map((p: { id: string }) => p.id));
+    expect(final.assignments).toEqual(before.assignments);
+    expect(final.people[1].tipCents).toBe(175);
   } finally {
     if (token) await trpcMutation(creator, 'guest.expireSession', { token }).catch(() => undefined);
     await fresh.close();
@@ -3471,35 +3533,43 @@ test('Issue 3.8.3: mobile recovery survives first-load outage and failed persona
     token = (JSON.parse(await res.text()).result.data.json as { shareToken: string }).shareToken;
     const info = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
     const id = info.people[1].id as string;
-    const joinedRes = await trpcMutation(page.request, 'guest.joinGuestSlot', { token, slotId: id, name: 'Олег' });
-    expect(joinedRes.ok(), await joinedRes.text()).toBe(true);
-    const joined = JSON.parse(await joinedRes.text()).result.data.json as { personToken: string };
-    const saved = await trpcMutation(page.request, 'guest.editPersonName', {
+    const joined = await joinBrowserGuest(page, token, 'Олег', 1);
+    const saved = await guestBrowserMutation(page, 'guest.editPersonName', {
       token,
       targetId: id,
       personToken: joined.personToken,
       newName: 'Олег П.',
     });
-    expect(saved.ok(), await saved.text()).toBe(true);
+    expect(saved.status).toBe(200);
+    const link = await trpcMutation(creator, 'guest.getGuestPersonalLink', { token, personId: id });
+    expect(link.ok(), await link.text()).toBe(true);
+    const recoveryToken = (await link.json()).result.data.json.personToken as string;
+    expect(recoveryToken).toHaveLength(43);
+    expect(recoveryToken).not.toBe(joined.personToken);
 
     const guest = await clean.newPage();
     const failsSession = (url: URL) => url.pathname.includes('guest.getSession');
-    const failsResume = (url: URL) => url.pathname.includes('guest.resumeSession');
-    await guest.route(failsSession, (route) => route.fulfill({ status: 503, body: 'temporarily unavailable' }));
-    await guest.goto('/split/' + token + '/claim#me=' + joined.personToken);
+    const failsPreview = (url: URL) => url.pathname === '/api/guest/session/exchange';
+    await clean.route(failsSession, (route) => route.fulfill({ status: 503, body: 'temporarily unavailable' }));
+    await guest.goto('/split/' + token + '/claim#me=' + recoveryToken);
     await expect(guest.getByTestId('claim-network-retry')).toBeVisible({ timeout: 30_000 });
     await expect(guest.getByTestId('claim-retry-load')).toBeVisible();
-    expect(guest.url()).toContain('#me=' + joined.personToken);
-    await guest.unroute(failsSession);
-    await guest.route(failsResume, (route) => route.fulfill({ status: 503, body: 'temporarily unavailable' }));
+    expect(guest.url()).toContain('#me=' + recoveryToken);
+    await clean.unroute(failsSession);
+    await clean.route(failsPreview, (route) => route.fulfill({ status: 503, body: 'temporarily unavailable' }));
     await guest.getByTestId('claim-retry-load').click();
     await expect(guest.getByTestId('personal-link-retry')).toBeVisible({ timeout: 30_000 });
-    expect(guest.url()).toContain('#me=' + joined.personToken);
-    await guest.unroute(failsResume);
+    expect(guest.url()).toContain('#me=' + recoveryToken);
+    await clean.unroute(failsPreview);
     await guest.getByTestId('personal-link-retry-btn').click();
     await expect(guest.getByTestId('personal-link-offer')).toContainText('Олег П.', { timeout: 20_000 });
     await guest.getByTestId('personal-link-accept').click();
     await expect(guest.getByTestId('claim-join-form')).toHaveCount(0, { timeout: 20_000 });
+    const recovered = await browserGuestIdentity(guest, token);
+    expect(recovered.name).toBe('Олег П.');
+    expect(recovered.personToken).not.toBe(joined.personToken);
+    expect(JSON.stringify(recovered)).not.toContain(recoveryToken);
+    expect((await browserReceiptEvent(guest, token, recovered.personToken)).status).toBe(200);
     await fitsPhone(guest);
     const after = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
     expect(after.people).toHaveLength(2);
@@ -3523,6 +3593,11 @@ test('Issue 3.8.2: only a receipt creator can reveal and copy a saved guest link
     hasTouch: true,
     permissions: ['clipboard-read', 'clipboard-write'],
   });
+  const recoveryBrowser = await browser.newContext({
+    viewport: { width: 320, height: 740 },
+    isMobile: true,
+    hasTouch: true,
+  });
   let token: string | undefined;
   try {
     const response = await trpcMutation(creator, 'guest.createClaimSession', {
@@ -3535,29 +3610,23 @@ test('Issue 3.8.2: only a receipt creator can reveal and copy a saved guest link
     token = (JSON.parse(await response.text()).result.data.json as { shareToken: string }).shareToken;
     const initial = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
     const guestId = initial.people[1].id as string;
-    const guestJoined = await trpcMutation(page.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: guestId,
-      name: 'Андрей',
-    });
-    expect(guestJoined.ok(), await guestJoined.text()).toBe(true);
-    const joined = JSON.parse(await guestJoined.text()).result.data.json as { personToken: string; personId: string };
-    expect(joined.personId).toBe(guestId);
+    const joined = await joinBrowserGuest(page, token, 'Андрей', 1);
+    expect((await browserReceiptEvent(page, token, joined.personToken)).status).toBe(200);
 
     const tooEarly = await trpcMutation(creator, 'guest.getGuestPersonalLink', { token, personId: guestId });
     expect(tooEarly.ok()).toBe(false);
     expect((await trpcError(tooEarly))?.data?.code).toBe('PRECONDITION_FAILED');
-    const anonymous = await trpcMutation(page.request, 'guest.getGuestPersonalLink', { token, personId: guestId });
-    expect(anonymous.ok()).toBe(false);
-    expect((await trpcError(anonymous))?.data?.code).toBe('UNAUTHORIZED');
+    const anonymous = await guestBrowserMutation(page, 'guest.getGuestPersonalLink', { token, personId: guestId });
+    expect(anonymous.status).toBe(401);
+    expect(anonymous.body.error.json.data.code).toBe('UNAUTHORIZED');
 
-    const selfSave = await trpcMutation(page.request, 'guest.editPersonName', {
+    const selfSave = await guestBrowserMutation(page, 'guest.editPersonName', {
       token,
       targetId: guestId,
       personToken: joined.personToken,
       newName: 'Андрей П.',
     });
-    expect(selfSave.ok(), await selfSave.text()).toBe(true);
+    expect(selfSave.status).toBe(200);
     const after = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
     expect(after.people[1]).toMatchObject({ id: guestId, personalLinkReady: true, name: 'Андрей П.' });
     expect(JSON.stringify(after)).not.toContain(joined.personToken);
@@ -3581,7 +3650,12 @@ test('Issue 3.8.2: only a receipt creator can reveal and copy a saved guest link
     await expect(revealed).toBeVisible();
     const personalUrl = await revealed.inputValue();
     expect(personalUrl).toContain('/split/' + token + '/claim#me=');
-    expect(personalUrl).toContain(joined.personToken);
+    const linkSecret = new URL(personalUrl).hash.slice('#me='.length);
+    expect(linkSecret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(linkSecret).not.toBe(joined.personToken);
+    const creatorLink = await trpcMutation(creator, 'guest.getGuestPersonalLink', { token, personId: guestId });
+    expect(creatorLink.ok()).toBe(true);
+    expect((await creatorLink.json()).result.data.json.personToken).toBe(linkSecret);
     await ensureReceiptTab(ownerPage, 'links');
     await ownerPage.getByTestId('creator-guest-link-copy-1').click();
     await expect(ownerPage.getByText('Персональная ссылка гостя скопирована.')).toBeVisible();
@@ -3634,13 +3708,18 @@ test('Issue 3.8.2: only a receipt creator can reveal and copy a saved guest link
     await expect(ownerPage.getByTestId('claim-tab-items')).toHaveAttribute('aria-selected', 'true');
     await ownerPage.getByTestId('claim-tab-items').press('End');
     await expect(ownerPage.getByTestId('claim-tab-links')).toHaveAttribute('aria-selected', 'true');
-    await page.goto(personalUrl);
-    await expect(page.getByTestId('personal-link-offer')).toBeVisible({ timeout: 20_000 });
-    await page.getByTestId('personal-link-accept').click();
-    await expect(page.getByTestId('finalized-bill-total')).toBeVisible();
-    await ensureReceiptTab(page, 'links');
-    await expect(page.getByTestId('personal-link-btn')).toBeVisible();
-    await expect(page.getByTestId('creator-personal-links')).toHaveCount(0);
+    const recoveredPage = await recoveryBrowser.newPage();
+    await recoveredPage.goto(personalUrl);
+    await expect(recoveredPage.getByTestId('personal-link-offer')).toBeVisible({ timeout: 20_000 });
+    await recoveredPage.getByTestId('personal-link-accept').click();
+    await expect(recoveredPage.getByTestId('finalized-bill-total')).toBeVisible();
+    const recovered = await browserGuestIdentity(recoveredPage, token);
+    expect(recovered.name).toBe('Андрей П.');
+    expect(recovered.personToken).not.toBe(joined.personToken);
+    expect(recovered.personToken).not.toBe(linkSecret);
+    await ensureReceiptTab(recoveredPage, 'links');
+    await expect(recoveredPage.getByTestId('personal-link-btn')).toBeVisible();
+    await expect(recoveredPage.getByTestId('creator-personal-links')).toHaveCount(0);
     const unchanged = await trpcResult(await trpcQuery(creator, 'guest.getSplit', { token }));
     expect(unchanged.summary).toEqual(snapshot.summary);
     expect(unchanged.assignments).toEqual(snapshot.assignments);
@@ -3648,35 +3727,36 @@ test('Issue 3.8.2: only a receipt creator can reveal and copy a saved guest link
     // Partial and fully received payments (author is a debtor, guest is the payer).
     const debt = snapshot.summary.find((row: { personIndex: number }) => row.personIndex === 0).total;
     expect(debt).toBeGreaterThan(1);
-    const payment = { token, personId: guestId, personToken: joined.personToken, debtorId: initial.people[0].id };
+    const payment = { token, personId: guestId, personToken: recovered.personToken, debtorId: initial.people[0].id };
     const amounts = [1, debt - 1];
     for (const receivedAmountCents of amounts) {
-      const transfer = await trpcMutation(page.request, 'guest.recordGuestPaymentReceived', {
+      await recoveredPage.bringToFront();
+      const transfer = await guestBrowserMutation(recoveredPage, 'guest.recordGuestPaymentReceived', {
         ...payment,
         requestId: randomUUID(),
         receivedAmountCents,
       });
-      expect(transfer.ok(), await transfer.text()).toBe(true);
-      const review = await trpcResult(
-        await trpcMutation(page.request, 'guest.getMyPayerPaymentReview', {
-          token,
-          personId: guestId,
-          personToken: joined.personToken,
-        }),
-      );
+      expect(transfer.status).toBe(200);
+      const review = await guestBrowserMutation(recoveredPage, 'guest.getMyPayerPaymentReview', {
+        token,
+        personId: guestId,
+        personToken: recovered.personToken,
+      });
+      expect(review.status).toBe(200);
+      expect(review.body.result.data.json.payments).toBeInstanceOf(Array);
       await ownerPage.reload({ waitUntil: 'domcontentloaded' });
       await expect(ownerPage.getByTestId('finalized-bill-total')).toBeVisible({ timeout: 20_000 });
       await ensureReceiptTab(ownerPage, 'links');
       await ownerPage.getByTestId('creator-guest-link-open-1').click();
       await expect(ownerPage.getByTestId('creator-guest-link-url-1')).toHaveValue(personalUrl);
-      const again = await trpcResult(
-        await trpcMutation(page.request, 'guest.getMyPayerPaymentReview', {
-          token,
-          personId: guestId,
-          personToken: joined.personToken,
-        }),
-      );
-      expect(again).toEqual(review);
+      await recoveredPage.bringToFront();
+      const again = await guestBrowserMutation(recoveredPage, 'guest.getMyPayerPaymentReview', {
+        token,
+        personId: guestId,
+        personToken: recovered.personToken,
+      });
+      expect(again.status).toBe(200);
+      expect(again.body.result.data.json).toEqual(review.body.result.data.json);
     }
     await ownerPage.goto('/splits');
     const card = ownerPage.getByTestId('split-card-' + snapshot.id);
@@ -3688,6 +3768,7 @@ test('Issue 3.8.2: only a receipt creator can reveal and copy a saved guest link
     await expect(ownerPage.getByTestId('creator-guest-link-url-1')).toHaveValue(personalUrl);
   } finally {
     if (token) await trpcMutation(creator, 'guest.expireSession', { token }).catch(() => undefined);
+    await recoveryBrowser.close();
     await creatorBrowser.close();
     await creator.dispose();
   }
@@ -3814,13 +3895,21 @@ test('Issue 3.7.2: parallel devices reserve one fixed guest slot once; others ke
     const slot1 = before.people[1].id as string;
     const slot2 = before.people[2].id as string;
 
+    const otherPage = await other.newPage();
+    await Promise.all(
+      [page, otherPage].map(async (device) => {
+        await device.goto('/split/' + token + '/claim');
+        await expect(device.getByTestId('claim-join-form')).toBeVisible();
+        await prepareGuestApiJoin(device);
+      }),
+    );
     const proposals = [
-      { ctx: page.request, name: 'Андрей', key: '123e4567-e89b-42d3-a456-426614174001' },
-      { ctx: other.request, name: 'Борис', key: '123e4567-e89b-42d3-a456-426614174002' },
+      { device: page, name: 'Андрей', key: '123e4567-e89b-42d3-a456-426614174001' },
+      { device: otherPage, name: 'Борис', key: '123e4567-e89b-42d3-a456-426614174002' },
     ];
     const attempts = await Promise.all(
       proposals.map((entry) =>
-        trpcMutation(entry.ctx, 'guest.joinGuestSlot', {
+        guestBrowserMutation(entry.device, 'guest.joinGuestSlot', {
           token,
           slotId: slot1,
           name: entry.name,
@@ -3828,31 +3917,49 @@ test('Issue 3.7.2: parallel devices reserve one fixed guest slot once; others ke
         }),
       ),
     );
-    const successes = attempts.map((result, index) => (result.ok() ? index : -1)).filter((index) => index >= 0);
+    const successes = attempts
+      .map((result, index) => (result.status === 200 ? index : -1))
+      .filter((index) => index >= 0);
     expect(successes).toHaveLength(1);
     const winner = successes[0]!;
     const loser = 1 - winner;
-    const refused = await trpcError(attempts[loser]!);
+    const refused = attempts[loser]!.body.error.json;
     expect(refused?.data?.code).toBe('CONFLICT');
 
-    const winnerJoined = JSON.parse(await attempts[winner]!.text()).result.data.json as {
+    const winnerJoined = attempts[winner]!.body.result.data.json as {
       personId: string;
       personToken: string;
       name: string;
     };
     expect(winnerJoined.personId).toBe(slot1);
     expect(winnerJoined.name).toBe(proposals[winner]!.name);
-    expect(winnerJoined.personToken).toMatch(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/);
-    expect(Buffer.from(winnerJoined.personToken, 'base64url')).toHaveLength(32);
+    expect(winnerJoined.personToken).toMatch(/^[a-f0-9-]{36}$/);
+    const sameKey = await guestBrowserMutation(proposals[winner]!.device, 'guest.joinGuestSlot', {
+      token,
+      slotId: slot1,
+      name: proposals[winner]!.name,
+      joinKey: proposals[winner]!.key,
+    });
+    expect(sameKey.status).toBe(200);
+    expect(sameKey.body.result.data.json).toEqual(winnerJoined);
+    const copiedJoin = await guestBrowserMutation(proposals[loser]!.device, 'guest.joinGuestSlot', {
+      token,
+      slotId: slot1,
+      name: proposals[winner]!.name,
+      joinKey: proposals[winner]!.key,
+    });
+    expect(copiedJoin.status).toBe(403);
+    expect((await browserReceiptEvent(proposals[winner]!.device, token, winnerJoined.personToken)).status).toBe(200);
+    expect((await browserReceiptEvent(proposals[loser]!.device, token, winnerJoined.personToken)).status).toBe(404);
 
     // Losing the competition for Guest 1 does not block Guest 2.
-    const loserRes = await trpcMutation(proposals[loser]!.ctx, 'guest.joinGuestSlot', {
+    const loserRes = await guestBrowserMutation(proposals[loser]!.device, 'guest.joinGuestSlot', {
       token,
       slotId: slot2,
       name: proposals[loser]!.name,
     });
-    expect(loserRes.ok(), await loserRes.text()).toBe(true);
-    const loserJoined = JSON.parse(await loserRes.text()).result.data.json as {
+    expect(loserRes.status).toBe(200);
+    const loserJoined = loserRes.body.result.data.json as {
       personId: string;
       personToken: string;
       name: string;
@@ -3861,14 +3968,14 @@ test('Issue 3.7.2: parallel devices reserve one fixed guest slot once; others ke
 
     // A returning guest retains the first personId even when choosing a
     // different slot in the request (the bearer cannot create a second row).
-    const repeatedRes = await trpcMutation(proposals[winner]!.ctx, 'guest.joinGuestSlot', {
+    const repeatedRes = await guestBrowserMutation(proposals[winner]!.device, 'guest.joinGuestSlot', {
       token,
       slotId: slot2,
       name: 'Другое',
       personToken: winnerJoined.personToken,
     });
-    expect(repeatedRes.ok(), await repeatedRes.text()).toBe(true);
-    const repeated = JSON.parse(await repeatedRes.text()).result.data.json;
+    expect(repeatedRes.status).toBe(200);
+    const repeated = repeatedRes.body.result.data.json;
     expect(repeated.personId).toBe(slot1);
     expect(repeated.personToken).toBe(winnerJoined.personToken);
 
@@ -3895,9 +4002,9 @@ test('Issue 3.7.2: parallel devices reserve one fixed guest slot once; others ke
     expect(JSON.stringify(after.people)).not.toContain('personToken');
     expect(JSON.stringify(after.people)).not.toContain('accountUserId');
 
-    const legacy = await trpcMutation(page.request, 'guest.joinSession', { token, name: 'Лишний' });
-    expect(legacy.ok()).toBe(false);
-    expect((await trpcError(legacy))?.data?.code).toBe('BAD_REQUEST');
+    const legacy = await guestBrowserMutation(page, 'guest.joinSession', { token, name: 'Лишний' });
+    expect(legacy.status).toBe(400);
+    expect(legacy.body.error.json.data.code).toBe('BAD_REQUEST');
   } finally {
     if (token) await trpcMutation(creator, 'guest.expireSession', { token }).catch(() => undefined);
     await other.close();
@@ -3938,21 +4045,24 @@ test('Issue 3.6.2: creator renames unjoined guests on mobile; guests can edit on
 
     await loginWithPasskey(ownerPage, users.alice.email);
     await ownerPage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
-    await expect(ownerPage.getByTestId('claim-join-form')).toBeVisible();
+    // Account-only authority also works before any browser guest selector is recovered.
+    const accountRename = await trpcMutation(owner, 'guest.editPersonName', {
+      token,
+      targetId: guestId,
+      newName: 'Андрей',
+    });
+    expect(accountRename.ok(), await accountRename.text()).toBe(true);
+    await browserGuestIdentity(ownerPage, token);
     await ensureReceiptTab(ownerPage, 'people');
-    await expect(ownerPage.getByTestId('creator-edit-person-1')).toBeVisible();
-    await ensureReceiptTab(ownerPage, 'people');
-    await ownerPage.getByTestId('creator-edit-person-1').click();
-    await ownerPage.getByTestId('creator-edit-name-input-1').fill('Андрей');
-    await ownerPage.getByTestId('creator-save-name-1').click();
-    await ensureReceiptTab(ownerPage, 'people');
-    await expect(ownerPage.getByTestId('creator-edit-person-1')).toBeVisible();
-    await expect(ownerPage.getByTestId('invited-person-1')).toContainText('Андрей');
-    await ensureReceiptTab(ownerPage, 'people');
-    await ownerPage.getByTestId('creator-edit-person-1').click();
-    await ownerPage.getByTestId('creator-edit-name-input-1').fill('Андрей П.');
-    await ownerPage.getByTestId('creator-save-name-1').click();
-    await expect(ownerPage.getByTestId('invited-person-1')).toContainText('Андрей П.');
+    await expect(ownerPage.getByTestId('guest-display-name-1')).toContainText('Андрей');
+    await ownerPage.getByTestId('edit-person-1').click();
+    await ownerPage.getByTestId('edit-name-input-1').fill('Андрей П.');
+    await ownerPage
+      .getByTestId('edit-name-input-1')
+      .locator('xpath=ancestor::form')
+      .getByRole('button', { name: 'Сохранить имя' })
+      .click();
+    await expect(ownerPage.getByTestId('guest-display-name-1')).toContainText('Андрей П.');
     await fitsPhone(ownerPage);
 
     const after = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
@@ -3972,10 +4082,17 @@ test('Issue 3.6.2: creator renames unjoined guests on mobile; guests can edit on
     expect(denied.ok()).toBe(false);
     expect((await trpcError(denied))?.data?.code).toBe('FORBIDDEN');
 
-    const joined = await joinGuestSession(page.request, { token, name: 'Андрей П.' });
-    expect(joined.personId).toBe(guestId);
-    await rememberClaimIdentity(page.context(), token, { name: joined.name, personToken: joined.personToken });
-    await page.reload({ waitUntil: 'domcontentloaded' });
+    const joined = await joinBrowserGuest(page, token, 'Андрей П.');
+    const joinedState = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+    expect(joinedState.people[1]).toMatchObject({ id: guestId, hasJoined: true });
+    const deniedForeign = await guestBrowserMutation(page, 'guest.editPersonName', {
+      token,
+      personToken: joined.personToken,
+      targetId: before.people[2].id,
+      newName: 'Чужое',
+    });
+    expect(deniedForeign.status).toBe(403);
+    expect(deniedForeign.body.error.json.data.code).toBe('FORBIDDEN');
     // The guest's own edit controls live only in the restored member view.
     await expect(page.getByTestId('claim-people-panel')).toBeAttached({ timeout: 20_000 });
     await expect(page.getByTestId('claim-join-form')).toHaveCount(0);
@@ -3986,11 +4103,17 @@ test('Issue 3.6.2: creator renames unjoined guests on mobile; guests can edit on
 
     // Creator can still correct the claimed guest's name. The guest keeps
     // their personId/token and sees the update without refreshing.
+    await ownerPage.bringToFront();
     await ensureReceiptTab(ownerPage, 'people');
-    await ownerPage.getByTestId('creator-edit-person-1').click();
-    await ownerPage.getByTestId('creator-edit-name-input-1').fill('Андрей Иванов');
-    await ownerPage.getByTestId('creator-save-name-1').click();
-    await expect(ownerPage.getByTestId('invited-person-1')).toContainText('Андрей Иванов');
+    await ownerPage.getByTestId('edit-person-1').click();
+    await ownerPage.getByTestId('edit-name-input-1').fill('Андрей Иванов');
+    await ownerPage
+      .getByTestId('edit-name-input-1')
+      .locator('xpath=ancestor::form')
+      .getByRole('button', { name: 'Сохранить имя' })
+      .click();
+    await expect(ownerPage.getByTestId('guest-display-name-1')).toContainText('Андрей Иванов');
+    await page.bringToFront();
     await expect(page.getByText('Ваше имя в этом чеке изменено: Андрей Иванов')).toBeVisible({ timeout: 25_000 });
     const finalState = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
     expect(finalState.people[1]).toMatchObject({ id: guestId, name: 'Андрей Иванов', hasJoined: true });
@@ -4041,27 +4164,35 @@ test('Issue 3.6: simultaneous mobile guests cannot claim the same Unicode-normal
 
     // Two independent devices race to occupy the *same* pre-seeded person.
     // The single GuestSplit-row transaction must grant one token, not two.
+    const secondPage = await second.newPage();
+    await Promise.all(
+      [page, secondPage].map(async (device) => {
+        await device.goto('/split/' + token + '/claim');
+        await expect(device.getByTestId('claim-join-form')).toBeVisible();
+        await prepareGuestApiJoin(device);
+      }),
+    );
     const attempts = await Promise.all([
-      trpcMutation(page.request, 'guest.joinSession', { token, name: ' Алексей ' }),
-      trpcMutation(second.request, 'guest.joinSession', { token, name: 'алексей' }),
+      guestBrowserMutation(page, 'guest.joinSession', { token, name: ' Алексей ' }),
+      guestBrowserMutation(secondPage, 'guest.joinSession', { token, name: 'алексей' }),
     ]);
-    expect(attempts.filter((response) => response.ok())).toHaveLength(1);
-    const denied = attempts.find((response) => !response.ok())!;
-    expect((await trpcError(denied))?.data?.messageKey).toBe('joinNameTaken');
+    expect(attempts.filter((response) => response.status === 200)).toHaveLength(1);
+    const denied = attempts.find((response) => response.status !== 200)!;
+    expect(denied.body.error.json.data.messageKey).toBe('joinNameTaken');
 
-    const joinIvan = await trpcMutation(second.request, 'guest.joinSession', { token, name: 'Иван' });
-    const ivanRaw = await joinIvan.text();
-    expect(joinIvan.ok(), ivanRaw).toBe(true);
-    const ivan = JSON.parse(ivanRaw).result.data.json as { personId: string; personToken: string };
+    const ivanPage = attempts[0]!.status === 200 ? secondPage : page;
+    const joinIvan = await guestBrowserMutation(ivanPage, 'guest.joinSession', { token, name: 'Иван' });
+    expect(joinIvan.status).toBe(200);
+    const ivan = joinIvan.body.result.data.json as { personId: string; personToken: string };
 
-    const renameCollision = await trpcMutation(second.request, 'guest.editPersonName', {
+    const renameCollision = await guestBrowserMutation(ivanPage, 'guest.editPersonName', {
       token,
       targetId: ivan.personId,
       personToken: ivan.personToken,
       newName: ' аЛЕксЕЙ ',
     });
-    expect(renameCollision.ok()).toBe(false);
-    expect((await trpcError(renameCollision))?.data?.messageKey).toBe('nameTaken');
+    expect(renameCollision.status).toBe(409);
+    expect(renameCollision.body.error.json.data.messageKey).toBe('nameTaken');
 
     const data = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
     expect(data.people.map((person: { name: string }) => person.name)).toEqual(['Анна', 'Алексей', 'Иван']);
@@ -4073,13 +4204,13 @@ test('Issue 3.6: simultaneous mobile guests cannot claim the same Unicode-normal
     expect(data.receiptData.total).toBe(1001);
 
     // A longer qualifying name is distinct and may be assigned in this receipt.
-    const renamed = await trpcMutation(second.request, 'guest.editPersonName', {
+    const renamed = await guestBrowserMutation(ivanPage, 'guest.editPersonName', {
       token,
       targetId: ivan.personId,
       personToken: ivan.personToken,
       newName: 'Алексей П.',
     });
-    expect(renamed.ok(), await renamed.text()).toBe(true);
+    expect(renamed.status).toBe(200);
     await page.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
     await expect(page.getByText('Алексей П.').first()).toBeVisible({ timeout: 15_000 });
     await fitsPhone(page);
@@ -4136,7 +4267,6 @@ test('Issue 3.12: two guest devices count as one; joins, name changes and roles 
     const ownerPage = await creatorDevice.newPage();
 
     await loginWithPasskey(ownerPage, users.alice.email);
-    await rememberClaimIdentity(creatorDevice, token, created.creator);
     await ownerPage.goto('/split/' + token + '/claim');
     // A public invitation preview has its own default People tab. Wait for the
     // authenticated organizer's view before checking the presence counters.
@@ -4154,29 +4284,31 @@ test('Issue 3.12: two guest devices count as one; joins, name changes and roles 
       'Плательщик',
     );
 
-    const joinOne = await trpcMutation(page.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: firstId,
-      name: 'Борис',
-    });
-    expect(joinOne.ok(), await joinOne.text()).toBe(true);
-    const first = JSON.parse(await joinOne.text()).result.data.json as {
-      name: string;
-      personToken: string;
-      personId: string;
-    };
-    expect(first.personId).toBe(firstId);
+    const first = await joinBrowserGuest(page, token, 'Борис', 1);
     await expect(count('waiting')).toHaveText('1', { timeout: 25_000 });
     await expect(count('joined')).toHaveText('1', { timeout: 25_000 });
     await expect(ownerPage.getByTestId('presence-person-' + firstId)).toContainText('Борис');
-
-    await rememberClaimIdentity(page.context(), token, first);
-    await rememberClaimIdentity(secondGuestDevice, token, first);
-    await page.goto('/split/' + token + '/claim');
+    const saved = await guestBrowserMutation(page, 'guest.claimItems', {
+      token,
+      personId: firstId,
+      personToken: first.personToken,
+      addItemIndices: [0],
+    });
+    expect(saved.status).toBe(200);
+    const link = await trpcMutation(owner, 'guest.getGuestPersonalLink', { token, personId: firstId });
+    expect(link.ok()).toBe(true);
+    const secret = (await link.json()).result.data.json.personToken as string;
+    expect(secret).toHaveLength(43);
+    expect(secret).not.toBe(first.personToken);
     const otherGuestPage = await secondGuestDevice.newPage();
-    await otherGuestPage.goto('/split/' + token + '/claim');
-    await expect(page.getByTestId('claim-join-form')).toHaveCount(0, { timeout: 20_000 });
-    await expect(otherGuestPage.getByTestId('claim-join-form')).toHaveCount(0, { timeout: 20_000 });
+    await otherGuestPage.goto('/split/' + token + '/claim#me=' + secret);
+    await expect(otherGuestPage.getByTestId('personal-link-offer')).toBeVisible({ timeout: 20_000 });
+    await otherGuestPage.getByTestId('personal-link-accept').click();
+    await expect(otherGuestPage.getByTestId('claim-item-0')).toBeVisible({ timeout: 20_000 });
+    const recovered = await browserGuestIdentity(otherGuestPage, token);
+    expect(recovered.personToken).not.toBe(first.personToken);
+    expect((await browserReceiptEvent(otherGuestPage, token, first.personToken)).status).toBe(404);
+    expect((await browserReceiptEvent(otherGuestPage, token, recovered.personToken)).status).toBe(200);
     await expect(count('online')).toHaveText('1', { timeout: 25_000 });
     // Both browsers have separate device heartbeats but one immutable personId.
     await expect(count('joined')).toHaveText('1');
@@ -4196,12 +4328,23 @@ test('Issue 3.12: two guest devices count as one; joins, name changes and roles 
     await ensureReceiptTab(otherGuestPage, 'people');
     await expect(otherGuestPage.getByText('Борис П.').first()).toBeVisible({ timeout: 25_000 });
 
-    const joinTwo = await trpcMutation(page.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: secondId,
-      name: 'Сергей',
-    });
-    expect(joinTwo.ok(), await joinTwo.text()).toBe(true);
+    // Third independent device joins without a mounted member view or heartbeat.
+    const third = await browser.newContext({ viewport: { width: 360, height: 700 }, isMobile: true });
+    try {
+      const thirdPage = await third.newPage();
+      await thirdPage.goto('/split/' + token + '/claim');
+      await expect(thirdPage.getByTestId('claim-join-form')).toBeVisible();
+      await prepareGuestApiJoin(thirdPage);
+      const joinTwo = await guestBrowserMutation(thirdPage, 'guest.joinGuestSlot', {
+        token,
+        slotId: secondId,
+        name: 'Сергей',
+      });
+      expect(joinTwo.status).toBe(200);
+      expect(joinTwo.body.result.data.json.personId).toBe(secondId);
+    } finally {
+      await third.close();
+    }
     await expect(count('invited')).toHaveText('2', { timeout: 25_000 });
     await expect(count('waiting')).toHaveText('0', { timeout: 25_000 });
     await expect(count('joined')).toHaveText('2', { timeout: 25_000 });
@@ -4266,31 +4409,15 @@ test('Issue 3.15: receipt corrections recalculate claims and known pieces on thr
     };
     token = created.shareToken;
     const initial = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
-    const first = await trpcMutation(page.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[1].id,
-      name: 'Анна',
-    });
-    expect(first.ok(), await first.text()).toBe(true);
-    const anna = JSON.parse(await first.text()).result.data.json;
-    const second = await trpcMutation(guestDevice.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[2].id,
-      name: 'Борис',
-    });
-    expect(second.ok(), await second.text()).toBe(true);
-    const boris = JSON.parse(await second.text()).result.data.json;
-    await rememberClaimIdentity(page.context(), token, anna);
     await page.setViewportSize({ width: 393, height: 760 });
-    await rememberClaimIdentity(guestDevice, token, boris);
-    const creatorPage = await creatorDevice.newPage();
-
-    await loginWithPasskey(creatorPage, users.alice.email);
-    await rememberClaimIdentity(creatorDevice, token, created.creator);
-    await creatorPage.goto('/split/' + token + '/claim');
-    await page.goto('/split/' + token + '/claim');
     const guestPage = await guestDevice.newPage();
-    await guestPage.goto('/split/' + token + '/claim');
+    const a = await joinBrowserGuest(page, token, 'Анна', 1);
+    const b = await joinBrowserGuest(guestPage, token, 'Борис', 2);
+    const anna = { personId: initial.people[1].id as string, personToken: a.personToken };
+    const boris = { personId: initial.people[2].id as string, personToken: b.personToken };
+    const creatorPage = await creatorDevice.newPage();
+    await loginWithPasskey(creatorPage, users.alice.email);
+    await creatorPage.goto('/split/' + token + '/claim');
     for (const viewer of [creatorPage, page, guestPage]) {
       await ensureReceiptTab(viewer, 'items');
       await expect(viewer.getByTestId('claim-allocation-summary')).toBeVisible({ timeout: 25_000 });
@@ -4299,25 +4426,25 @@ test('Issue 3.15: receipt corrections recalculate claims and known pieces on thr
       await expect(viewer.getByTestId('claim-distributed-total')).toContainText('8,00');
       await expect(viewer.getByTestId('claim-distribution-status')).toContainText('ещё никто не выбрал');
     }
-    const aSave = await trpcMutation(page.request, 'guest.claimItems', {
+    const aSave = await guestBrowserMutation(page, 'guest.claimItems', {
       token,
       personId: anna.personId,
       personToken: anna.personToken,
       addItemIndices: [0],
     });
-    expect(aSave.ok(), await aSave.text()).toBe(true);
+    expect(aSave.status).toBe(200);
     for (const viewer of [creatorPage, page, guestPage]) {
       await expect(viewer.getByTestId('claim-allocated-total')).toContainText('3,00', { timeout: 25_000 });
       await expect(viewer.getByTestId('claim-unallocated-total')).toContainText('5,00');
       await expect(viewer.getByTestId('person-total-1')).toContainText('3,00');
     }
-    const bSave = await trpcMutation(guestDevice.request, 'guest.claimItems', {
+    const bSave = await guestBrowserMutation(guestPage, 'guest.claimItems', {
       token,
       personId: boris.personId,
       personToken: boris.personToken,
       addItemIndices: [1],
     });
-    expect(bSave.ok(), await bSave.text()).toBe(true);
+    expect(bSave.status).toBe(200);
     for (const viewer of [creatorPage, page, guestPage]) {
       await expect(viewer.getByTestId('claim-allocated-total')).toContainText('8,00', { timeout: 25_000 });
       await expect(viewer.getByTestId('claim-unallocated-total')).toContainText('0,00');
@@ -4389,31 +4516,31 @@ test('Issue 3.15: receipt corrections recalculate claims and known pieces on thr
     expect(corrected.partsConfirmed).toBe(false);
     // Another person starts sharing the corrected item. Their share of
     // the same receipt amount changes; no second charge or extra receipt.
-    const share = await trpcMutation(guestDevice.request, 'guest.claimItems', {
+    const share = await guestBrowserMutation(guestPage, 'guest.claimItems', {
       token,
       personId: boris.personId,
       personToken: boris.personToken,
       addItemIndices: [0],
     });
-    expect(share.ok(), await share.text()).toBe(true);
+    expect(share.status).toBe(200);
     const known = await trpcMutation(owner, 'guest.setKnownItemParts', { token, itemIndex: 0, totalParts: 10 });
     expect(known.ok(), await known.text()).toBe(true);
-    const aParts = await trpcMutation(page.request, 'guest.setMyItemParts', {
+    const aParts = await guestBrowserMutation(page, 'guest.setMyItemParts', {
       token,
       personId: anna.personId,
       personToken: anna.personToken,
       itemIndex: 0,
       parts: 3,
     });
-    expect(aParts.ok(), await aParts.text()).toBe(true);
-    const bParts = await trpcMutation(guestDevice.request, 'guest.setMyItemParts', {
+    expect(aParts.status).toBe(200);
+    const bParts = await guestBrowserMutation(guestPage, 'guest.setMyItemParts', {
       token,
       personId: boris.personId,
       personToken: boris.personToken,
       itemIndex: 0,
       parts: 5,
     });
-    expect(bParts.ok(), await bParts.text()).toBe(true);
+    expect(bParts.status).toBe(200);
     for (const viewer of [creatorPage, page, guestPage]) {
       const parts = viewer.getByTestId('guest-claimed-parts-progress-0');
       await expect(parts).toContainText('Всего заявлено частей: 8', { timeout: 25_000 });
@@ -4480,29 +4607,18 @@ test('Issue 3.20: duplicate personal portion saves are not applied again after a
     expect(create.ok(), await create.text()).toBe(true);
     token = (JSON.parse(await create.text()).result.data.json as { shareToken: string }).shareToken;
     const initial = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
-    const join = await trpcMutation(page.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[1].id,
-      name: 'Анна',
-    });
-    expect(join.ok(), await join.text()).toBe(true);
-    const anna = JSON.parse(await join.text()).result.data.json as {
-      personId: string;
-      personToken: string;
-      name: string;
-    };
-    await rememberClaimIdentity(page.context(), token, anna);
+    const identity = await joinBrowserGuest(page, token, 'Анна', 1);
+    const anna = { personId: initial.people[1].id as string, personToken: identity.personToken };
     await page.setViewportSize({ width: 393, height: 760 });
-    await page.goto('/split/' + token + '/claim');
     await ensureReceiptTab(page, 'items');
     await expect(page.getByTestId('claim-item-0')).toBeVisible({ timeout: 25_000 });
-    const claim = await trpcMutation(page.request, 'guest.claimItems', {
+    const claim = await guestBrowserMutation(page, 'guest.claimItems', {
       token,
       personId: anna.personId,
       personToken: anna.personToken,
       addItemIndices: [0],
     });
-    expect(claim.ok(), await claim.text()).toBe(true);
+    expect(claim.status).toBe(200);
     const known = await trpcMutation(owner, 'guest.setKnownItemParts', {
       token,
       itemIndex: 0,
@@ -4518,35 +4634,35 @@ test('Issue 3.20: duplicate personal portion saves are not applied again after a
       saveKey: crypto.randomUUID(),
     };
     const simultaneous = await Promise.all([
-      trpcMutation(page.request, 'guest.setMyItemParts', first),
-      trpcMutation(page.request, 'guest.setMyItemParts', first),
+      guestBrowserMutation(page, 'guest.setMyItemParts', first),
+      guestBrowserMutation(page, 'guest.setMyItemParts', first),
     ]);
     for (const res of simultaneous) {
-      expect(res.ok(), await res.text()).toBe(true);
-      expect(JSON.parse(await res.text()).result.data.json).toMatchObject({
+      expect(res.status).toBe(200);
+      expect(res.body.result.data.json).toMatchObject({
         success: true,
         parts: 3,
         remainingParts: 7,
       });
     }
-    const newer = await trpcMutation(page.request, 'guest.setMyItemParts', {
+    const newer = await guestBrowserMutation(page, 'guest.setMyItemParts', {
       ...first,
       parts: 4,
       saveKey: crypto.randomUUID(),
     });
-    expect(newer.ok(), await newer.text()).toBe(true);
-    const replay = await trpcMutation(page.request, 'guest.setMyItemParts', first);
-    expect(replay.ok(), await replay.text()).toBe(true);
-    expect(JSON.parse(await replay.text()).result.data.json).toMatchObject({
+    expect(newer.status).toBe(200);
+    const replay = await guestBrowserMutation(page, 'guest.setMyItemParts', first);
+    expect(replay.status).toBe(200);
+    expect(replay.body.result.data.json).toMatchObject({
       success: true,
       parts: 3,
       remainingParts: 6,
     });
     const stored = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
     expect(stored.assignments[0].partsByPersonId).toEqual({ [anna.personId]: 4 });
-    const reused = await trpcMutation(page.request, 'guest.setMyItemParts', { ...first, parts: 6 });
-    expect(reused.ok()).toBe(false);
-    expect((await trpcError(reused))?.data?.code).toBe('CONFLICT');
+    const reused = await guestBrowserMutation(page, 'guest.setMyItemParts', { ...first, parts: 6 });
+    expect(reused.status).toBe(409);
+    expect(reused.body.error.json.data.code).toBe('CONFLICT');
     await expect(page.getByTestId('guest-claimed-parts-progress-0')).toContainText(
       'Осталось нераспределённых частей: 6',
       { timeout: 25_000 },
@@ -4588,53 +4704,31 @@ test('Issue 3.18: PostgreSQL concurrent personal parts writes are absolute, boun
     const created = JSON.parse(await response.text()).result.data.json as { shareToken: string };
     token = created.shareToken;
     const initial = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
-    const firstJoin = await trpcMutation(page.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[1].id,
-      name: 'Анна',
-    });
-    expect(firstJoin.ok(), await firstJoin.text()).toBe(true);
-    const anna = JSON.parse(await firstJoin.text()).result.data.json as {
-      personId: string;
-      personToken: string;
-      name: string;
-    };
-    const secondJoin = await trpcMutation(secondDevice.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[2].id,
-      name: 'Борис',
-    });
-    expect(secondJoin.ok(), await secondJoin.text()).toBe(true);
-    const boris = JSON.parse(await secondJoin.text()).result.data.json as {
-      personId: string;
-      personToken: string;
-      name: string;
-    };
-    await rememberClaimIdentity(page.context(), token, anna);
-    await rememberClaimIdentity(secondDevice, token, boris);
+    const a = await joinBrowserGuest(page, token, 'Анна', 1);
     const borisPage = await secondDevice.newPage();
+    const b = await joinBrowserGuest(borisPage, token, 'Борис', 2);
+    const anna = { personId: initial.people[1].id as string, personToken: a.personToken };
+    const boris = { personId: initial.people[2].id as string, personToken: b.personToken };
     await page.setViewportSize({ width: 393, height: 760 });
-    await page.goto('/split/' + token + '/claim');
-    await borisPage.goto('/split/' + token + '/claim');
     for (const viewer of [page, borisPage]) {
       await ensureReceiptTab(viewer, 'items');
       await expect(viewer.getByTestId('claim-item-0')).toBeVisible({ timeout: 25_000 });
     }
     const claims = await Promise.all([
-      trpcMutation(page.request, 'guest.claimItems', {
+      guestBrowserMutation(page, 'guest.claimItems', {
         token,
         personId: anna.personId,
         personToken: anna.personToken,
         addItemIndices: [0],
       }),
-      trpcMutation(secondDevice.request, 'guest.claimItems', {
+      guestBrowserMutation(borisPage, 'guest.claimItems', {
         token,
         personId: boris.personId,
         personToken: boris.personToken,
         addItemIndices: [0],
       }),
     ]);
-    for (const claim of claims) expect(claim.ok(), await claim.text()).toBe(true);
+    for (const claim of claims) expect(claim.status).toBe(200);
     const setKnown = await trpcMutation(owner, 'guest.setKnownItemParts', {
       token,
       itemIndex: 0,
@@ -4642,18 +4736,18 @@ test('Issue 3.18: PostgreSQL concurrent personal parts writes are absolute, boun
     });
     expect(setKnown.ok(), await setKnown.text()).toBe(true);
 
-    const setParts = (ctx: typeof page.request, person: typeof anna, parts: number) =>
-      trpcMutation(ctx, 'guest.setMyItemParts', {
+    const setParts = (ctx: Page, person: typeof anna, parts: number) =>
+      guestBrowserMutation(ctx, 'guest.setMyItemParts', {
         token,
         personId: person.personId,
         personToken: person.personToken,
         itemIndex: 0,
         parts,
       });
-    const firstWrites = await Promise.all([setParts(page.request, anna, 3), setParts(secondDevice.request, boris, 5)]);
+    const firstWrites = await Promise.all([setParts(page, anna, 3), setParts(borisPage, boris, 5)]);
     for (const result of firstWrites) {
-      expect(result.ok(), await result.text()).toBe(true);
-      const saved = JSON.parse(await result.text()).result.data.json;
+      expect(result.status).toBe(200);
+      const saved = result.body.result.data.json;
       expect(saved.success).toBe(true);
       expect(saved.remainingParts).toBeGreaterThanOrEqual(2);
       expect(saved.remainingParts).toBeLessThanOrEqual(6);
@@ -4670,23 +4764,23 @@ test('Issue 3.18: PostgreSQL concurrent personal parts writes are absolute, boun
       );
     }
     // Retrying the same absolute target must not add three more portions.
-    const replay = await setParts(page.request, anna, 3);
-    expect(replay.ok(), await replay.text()).toBe(true);
-    expect(JSON.parse(await replay.text()).result.data.json).toMatchObject({
+    const replay = await setParts(page, anna, 3);
+    expect(replay.status).toBe(200);
+    expect(replay.body.result.data.json).toMatchObject({
       success: true,
       parts: 3,
       remainingParts: 2,
     });
-    const overLimit = await setParts(page.request, anna, 6);
-    expect(overLimit.ok()).toBe(false);
-    const refused = await trpcError(overLimit);
+    const overLimit = await setParts(page, anna, 6);
+    expect(overLimit.status).toBe(412);
+    const refused = overLimit.body.error.json;
     expect(refused?.data?.code).toBe('PRECONDITION_FAILED');
     expect(refused?.data?.remainingParts).toBe(2);
 
     // Two independent updates can fill the remaining two parts, however
     // the database orders the transactions and retries serialization failures.
-    const finalWrites = await Promise.all([setParts(page.request, anna, 4), setParts(secondDevice.request, boris, 6)]);
-    for (const result of finalWrites) expect(result.ok(), await result.text()).toBe(true);
+    const finalWrites = await Promise.all([setParts(page, anna, 4), setParts(borisPage, boris, 6)]);
+    for (const result of finalWrites) expect(result.status).toBe(200);
     stored = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
     expect(stored.assignments[0].partsByPersonId).toEqual({
       [anna.personId]: 4,
@@ -4707,13 +4801,10 @@ test('Issue 3.18: PostgreSQL concurrent personal parts writes are absolute, boun
       totalParts: null,
     });
     expect(unknown.ok(), await unknown.text()).toBe(true);
-    const unlimited = await Promise.all([
-      setParts(page.request, anna, 9_999),
-      setParts(secondDevice.request, boris, 7_777),
-    ]);
+    const unlimited = await Promise.all([setParts(page, anna, 9_999), setParts(borisPage, boris, 7_777)]);
     for (const result of unlimited) {
-      expect(result.ok(), await result.text()).toBe(true);
-      expect(JSON.parse(await result.text()).result.data.json.remainingParts).toBeNull();
+      expect(result.status).toBe(200);
+      expect(result.body.result.data.json.remainingParts).toBeNull();
     }
     stored = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
     expect(stored.assignments[0].partsByPersonId).toEqual({
@@ -4776,39 +4867,15 @@ test('Issue 3.17: concurrent guests preserve each others claims and all open scr
     };
     token = created.shareToken;
     const initial = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
-    const annaResponse = await trpcMutation(page.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[1].id,
-      name: 'Анна',
-    });
-    expect(annaResponse.ok(), await annaResponse.text()).toBe(true);
-    const anna = JSON.parse(await annaResponse.text()).result.data.json as {
-      personId: string;
-      personToken: string;
-      name: string;
-    };
-    const borisResponse = await trpcMutation(secondDevice.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[2].id,
-      name: 'Борис',
-    });
-    expect(borisResponse.ok(), await borisResponse.text()).toBe(true);
-    const boris = JSON.parse(await borisResponse.text()).result.data.json as {
-      personId: string;
-      personToken: string;
-      name: string;
-    };
-    await rememberClaimIdentity(page.context(), token, anna);
-    await rememberClaimIdentity(secondDevice, token, boris);
-    await rememberClaimIdentity(creatorDevice, token, created.creator);
     await page.setViewportSize({ width: 393, height: 760 });
+    const borisPage = await secondDevice.newPage();
+    const a = await joinBrowserGuest(page, token, 'Анна', 1);
+    const b = await joinBrowserGuest(borisPage, token, 'Борис', 2);
+    const anna = { personId: initial.people[1].id as string, personToken: a.personToken };
+    const boris = { personId: initial.people[2].id as string, personToken: b.personToken };
     const creatorPage = await creatorDevice.newPage();
-
     await loginWithPasskey(creatorPage, users.alice.email);
     await creatorPage.goto('/split/' + token + '/claim');
-    await page.goto('/split/' + token + '/claim');
-    const borisPage = await secondDevice.newPage();
-    await borisPage.goto('/split/' + token + '/claim');
     const viewers = [creatorPage, page, borisPage];
     for (const viewer of viewers) {
       await ensureReceiptTab(viewer, 'items');
@@ -4822,14 +4889,14 @@ test('Issue 3.17: concurrent guests preserve each others claims and all open scr
     // Two actual browsers issue independent saves together, not two sequential
     // requests and not an in-memory mock of transaction conflict handling.
     const firstSaves = await Promise.all([
-      trpcMutation(page.request, 'guest.claimItems', {
+      guestBrowserMutation(page, 'guest.claimItems', {
         token,
         personId: anna.personId,
         personToken: anna.personToken,
         addItemIndices: [0, 1],
         saveKey: crypto.randomUUID(),
       }),
-      trpcMutation(secondDevice.request, 'guest.claimItems', {
+      guestBrowserMutation(borisPage, 'guest.claimItems', {
         token,
         personId: boris.personId,
         personToken: boris.personToken,
@@ -4837,7 +4904,7 @@ test('Issue 3.17: concurrent guests preserve each others claims and all open scr
         saveKey: crypto.randomUUID(),
       }),
     ]);
-    for (const result of firstSaves) expect(result.ok(), await result.text()).toBe(true);
+    for (const result of firstSaves) expect(result.status).toBe(200);
     const bothSaved = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
     expect(bothSaved.receiptData.knownPartsByItem ?? {}).toEqual({});
     expect(new Set(bothSaved.assignments.find((a: { itemIndex: number }) => a.itemIndex === 0)?.personIndices)).toEqual(
@@ -4874,14 +4941,14 @@ test('Issue 3.17: concurrent guests preserve each others claims and all open scr
     // Now each guest changes a different position while the same shared
     // position is released by Anna; Boriss assignment must not disappear.
     const secondSaves = await Promise.all([
-      trpcMutation(page.request, 'guest.claimItems', {
+      guestBrowserMutation(page, 'guest.claimItems', {
         token,
         personId: anna.personId,
         personToken: anna.personToken,
         removeItemIndices: [0],
         saveKey: crypto.randomUUID(),
       }),
-      trpcMutation(secondDevice.request, 'guest.claimItems', {
+      guestBrowserMutation(borisPage, 'guest.claimItems', {
         token,
         personId: boris.personId,
         personToken: boris.personToken,
@@ -4889,7 +4956,7 @@ test('Issue 3.17: concurrent guests preserve each others claims and all open scr
         saveKey: crypto.randomUUID(),
       }),
     ]);
-    for (const result of secondSaves) expect(result.ok(), await result.text()).toBe(true);
+    for (const result of secondSaves) expect(result.status).toBe(200);
     const final = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
     expect(final.assignments.find((a: { itemIndex: number }) => a.itemIndex === 0)?.personIndices).toEqual([2]);
     expect(final.assignments.find((a: { itemIndex: number }) => a.itemIndex === 1)?.personIndices).toEqual([1]);
@@ -4926,14 +4993,14 @@ test('Issue 3.17: concurrent guests preserve each others claims and all open scr
     });
     expect(known.ok(), await known.text()).toBe(true);
     const constrained = await Promise.all([
-      trpcMutation(page.request, 'guest.claimItems', {
+      guestBrowserMutation(page, 'guest.claimItems', {
         token,
         personId: anna.personId,
         personToken: anna.personToken,
         addItemIndices: [0],
         saveKey: crypto.randomUUID(),
       }),
-      trpcMutation(secondDevice.request, 'guest.claimItems', {
+      guestBrowserMutation(borisPage, 'guest.claimItems', {
         token,
         personId: boris.personId,
         personToken: boris.personToken,
@@ -4941,9 +5008,9 @@ test('Issue 3.17: concurrent guests preserve each others claims and all open scr
         saveKey: crypto.randomUUID(),
       }),
     ]);
-    expect(constrained[0]!.ok(), await constrained[0]!.text()).toBe(false);
-    expect((await trpcError(constrained[0]!))?.data?.code).toBe('PRECONDITION_FAILED');
-    expect(constrained[1]!.ok(), await constrained[1]!.text()).toBe(true);
+    expect(constrained[0]!.status).toBe(412);
+    expect(constrained[0]!.body.error.json.data.code).toBe('PRECONDITION_FAILED');
+    expect(constrained[1]!.status).toBe(200);
     const bounded = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
     expect(bounded.assignments.find((a: { itemIndex: number }) => a.itemIndex === 0)?.personIndices).toEqual([2]);
     expect(bounded.assignments.find((a: { itemIndex: number }) => a.itemIndex === 1)?.personIndices).toEqual([1]);
@@ -4965,7 +5032,7 @@ test('Issue 3.17: concurrent guests preserve each others claims and all open scr
   }
 });
 
-test('Issue 3.21: an SSE ticket from one guest cannot stream another receipt', async ({ page }) => {
+test('Issue 3.21: a signed guest SSE connection cannot stream another receipt', async ({ page }) => {
   test.setTimeout(120_000);
   const owner = await authedContext(users.alice.email, users.alice.password);
   const created: string[] = [];
@@ -4984,57 +5051,8 @@ test('Issue 3.21: an SSE ticket from one guest cannot stream another receipt', a
     };
     const a = await create('Чек А');
     const b = await create('Чек Б');
-    const initial = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token: a }));
-    const join = await trpcMutation(page.request, 'guest.joinGuestSlot', {
-      token: a,
-      slotId: initial.people[1].id,
-      name: 'Анна',
-    });
-    expect(join.ok(), await join.text()).toBe(true);
-    const anna = JSON.parse(await join.text()).result.data.json as {
-      personId: string;
-      personToken: string;
-      name: string;
-    };
-    // The invitation token alone grants no SSE access, before this browser
-    // establishes its personal identity and receives a scoped live ticket.
-    const unauthorized = await page.request.get('/api/guest/' + a + '/events');
-    expect(unauthorized.status()).toBe(404);
-    // Like all other mobile guest E2E tests, explicitly restore the joined
-    // person's identity on this browser before opening the claim page.
-    await rememberClaimIdentity(page.context(), a, anna);
     await page.setViewportSize({ width: 360, height: 760 });
-    await page.goto('/split/' + a + '/claim', { waitUntil: 'domcontentloaded' });
-    await ensureReceiptTab(page, 'items');
-    await expect(page.getByTestId('claim-item-0')).toBeVisible({ timeout: 25_000 });
-    const forbidden = await page.request.post('/api/guest/' + b + '/events', {
-      data: { personId: anna.personId, personToken: anna.personToken },
-    });
-    expect(forbidden.status()).toBe(404);
-    const grant = await page.request.post('/api/guest/' + a + '/events', {
-      data: { personId: anna.personId, personToken: anna.personToken },
-    });
-    expect(grant.status()).toBe(200);
-    expect(grant.headers()['set-cookie']).not.toContain(anna.personToken);
-    // HttpOnly ticket is scoped to receipt A, not receipt B.
-    const results = await page.evaluate(
-      async ({ a, b }) => {
-        const attempt = async (token: string) => {
-          const response = await fetch('/api/guest/' + token + '/events');
-          if (response.body) await response.body.cancel();
-          return response.status;
-        };
-        return [await attempt(a), await attempt(b)];
-      },
-      { a, b },
-    );
-    expect(results).toEqual([200, 404]);
-    // Malformed credentials and foreign-origin ticket issuance fail.
-    const forged = await page.request.post('/api/guest/' + a + '/events', {
-      headers: { Origin: 'https://untrusted.invalid' },
-      data: { personId: anna.personId, personToken: anna.personToken },
-    });
-    expect(forged.status()).toBe(403);
+    await verifyBrowserReceiptIsolation(page, a, b);
     await fitsPhone(page);
   } finally {
     for (const token of created) await trpcMutation(owner, 'guest.expireSession', { token }).catch(() => undefined);
@@ -5064,28 +5082,12 @@ test('Issue 3.16: SSE delivers receipt edits and reconnects after a real mobile 
     expect(create.ok(), await create.text()).toBe(true);
     const created = JSON.parse(await create.text()).result.data.json as { shareToken: string };
     token = created.shareToken;
-    const initial = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
-    const joinFirst = await trpcMutation(page.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[1].id,
-      name: 'Анна',
-    });
-    expect(joinFirst.ok(), await joinFirst.text()).toBe(true);
-    const joinSecond = await trpcMutation(secondDevice.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[2].id,
-      name: 'Борис',
-    });
-    expect(joinSecond.ok(), await joinSecond.text()).toBe(true);
-    const first = JSON.parse(await joinFirst.text()).result.data.json;
-    const second = JSON.parse(await joinSecond.text()).result.data.json;
-    await rememberClaimIdentity(page.context(), token, first);
-    await rememberClaimIdentity(secondDevice, token, second);
     await page.setViewportSize({ width: 320, height: 760 });
+    await joinBrowserGuest(page, token, 'Анна', 1);
     const otherPage = await secondDevice.newPage();
-    await page.goto('/split/' + token + '/claim');
-    await otherPage.goto('/split/' + token + '/claim');
+    await joinBrowserGuest(otherPage, token, 'Борис', 2);
     for (const viewer of [page, otherPage]) {
+      await viewer.bringToFront();
       await ensureReceiptTab(viewer, 'items');
       const total = viewer.getByTestId('claim-allocation-summary');
       await expect(total).toBeVisible({ timeout: 25_000 });
@@ -5102,11 +5104,12 @@ test('Issue 3.16: SSE delivers receipt edits and reconnects after a real mobile 
     });
     expect(saved.ok(), await saved.text()).toBe(true);
     for (const viewer of [page, otherPage]) {
+      await viewer.bringToFront();
       await expect(viewer.getByTestId('claim-distributed-total')).toContainText('4,50', { timeout: 15_000 });
     }
 
     // Simulate a real dropped connection, change the saved receipt on the server,
-    // then let EventSource reconnect and verify the latest state without reload.
+    // then let the signed fetch stream reconnect and verify the latest state without reload.
     await page.context().setOffline(true);
     const offlineUpdate = await trpcMutation(owner, 'guest.updateClaimReceiptItem', {
       token,
@@ -5116,8 +5119,10 @@ test('Issue 3.16: SSE delivers receipt edits and reconnects after a real mobile 
       unitPrice: 650,
     });
     expect(offlineUpdate.ok(), await offlineUpdate.text()).toBe(true);
+    await otherPage.bringToFront();
     await expect(otherPage.getByTestId('claim-distributed-total')).toContainText('6,50', { timeout: 15_000 });
     await page.context().setOffline(false);
+    await page.bringToFront();
     await ensureReceiptTab(page, 'items');
     await expect(page.getByTestId('claim-allocation-summary')).toHaveAttribute('data-sync-mode', 'sse', {
       timeout: 25_000,
@@ -5125,7 +5130,10 @@ test('Issue 3.16: SSE delivers receipt edits and reconnects after a real mobile 
     await expect(page.getByTestId('claim-distributed-total')).toContainText('6,50', { timeout: 25_000 });
     await ensureReceiptTab(page, 'items');
     await expect(page.getByTestId('claim-item-0')).toContainText('После восстановления связи');
-    for (const viewer of [page, otherPage]) await fitsPhone(viewer);
+    for (const viewer of [page, otherPage]) {
+      await viewer.bringToFront();
+      await fitsPhone(viewer);
+    }
 
     const missing = await owner.get('/api/guest/not-a-real-receipt/events');
     expect(missing.status()).toBe(404);
@@ -5169,31 +5177,13 @@ test('Issue 3.14: claims and shared positions reach every open mobile receipt', 
     };
     token = created.shareToken;
     const initial = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
-    const aJoin = await trpcMutation(page.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[1].id,
-      name: 'Андрей',
-    });
-    expect(aJoin.ok(), await aJoin.text()).toBe(true);
-    const a = JSON.parse(await aJoin.text()).result.data.json;
-    const bJoin = await trpcMutation(guestDevice.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[2].id,
-      name: 'Борис',
-    });
-    expect(bJoin.ok(), await bJoin.text()).toBe(true);
-    const b = JSON.parse(await bJoin.text()).result.data.json;
-    await rememberClaimIdentity(page.context(), token, a);
     await page.setViewportSize({ width: 393, height: 740 });
-    await rememberClaimIdentity(guestDevice, token, b);
-    const creatorPage = await creatorDevice.newPage();
-
-    await loginWithPasskey(creatorPage, users.alice.email);
-    await rememberClaimIdentity(creatorDevice, token, created.creator);
-    await creatorPage.goto('/split/' + token + '/claim');
-    await page.goto('/split/' + token + '/claim');
     const guestPage = await guestDevice.newPage();
-    await guestPage.goto('/split/' + token + '/claim');
+    await joinBrowserGuest(page, token, 'Андрей', 1);
+    await joinBrowserGuest(guestPage, token, 'Борис', 2);
+    const creatorPage = await creatorDevice.newPage();
+    await loginWithPasskey(creatorPage, users.alice.email);
+    await creatorPage.goto('/split/' + token + '/claim');
     for (const viewer of [creatorPage, page, guestPage]) {
       await ensureReceiptTab(viewer, 'items');
       await expect(viewer.getByTestId('claim-item-0')).toBeVisible({ timeout: 25_000 });
@@ -5249,8 +5239,21 @@ test('Issue 3.14: claims and shared positions reach every open mobile receipt', 
       timeout: 25_000,
     });
     // B joins A's salad and saves tea; owner sees both saved names.
+    await guestPage.bringToFront();
     await ensureReceiptTab(guestPage, 'items');
-    await guestPage.getByTestId('dish-person-0-2').click();
+    const borisChip = guestPage.getByTestId('dish-person-0-2');
+    await expect(borisChip).toBeEnabled();
+    const savedResponse = guestPage.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname === '/api/trpc/guest.setReceiptItemParts' && res.request().method() === 'POST',
+      { timeout: 25_000 },
+    );
+    await borisChip.click();
+    const answer = await savedResponse;
+    expect(answer.status(), 'Signed allocation HTTP status').toBe(200);
+    expect((await answer.json()).result.data.json.success).toBe(true);
+    const persisted = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+    expect(persisted.assignments.find((a: { itemIndex: number }) => a.itemIndex === 0)?.personIndices).toEqual([1, 2]);
     await expect(guestPage.getByTestId('dish-person-0-2')).toHaveAttribute('aria-pressed', 'true');
     await ensureReceiptTab(page, 'items');
     await expect(page.getByTestId('claim-item-0')).toContainText('Борис', { timeout: 25_000 });
@@ -5335,8 +5338,8 @@ test('Issue 3.5: organizer sees joined, live, lost and reconnected mobile guests
     const ownerPage = await organizerBrowser.newPage();
 
     await loginWithPasskey(ownerPage, users.alice.email);
-    await rememberClaimIdentity(organizerBrowser, token, created.creator);
     await ownerPage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+    await browserGuestIdentity(ownerPage, token);
 
     const ownerSession = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
     const creatorId = ownerSession.people[0].id as string;
@@ -5359,6 +5362,7 @@ test('Issue 3.5: organizer sees joined, live, lost and reconnected mobile guests
     await ensureReceiptTab(page, 'people');
     await expect(page.getByTestId('organizer-presence')).toHaveCount(0);
     await page.getByTestId('rejoin-person-1').click();
+    await browserGuestIdentity(page, token);
     await ensureReceiptTab(page, 'items');
     await expect(page.getByTestId('claim-item-0')).toBeVisible({ timeout: 15_000 });
     await expect(borisStatus).toHaveText('Сейчас на странице', { timeout: 25_000 });
@@ -5373,8 +5377,10 @@ test('Issue 3.5: organizer sees joined, live, lost and reconnected mobile guests
     await ensureReceiptTab(page, 'people');
     await page.context().setOffline(true);
     await expect(page.getByTestId('presence-connection-lost')).toBeVisible({ timeout: 15_000 });
+    await ownerPage.bringToFront();
     await expect(borisStatus).toHaveText('Не в сети — был подключён ранее', { timeout: 68_000 });
     await expect(victorStatus).toHaveText('Ещё не присоединился');
+    await page.bringToFront();
     await page.context().setOffline(false);
     await expect(page.getByTestId('presence-connection-lost')).toHaveCount(0, { timeout: 25_000 });
     await expect(borisStatus).toHaveText('Сейчас на странице', { timeout: 25_000 });
@@ -5404,6 +5410,7 @@ test('Issue 3.4: mobile creator explicitly delegates approval and finalization, 
   test.setTimeout(210_000);
   const owner = await authedContext(users.alice.email, users.alice.password);
   const payerAccount = await authedContext(users.bob.email, users.bob.password);
+  const payerDevice = await browser.newContext({ viewport: { width: 360, height: 680 }, isMobile: true });
   const organizerBrowser = await browser.newContext({
     viewport: { width: 360, height: 680 },
     isMobile: true,
@@ -5428,7 +5435,7 @@ test('Issue 3.4: mobile creator explicitly delegates approval and finalization, 
         { name: 'Пицца', quantity: 1, unitPrice: 800, totalPrice: 800 },
         { name: 'Чай', quantity: 1, unitPrice: 201, totalPrice: 201 },
       ],
-      people: ['Анна', 'Борис'],
+      people: ['Анна', 'Борис', 'Виктор'],
       creatorName: 'Анна',
       paidByName: 'Борис',
       joinCreator: true,
@@ -5442,47 +5449,45 @@ test('Issue 3.4: mobile creator explicitly delegates approval and finalization, 
     const token = created.shareToken;
     const anna = created.creator;
 
-    // The payer is a registered account but has no organizer authority.
-    const boris = await joinGuestSession(payerAccount, { token, name: 'Борис' });
-    for (const [ctx, person, indices] of [
-      [owner, anna, [0]],
-      [payerAccount, boris, [0, 1]],
+    // The registered payer and anonymous third participant use independent keys.
+    const initial = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+    const payerPage = await payerDevice.newPage();
+    await loginWithPasskey(payerPage, users.bob.email);
+    await joinBrowserGuest(payerPage, token, 'Борис');
+    await expect(payerPage.getByTestId('finalize-btn')).toHaveCount(0);
+    await expect(payerPage.getByTestId('guest-confirm-parts-btn')).toHaveCount(0);
+    await payerPage.close();
+    const borisId = initial.people[1].id as string;
+    const guest = await joinBrowserGuest(page, token, 'Виктор');
+    const guestId = initial.people[2].id as string;
+    for (const [personId, indices] of [
+      [anna.personId, [0]],
+      [borisId, [0, 1]],
     ] as const) {
-      const result = await trpcMutation(ctx, 'guest.claimItems', {
-        token,
-        personId: person.personId,
-        personToken: person.personToken,
-        claimedItemIndices: indices,
-      });
+      const result = await trpcMutation(owner, 'guest.claimItems', { token, personId, claimedItemIndices: indices });
       expect(result.ok(), await result.text()).toBe(true);
     }
-
-    // Personal tokens give guest participation only, even when all items are claimed.
-    await rememberClaimIdentity(page.context(), token, boris);
-    await page.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
     await ensureReceiptTab(page, 'items');
     await expect(page.getByTestId('claim-item-0')).toBeVisible();
     await expect(page.getByTestId('finalize-btn')).toHaveCount(0);
     await expect(page.getByTestId('guest-confirm-parts-btn')).toHaveCount(0);
-    const rejectedGuest = await trpcMutation(page.request, 'guest.finalizeSession', {
+    const rejectedGuest = await guestBrowserMutation(page, 'guest.finalizeSession', {
       token,
-      personId: boris.personId,
-      personToken: boris.personToken,
+      personId: guestId,
+      personToken: guest.personToken,
     });
-    expect((await trpcError(rejectedGuest))?.data?.code).toBe('UNAUTHORIZED');
+    expect(rejectedGuest.status).toBe(401);
+    expect(rejectedGuest.body.error.json.data.code).toBe('UNAUTHORIZED');
 
-    const rejectedPayer = await trpcMutation(payerAccount, 'guest.finalizeSession', {
-      token,
-      personId: boris.personId,
-      personToken: boris.personToken,
-    });
+    const rejectedPayer = await trpcMutation(payerAccount, 'guest.finalizeSession', { token });
     expect((await trpcError(rejectedPayer))?.data?.code).toBe('FORBIDDEN');
 
     const ownerPage = await organizerBrowser.newPage();
 
+    await ownerPage.bringToFront();
     await loginWithPasskey(ownerPage, users.alice.email);
-    await rememberClaimIdentity(organizerBrowser, token, anna);
     await ownerPage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+    await browserGuestIdentity(ownerPage, token);
     await expect(ownerPage.getByTestId('claim-people-panel')).toBeAttached({ timeout: 20_000 });
     await ensureReceiptTab(ownerPage, 'people');
     const panel = ownerPage.getByTestId('finalization-organizer-panel');
@@ -5493,6 +5498,7 @@ test('Issue 3.4: mobile creator explicitly delegates approval and finalization, 
 
     const delegatePage = await delegateBrowser.newPage();
 
+    await delegatePage.bringToFront();
     await loginWithPasskey(delegatePage, users.charlie.email);
     await delegatePage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
     // The co-organizer did not eat: no fictitious guest or personal token.
@@ -5504,11 +5510,7 @@ test('Issue 3.4: mobile creator explicitly delegates approval and finalization, 
     await fitsPhone(delegatePage);
 
     // A payer or guest cannot bypass the creator/delegate check even after approval.
-    const forbiddenAfter = await trpcMutation(payerAccount, 'guest.finalizeSession', {
-      token,
-      personId: boris.personId,
-      personToken: boris.personToken,
-    });
+    const forbiddenAfter = await trpcMutation(payerAccount, 'guest.finalizeSession', { token });
     expect((await trpcError(forbiddenAfter))?.data?.code).toBe('FORBIDDEN');
     await expect(page.getByTestId('finalize-btn')).toHaveCount(0);
     await expect(delegatePage.getByTestId('finalize-btn')).toBeVisible({ timeout: 15_000 });
@@ -5524,6 +5526,7 @@ test('Issue 3.4: mobile creator explicitly delegates approval and finalization, 
   } finally {
     await organizerBrowser.close();
     await delegateBrowser.close();
+    await payerDevice.close();
     await payerAccount.dispose();
     await owner.dispose();
   }
@@ -5804,8 +5807,8 @@ test('Issue 3.24.1.5: mobile family selects separate meals, one grouped transfer
     const creatorPage = await organizerDevice.newPage();
 
     await loginWithPasskey(creatorPage, users.alice.email);
-    await rememberClaimIdentity(organizerDevice, token, created.creator);
     await creatorPage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+    const payerIdentity = await browserGuestIdentity(creatorPage, token);
     await creatorPage.getByTestId('claim-tab-people').click();
     await ensureReceiptTab(creatorPage, 'people');
     const editor = creatorPage.getByTestId('receipt-payment-groups-editor');
@@ -5830,10 +5833,8 @@ test('Issue 3.24.1.5: mobile family selects separate meals, one grouped transfer
     ).toBe(true);
     await fitsPhone(creatorPage);
 
-    const wife = await joinGuestSession(page.request, { token, name: 'Жена' });
-    await rememberClaimIdentity(page.context(), token, wife);
     await page.setViewportSize({ width: 320, height: 760 });
-    await page.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+    await joinBrowserGuest(page, token, 'Жена');
     await ensureReceiptTab(page, 'items');
     await expect(page.getByTestId('claim-item-0')).toBeVisible({ timeout: 20_000 });
     await ensureReceiptTab(page, 'people');
@@ -5844,10 +5845,8 @@ test('Issue 3.24.1.5: mobile family selects separate meals, one grouped transfer
     const childIndex = initial.people.findIndex((person: { id: string }) => person.id === childId);
     await ensureReceiptTab(page, 'items');
     const payerIndex = initial.people.findIndex((person: { id: string }) => person.id === created.creator.personId);
-    const member = await joinGuestSession(memberDevice.request, { token, name: 'Муж' });
-    await rememberClaimIdentity(memberDevice, token, member);
     const memberPage = await memberDevice.newPage();
-    await memberPage.goto('/split/' + token + '/claim');
+    await joinBrowserGuest(memberPage, token, 'Муж');
     await expect(memberPage.getByTestId('guest-display-name-' + husbandIndex)).toHaveText('Муж (вы)');
     await expectDishColors(memberPage, 2, [husbandIndex], 4);
     await expectDishColors(creatorPage, 2, [payerIndex, wifeIndex, husbandIndex, childIndex], 4);
@@ -5967,6 +5966,7 @@ test('Issue 3.24.1.5: mobile family selects separate meals, one grouped transfer
       ],
       groupIndices,
     );
+    await memberPage.bringToFront();
     await memberPage.reload({ waitUntil: 'domcontentloaded' });
     await expect(memberPage.getByTestId('finalized-person-name-' + husbandIndex)).toHaveText('Муж (вы)');
     await expectFinalCards(
@@ -5975,6 +5975,7 @@ test('Issue 3.24.1.5: mobile family selects separate meals, one grouped transfer
       [husbandIndex],
     );
     for (const viewer of [page, memberPage]) {
+      await viewer.bringToFront();
       await viewer.addStyleTag({ content: 'html { font-size: 20px !important; }' });
       for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
         await viewer.setViewportSize({ width, height: 760 });
@@ -6003,6 +6004,7 @@ test('Issue 3.24.1.5: mobile family selects separate meals, one grouped transfer
     await page.getByTestId('guest-mark-paid').click();
     await expect(page.getByTestId('guest-payment-declared')).toBeVisible({ timeout: 20_000 });
 
+    await creatorPage.bringToFront();
     await creatorPage.reload({ waitUntil: 'domcontentloaded' });
     const review = creatorPage.getByTestId('guest-payer-payment-review');
     await expect(review).toBeVisible({ timeout: 25_000 });
@@ -6038,13 +6040,13 @@ test('Issue 3.24.1.5: mobile family selects separate meals, one grouped transfer
       'Поступление подтверждено',
       { timeout: 20_000 },
     );
-    const reviewResult = await trpcMutation(owner, 'guest.getMyPayerPaymentReview', {
+    const reviewResult = await guestBrowserMutation(creatorPage, 'guest.getMyPayerPaymentReview', {
       token,
       personId: created.creator.personId,
-      personToken: created.creator.personToken,
+      personToken: payerIdentity.personToken,
     });
-    expect(reviewResult.ok(), await reviewResult.text()).toBe(true);
-    const payments = (await reviewResult.json()).result.data.json.payments as {
+    expect(reviewResult.status).toBe(200);
+    const payments = reviewResult.body.result.data.json.payments as {
       personId: string;
       amount: number;
       verifiedAt: string | null;
@@ -6067,6 +6069,7 @@ test('Issue 3.25.2.4: mobile personal link rotation revokes old REST and SSE wit
   test.setTimeout(180_000);
   const creator = await authedContext(users.alice.email, users.alice.password);
   const oldPhone = await browser.newContext({ viewport: { width: 320, height: 720 }, isMobile: true, hasTouch: true });
+  const yuriPhone = await browser.newContext({ viewport: { width: 360, height: 760 }, isMobile: true, hasTouch: true });
   const newPhone = await browser.newContext({ viewport: { width: 393, height: 760 }, isMobile: true, hasTouch: true });
   let token: string | undefined;
   try {
@@ -6082,33 +6085,20 @@ test('Issue 3.25.2.4: mobile personal link rotation revokes old REST and SSE wit
     const initial = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
     const andreyId = initial.people[1].id as string;
     const yuriId = initial.people[2].id as string;
-    const andreyJoin = await trpcMutation(page.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: andreyId,
-      name: 'Андрей',
-    });
-    const yuriJoin = await trpcMutation(page.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: yuriId,
-      name: 'Юрий',
-    });
-    expect(andreyJoin.ok(), await andreyJoin.text()).toBe(true);
-    expect(yuriJoin.ok(), await yuriJoin.text()).toBe(true);
-    const andrey = JSON.parse(await andreyJoin.text()).result.data.json as { personId: string; personToken: string };
-    const yuri = JSON.parse(await yuriJoin.text()).result.data.json as { personId: string; personToken: string };
-    expect(andrey.personId).toBe(andreyId);
-    expect(yuri.personId).toBe(yuriId);
-    expect(andrey.personToken.length).toBe(43);
-    expect(yuri.personToken.length).toBe(43);
-
-    const savedName = await trpcMutation(page.request, 'guest.editPersonName', {
+    const andrey = await joinBrowserGuest(page, token, 'Андрей', 1);
+    const yuriPage = await yuriPhone.newPage();
+    const yuri = await joinBrowserGuest(yuriPage, token, 'Юрий', 2);
+    expect(andrey.personToken).toMatch(/^[a-f0-9-]{36}$/);
+    expect(yuri.personToken).toMatch(/^[a-f0-9-]{36}$/);
+    await page.bringToFront();
+    const savedName = await guestBrowserMutation(page, 'guest.editPersonName', {
       token,
       targetId: andreyId,
       personToken: andrey.personToken,
       newName: 'Андрей П.',
     });
-    expect(savedName.ok(), await savedName.text()).toBe(true);
-    const savedParts = await trpcMutation(page.request, 'guest.claimItems', {
+    expect(savedName.status).toBe(200);
+    const savedParts = await guestBrowserMutation(page, 'guest.claimItems', {
       token,
       personId: andreyId,
       personToken: andrey.personToken,
@@ -6116,14 +6106,14 @@ test('Issue 3.25.2.4: mobile personal link rotation revokes old REST and SSE wit
       removeItemIndices: [],
       saveKey: '123e4567-e89b-42d3-a456-426614174096',
     });
-    expect(savedParts.ok(), await savedParts.text()).toBe(true);
-    const savedTip = await trpcMutation(page.request, 'guest.setPersonalTip', {
+    expect(savedParts.status).toBe(200);
+    const savedTip = await guestBrowserMutation(page, 'guest.setPersonalTip', {
       token,
       personId: andreyId,
       personToken: andrey.personToken,
       tipCents: 75,
     });
-    expect(savedTip.ok(), await savedTip.text()).toBe(true);
+    expect(savedTip.status).toBe(200);
 
     const before = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
     expect(before.people[1]).toMatchObject({ id: andreyId, name: 'Андрей П.', personalLinkReady: true, tipCents: 75 });
@@ -6131,7 +6121,8 @@ test('Issue 3.25.2.4: mobile personal link rotation revokes old REST and SSE wit
     const savedLinkRes = await trpcMutation(creator, 'guest.getGuestPersonalLink', { token, personId: andreyId });
     expect(savedLinkRes.ok(), await savedLinkRes.text()).toBe(true);
     const oldToken = (JSON.parse(await savedLinkRes.text()).result.data.json as { personToken: string }).personToken;
-    expect(oldToken === andrey.personToken).toBe(true);
+    expect(oldToken).toHaveLength(43);
+    expect(oldToken).not.toBe(andrey.personToken);
     const deniedDisclosure = await trpcMutation(page.request, 'guest.getGuestPersonalLink', {
       token,
       personId: andreyId,
@@ -6143,17 +6134,9 @@ test('Issue 3.25.2.4: mobile personal link rotation revokes old REST and SSE wit
     await expect(oldPage.getByTestId('personal-link-offer')).toContainText('Андрей П.', { timeout: 20_000 });
     await oldPage.getByTestId('personal-link-accept').click();
     await expect(oldPage.getByTestId('claim-join-form')).toHaveCount(0, { timeout: 20_000 });
-    const eventPath = '/api/guest/' + token + '/events';
-    const firstGrant = await oldPage.request.post(eventPath, {
-      data: { personId: andreyId, personToken: oldToken },
-    });
-    expect(firstGrant.status()).toBe(200);
-    const firstStreamStatus = await oldPage.evaluate(async (path) => {
-      const response = await fetch(path);
-      if (response.body) await response.body.cancel();
-      return response.status;
-    }, eventPath);
-    expect(firstStreamStatus).toBe(200);
+    const oldIdentity = await browserGuestIdentity(oldPage, token);
+    expect(oldIdentity.personToken).not.toBe(andrey.personToken);
+    expect((await browserReceiptEvent(oldPage, token, oldIdentity.personToken)).status).toBe(200);
 
     const requestKey = '123e4567-e89b-42d3-a456-426614174097';
     const rotatedRes = await trpcMutation(creator, 'guest.rotateGuestPersonalLink', {
@@ -6181,35 +6164,24 @@ test('Issue 3.25.2.4: mobile personal link rotation revokes old REST and SSE wit
     expect(replay.personToken === rotated.personToken).toBe(true);
     expect(replay.rotationCount).toBe(1);
 
-    const deniedOldResume = await trpcMutation(oldPage.request, 'guest.resumeSession', {
+    const deniedOldResume = await guestBrowserMutation(oldPage, 'guest.resumeSession', {
       token,
-      personToken: oldToken,
+      personToken: oldIdentity.personToken,
     });
-    expect(deniedOldResume.ok(), await deniedOldResume.text()).toBe(true);
-    expect(JSON.parse(await deniedOldResume.text()).result.data.json ?? null).toBeNull();
-    const deniedOldTip = await trpcMutation(oldPage.request, 'guest.setPersonalTip', {
+    expect(deniedOldResume.status).toBe(200);
+    expect(deniedOldResume.body.result.data.json ?? null).toBeNull();
+    const deniedOldTip = await guestBrowserMutation(oldPage, 'guest.setPersonalTip', {
       token,
       personId: andreyId,
-      personToken: oldToken,
+      personToken: oldIdentity.personToken,
       tipCents: 150,
     });
-    expect(deniedOldTip.ok()).toBe(false);
-    expect((await trpcError(deniedOldTip))?.data?.code).toBe('FORBIDDEN');
-    const deniedOldSsePost = await oldPage.request.post(eventPath, {
-      data: { personId: andreyId, personToken: oldToken },
-    });
-    expect(deniedOldSsePost.status()).toBe(404);
-    // An already-issued HttpOnly SSE ticket must stop authorizing as soon as its bearer is rotated.
-    const staleStreamStatus = await oldPage.evaluate(async (path) => {
-      const response = await fetch(path);
-      if (response.body) await response.body.cancel();
-      return response.status;
-    }, eventPath);
-    expect(staleStreamStatus).toBe(404);
-    const mismatchedSse = await page.request.post(eventPath, {
-      data: { personId: yuriId, personToken: rotated.personToken },
-    });
-    expect(mismatchedSse.status()).toBe(404);
+    expect(deniedOldTip.status).toBe(403);
+    expect(deniedOldTip.body.error.json.data.code).toBe('FORBIDDEN');
+    expect((await browserReceiptEvent(oldPage, token, oldIdentity.personToken)).status).toBe(404);
+    await page.bringToFront();
+    expect((await browserReceiptEvent(page, token, andrey.personToken)).status).toBe(404);
+    expect((await browserReceiptEvent(page, token, rotated.personToken)).status).toBe(404);
 
     const currentLink = await trpcMutation(creator, 'guest.getGuestPersonalLink', {
       token,
@@ -6228,23 +6200,17 @@ test('Issue 3.25.2.4: mobile personal link rotation revokes old REST and SSE wit
       await newPage.setViewportSize({ width, height: 760 });
       await fitsPhone(newPage);
     }
-    const secondGrant = await newPage.request.post(eventPath, {
-      data: { personId: andreyId, personToken: currentToken },
-    });
-    expect(secondGrant.status()).toBe(200);
-    const newStreamStatus = await newPage.evaluate(async (path) => {
-      const response = await fetch(path);
-      if (response.body) await response.body.cancel();
-      return response.status;
-    }, eventPath);
-    expect(newStreamStatus).toBe(200);
-
-    const otherGuest = await trpcMutation(page.request, 'guest.resumeSession', {
+    const newIdentity = await browserGuestIdentity(newPage, token);
+    expect(newIdentity.personToken).not.toBe(oldIdentity.personToken);
+    expect((await browserReceiptEvent(newPage, token, newIdentity.personToken)).status).toBe(200);
+    await yuriPage.bringToFront();
+    const otherGuest = await guestBrowserMutation(yuriPage, 'guest.resumeSession', {
       token,
       personToken: yuri.personToken,
     });
-    expect(otherGuest.ok(), await otherGuest.text()).toBe(true);
-    expect((JSON.parse(await otherGuest.text()).result.data.json as { personId: string }).personId).toBe(yuriId);
+    expect(otherGuest.status).toBe(200);
+    expect(otherGuest.body.result.data.json.personId).toBe(yuriId);
+    expect((await browserReceiptEvent(yuriPage, token, yuri.personToken)).status).toBe(200);
     const after = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
     expect(after.people).toHaveLength(3);
     expect(after.people[1]).toMatchObject({ id: andreyId, name: 'Андрей П.', tipCents: 75 });
@@ -6254,14 +6220,20 @@ test('Issue 3.25.2.4: mobile personal link rotation revokes old REST and SSE wit
   } finally {
     if (token) await trpcMutation(creator, 'guest.expireSession', { token }).catch(() => undefined);
     await oldPhone.close();
+    await yuriPhone.close();
     await newPhone.close();
     await creator.dispose();
   }
 });
 
-test('Issue 3.25.3.1: guest cannot remove a different participant by ID on mobile or REST', async ({ page }) => {
+test('Issue 3.25.3.1: guest cannot remove a different participant by ID on mobile or REST', async ({
+  page,
+  browser,
+}) => {
   test.setTimeout(130_000);
   const creator = await authedContext(users.alice.email, users.alice.password);
+  const other = await browser.newContext({ viewport: { width: 360, height: 760 }, isMobile: true });
+  const ownerDevice = await browser.newContext({ viewport: { width: 320, height: 760 }, isMobile: true });
   let token: string | undefined;
   try {
     const created = await trpcMutation(creator, 'guest.createClaimSession', {
@@ -6278,18 +6250,13 @@ test('Issue 3.25.3.1: guest cannot remove a different participant by ID on mobil
       creator: { personToken: string };
     };
     token = setup.shareToken;
-    const guestOne = await trpcMutation(page.request, 'guest.joinSession', { token, name: 'Андрей' });
-    const guestTwo = await trpcMutation(page.request, 'guest.joinSession', { token, name: 'Борис' });
-    expect(guestOne.ok(), await guestOne.text()).toBe(true);
-    expect(guestTwo.ok(), await guestTwo.text()).toBe(true);
-    const andrey = JSON.parse(await guestOne.text()).result.data.json as {
-      personId: string;
-      personToken: string;
-      name: string;
-    };
-    const boris = JSON.parse(await guestTwo.text()).result.data.json as { personId: string };
-    await rememberClaimIdentity(page.context(), token, andrey);
-    await page.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+    const snapshot = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
+    const first = await joinBrowserGuest(page, token, 'Андрей');
+    const otherPage = await other.newPage();
+    const second = await joinBrowserGuest(otherPage, token, 'Борис');
+    const andrey = { personId: snapshot.people[1].id as string, personToken: first.personToken };
+    const boris = { personId: snapshot.people[2].id as string, personToken: second.personToken };
+    await page.bringToFront();
     await expect(page.getByTestId('claim-join-form')).toHaveCount(0, { timeout: 20_000 });
     await expect(page.getByTestId('claim-people-panel')).toBeAttached({ timeout: 20_000 });
     await ensureReceiptTab(page, 'people');
@@ -6298,23 +6265,34 @@ test('Issue 3.25.3.1: guest cannot remove a different participant by ID on mobil
     await expect(page.getByTestId('remove-person-2')).toHaveCount(0);
     await fitsPhone(page);
 
-    const illegal = await trpcMutation(page.request, 'guest.removePerson', {
+    const illegal = await guestBrowserMutation(page, 'guest.removePerson', {
       token,
       personToken: andrey.personToken,
       targetId: boris.personId,
     });
-    expect(illegal.ok()).toBe(false);
-    expect((await trpcError(illegal))?.data?.code).toBe('FORBIDDEN');
+    expect(illegal.status).toBe(403);
+    expect(illegal.body.error.json.data.code).toBe('FORBIDDEN');
+    const copied = await guestBrowserMutation(page, 'guest.removePerson', {
+      token,
+      personToken: boris.personToken,
+      targetId: boris.personId,
+    });
+    expect(copied.status).toBe(403);
     const afterRefusal = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
     expect(afterRefusal.people).toHaveLength(3);
     expect(afterRefusal.people[2].id).toBe(boris.personId);
 
-    const authorized = await trpcMutation(creator, 'guest.removePerson', {
+    const creatorPage = await ownerDevice.newPage();
+    await loginWithPasskey(creatorPage, users.alice.email);
+    await creatorPage.goto('/split/' + token + '/claim');
+    const creatorIdentity = await browserGuestIdentity(creatorPage, token);
+    expect(creatorIdentity.personToken).not.toBe(setup.creator.personToken);
+    const authorized = await guestBrowserMutation(creatorPage, 'guest.removePerson', {
       token,
-      personToken: setup.creator.personToken,
+      personToken: creatorIdentity.personToken,
       targetId: boris.personId,
     });
-    expect(authorized.ok(), await authorized.text()).toBe(true);
+    expect(authorized.status).toBe(200);
     const afterCreator = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
     expect(afterCreator.people).toHaveLength(2);
     expect(afterCreator.people[1].id).toBe(andrey.personId);
@@ -6323,13 +6301,16 @@ test('Issue 3.25.3.1: guest cannot remove a different participant by ID on mobil
     await fitsPhone(page);
   } finally {
     if (token) await trpcMutation(creator, 'guest.expireSession', { token }).catch(() => undefined);
+    await other.close();
+    await ownerDevice.close();
     await creator.dispose();
   }
 });
 
-test('Issue 3.25.3.2: known personId cannot authorize foreign dish claims', async ({ page }) => {
+test('Issue 3.25.3.2: known personId cannot authorize foreign dish claims', async ({ page, browser }) => {
   test.setTimeout(130_000);
   const creator = await authedContext(users.alice.email, users.alice.password);
+  const other = await browser.newContext({ viewport: { width: 360, height: 760 }, isMobile: true });
   let token: string | undefined;
   try {
     const created = await trpcMutation(creator, 'guest.createClaimSession', {
@@ -6349,18 +6330,13 @@ test('Issue 3.25.3.2: known personId cannot authorize foreign dish claims', asyn
       creator: { personToken: string };
     };
     token = setup.shareToken;
-    const a = await trpcMutation(page.request, 'guest.joinSession', { token, name: 'Анна' });
-    const b = await trpcMutation(page.request, 'guest.joinSession', { token, name: 'Борис' });
-    expect(a.ok(), await a.text()).toBe(true);
-    expect(b.ok(), await b.text()).toBe(true);
-    const anna = JSON.parse(await a.text()).result.data.json as {
-      personId: string;
-      personToken: string;
-      name: string;
-    };
-    const boris = JSON.parse(await b.text()).result.data.json as { personId: string; personToken: string };
-    await rememberClaimIdentity(page.context(), token, anna);
-    await page.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+    const snapshot = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
+    const a = await joinBrowserGuest(page, token, 'Анна');
+    const otherPage = await other.newPage();
+    const b = await joinBrowserGuest(otherPage, token, 'Борис');
+    const anna = { personId: snapshot.people[1].id as string, personToken: a.personToken };
+    const boris = { personId: snapshot.people[2].id as string, personToken: b.personToken };
+    await page.bringToFront();
     await expect(page.getByTestId('claim-join-form')).toHaveCount(0, { timeout: 20_000 });
     await ensureReceiptTab(page, 'items');
     await expect(page.getByTestId('dish-person-0-1')).toBeEnabled();
@@ -6370,30 +6346,36 @@ test('Issue 3.25.3.2: known personId cannot authorize foreign dish claims', asyn
     await expect(page.getByTestId('dish-person-0-2')).toBeDisabled();
     await fitsPhone(page);
 
-    const attack = await trpcMutation(page.request, 'guest.claimItems', {
+    const attack = await guestBrowserMutation(page, 'guest.claimItems', {
       token,
       personId: boris.personId,
       personToken: anna.personToken,
       addItemIndices: [0],
       removeItemIndices: [],
     });
-    expect(attack.ok()).toBe(false);
-    expect((await trpcError(attack))?.data?.code).toBe('FORBIDDEN');
+    expect(attack.status).toBe(403);
+    expect(attack.body.error.json.data.code).toBe('FORBIDDEN');
+    const copied = await guestBrowserMutation(page, 'guest.claimItems', {
+      token,
+      personId: boris.personId,
+      personToken: boris.personToken,
+      addItemIndices: [0],
+    });
+    expect(copied.status).toBe(403);
     const before = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
     expect(before.assignments).toEqual([]);
 
-    const self = await trpcMutation(page.request, 'guest.claimItems', {
+    const self = await guestBrowserMutation(page, 'guest.claimItems', {
       token,
       personId: anna.personId,
       personToken: anna.personToken,
       addItemIndices: [0],
       removeItemIndices: [],
     });
-    expect(self.ok(), await self.text()).toBe(true);
+    expect(self.status).toBe(200);
     const creatorAction = await trpcMutation(creator, 'guest.claimItems', {
       token,
       personId: boris.personId,
-      personToken: setup.creator.personToken,
       addItemIndices: [1],
       removeItemIndices: [],
     });
@@ -6408,14 +6390,16 @@ test('Issue 3.25.3.2: known personId cannot authorize foreign dish claims', asyn
     }
   } finally {
     if (token) await trpcMutation(creator, 'guest.expireSession', { token }).catch(() => undefined);
+    await other.close();
     await creator.dispose();
   }
 });
 
-test('Issue 3.25.3.3: cross-receipt secrets, group changes and racing shares', async ({ page }) => {
+test('Issue 3.25.3.3: cross-receipt secrets, group changes and racing shares', async ({ page, browser }) => {
   test.setTimeout(150_000);
   const owner = await authedContext(users.alice.email, users.alice.password);
   const tokens: string[] = [];
+  const devices: Awaited<ReturnType<typeof browser.newContext>>[] = [];
   const make = async (merchantName: string, names: string[]) => {
     const response = await trpcMutation(owner, 'guest.createClaimSession', {
       receiptData: { merchantName, subtotal: 900, total: 900, tax: 0, tip: 0, currency: 'RUB' },
@@ -6433,53 +6417,62 @@ test('Issue 3.25.3.3: cross-receipt secrets, group changes and racing shares', a
     tokens.push(data.shareToken);
     return data.shareToken;
   };
-  const join = async (token: string, name: string) => {
-    const response = await trpcMutation(page.request, 'guest.joinSession', { token, name });
-    expect(response.ok(), await response.text()).toBe(true);
-    return JSON.parse(await response.text()).result.data.json as { personId: string; personToken: string };
+  const join = async (device: Page, token: string, name: string) => {
+    const snapshot = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+    const identity = await joinBrowserGuest(device, token, name);
+    const personId = snapshot.people.find((p: { name: string }) => p.name === name).id as string;
+    return { personId, personToken: identity.personToken, device };
   };
-  const deny = async (procedure: string, data: Record<string, unknown>, code = 'FORBIDDEN') => {
-    const response = await trpcMutation(page.request, procedure, data);
-    expect(response.ok(), await response.text()).toBe(false);
-    expect((await trpcError(response))?.data?.code).toBe(code);
+  const newDevice = async () => {
+    const context = await browser.newContext({ viewport: { width: 360, height: 760 }, isMobile: true });
+    devices.push(context);
+    return context.newPage();
+  };
+  const deny = async (device: Page, procedure: string, data: Record<string, unknown>, code = 'FORBIDDEN') => {
+    const response = await guestBrowserMutation(device, procedure, data);
+    expect(response.status).toBe(code === 'NOT_FOUND' ? 404 : code === 'BAD_REQUEST' ? 400 : 403);
+    expect(response.body.error.json.data.code).toBe(code);
   };
   try {
     const first = await make('Чек А', ['Анна', 'Борис', 'Вера']);
     const second = await make('Чек Б', ['Анна']);
-    const anna = await join(first, 'Анна');
-    const boris = await join(first, 'Борис');
-    const vera = await join(first, 'Вера');
-    const otherAnna = await join(second, 'Анна');
+    const anna = await join(page, first, 'Анна');
+    const boris = await join(await newDevice(), first, 'Борис');
+    const vera = await join(await newDevice(), first, 'Вера');
+    const otherAnna = await join(await newDevice(), second, 'Анна');
 
-    for (const [token, personToken, personId] of [
-      [first, otherAnna.personToken, boris.personId],
-      [second, anna.personToken, otherAnna.personId],
-      [first, anna.personToken, otherAnna.personId],
-      [first, first, boris.personId],
+    // Valid proof from the correct key still cannot cross receipt scope.
+    // The third row is an unknown target ID, the fourth is a copied selector,
+    // and the fifth submits a link instead of a session selector.
+    for (const [device, token, personToken, personId, code] of [
+      [otherAnna.device, first, otherAnna.personToken, boris.personId, 'FORBIDDEN'],
+      [anna.device, second, anna.personToken, otherAnna.personId, 'FORBIDDEN'],
+      [anna.device, first, anna.personToken, otherAnna.personId, 'FORBIDDEN'],
+      [anna.device, first, boris.personToken, boris.personId, 'FORBIDDEN'],
+      [anna.device, first, first, boris.personId, 'BAD_REQUEST'],
     ] as const) {
-      await deny('guest.claimItems', { token, personId, personToken, addItemIndices: [0] });
-      await deny('guest.setPersonalTip', { token, personId, personToken, tipCents: 12 });
+      await deny(device, 'guest.claimItems', { token, personId, personToken, addItemIndices: [0] }, code);
+      await deny(device, 'guest.setPersonalTip', { token, personId, personToken, tipCents: 12 }, code);
     }
     await deny(
+      anna.device,
       'guest.claimItems',
-      {
-        token: anna.personToken,
-        personId: anna.personId,
-        personToken: anna.personToken,
-        addItemIndices: [0],
-      },
+      { token: anna.personToken, personId: anna.personId, personToken: anna.personToken, addItemIndices: [0] },
       'NOT_FOUND',
     );
-    for (const [token, personId, personToken] of [
-      [first, boris.personId, otherAnna.personToken],
-      [second, otherAnna.personId, anna.personToken],
-      [first, boris.personId, first],
+    for (const [device, token, personId, personToken] of [
+      [otherAnna.device, first, boris.personId, otherAnna.personToken],
+      [anna.device, second, otherAnna.personId, anna.personToken],
+      [anna.device, first, boris.personId, first],
     ] as const) {
-      const response = await page.request.post('/api/guest/' + token + '/events', {
+      const response = await device.request.post('/api/guest/' + token + '/events', {
         data: { personId, personToken },
       });
       expect(response.status()).toBe(404);
+      expect((await browserReceiptEvent(device, token, personToken)).status).toBe(404);
     }
+    expect((await browserReceiptEvent(anna.device, first, anna.personToken)).status).toBe(200);
+    expect((await browserReceiptEvent(otherAnna.device, second, otherAnna.personToken)).status).toBe(200);
 
     const firstGroup = await trpcMutation(owner, 'guest.setPaymentGroups', {
       token: first,
@@ -6487,41 +6480,41 @@ test('Issue 3.25.3.3: cross-receipt secrets, group changes and racing shares', a
     });
     expect(firstGroup.ok(), await firstGroup.text()).toBe(true);
     const saveKey = 'c8468869-3466-4c7f-a72f-86647c993a20';
-    const claim = await trpcMutation(page.request, 'guest.claimItems', {
+    const claim = await guestBrowserMutation(anna.device, 'guest.claimItems', {
       token: first,
       personToken: anna.personToken,
       personId: boris.personId,
       addItemIndices: [0],
       saveKey,
     });
-    expect(claim.ok(), await claim.text()).toBe(true);
-    const tip = await trpcMutation(page.request, 'guest.setPersonalTip', {
+    expect(claim.status).toBe(200);
+    const tip = await guestBrowserMutation(anna.device, 'guest.setPersonalTip', {
       token: first,
       personToken: anna.personToken,
       personId: boris.personId,
       tipCents: 25,
     });
-    expect(tip.ok(), await tip.text()).toBe(true);
+    expect(tip.status).toBe(200);
 
     const regroup = await trpcMutation(owner, 'guest.setPaymentGroups', {
       token: first,
       groups: [{ representativeId: boris.personId, memberIds: [boris.personId, vera.personId] }],
     });
     expect(regroup.ok(), await regroup.text()).toBe(true);
-    await deny('guest.claimItems', {
+    await deny(anna.device, 'guest.claimItems', {
       token: first,
       personToken: anna.personToken,
       personId: boris.personId,
       addItemIndices: [0],
       saveKey,
     });
-    await deny('guest.setPersonalTip', {
+    await deny(anna.device, 'guest.setPersonalTip', {
       token: first,
       personToken: anna.personToken,
       personId: boris.personId,
       tipCents: 99,
     });
-    await deny('guest.claimItems', {
+    await deny(boris.device, 'guest.claimItems', {
       token: first,
       personToken: boris.personToken,
       personId: anna.personId,
@@ -6530,7 +6523,7 @@ test('Issue 3.25.3.3: cross-receipt secrets, group changes and racing shares', a
 
     const parallel = await Promise.all(
       [boris, vera].map((member) =>
-        trpcMutation(page.request, 'guest.claimItems', {
+        guestBrowserMutation(member.device, 'guest.claimItems', {
           token: first,
           personToken: member.personToken,
           personId: member.personId,
@@ -6538,7 +6531,7 @@ test('Issue 3.25.3.3: cross-receipt secrets, group changes and racing shares', a
         }),
       ),
     );
-    for (const response of parallel) expect(response.ok(), await response.text()).toBe(true);
+    for (const response of parallel) expect(response.status).toBe(200);
     const result = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token: first }));
     const idx = (id: string) => result.people.findIndex((p: { id: string }) => p.id === id);
     expect(result.people[idx(boris.personId)].tipCents).toBe(25);
@@ -6556,6 +6549,7 @@ test('Issue 3.25.3.3: cross-receipt secrets, group changes and racing shares', a
     await fitsPhone(page);
   } finally {
     for (const token of tokens) await trpcMutation(owner, 'guest.expireSession', { token }).catch(() => undefined);
+    for (const device of devices) await device.close();
     await owner.dispose();
   }
 });
@@ -6575,14 +6569,7 @@ test('Issue 3.25.4.1: secret-bearing receipt URLs have no referrer and clean sha
     });
     expect(response.ok(), await response.text()).toBe(true);
     token = (JSON.parse(await response.text()).result.data.json as { shareToken: string }).shareToken;
-    const joined = await trpcMutation(page.request, 'guest.joinSession', { token, name: 'Анна' });
-    expect(joined.ok(), await joined.text()).toBe(true);
-    const identity = JSON.parse(await joined.text()).result.data.json as {
-      personId: string;
-      personToken: string;
-      name: string;
-    };
-    await rememberClaimIdentity(page.context(), token, identity);
+    await joinBrowserGuest(page, token, 'Анна');
 
     // A secret in the route path must never be disclosed to a cross-origin
     // destination, regardless of an incidental query or fragment.
@@ -6622,7 +6609,7 @@ test('Issue 3.25.4.1: secret-bearing receipt URLs have no referrer and clean sha
   }
 });
 
-test('Issue 3.25.4.2: public REST and SSE never reveal a guest personal credential', async ({ page }) => {
+test('Issue 3.25.4.2: public REST and SSE never reveal a guest personal credential', async ({ page, browser }) => {
   test.setTimeout(120_000);
   const creator = await authedContext(users.alice.email, users.alice.password);
   let token: string | undefined;
@@ -6630,9 +6617,7 @@ test('Issue 3.25.4.2: public REST and SSE never reveal a guest personal credenti
     const response = await trpcMutation(creator, 'guest.createClaimSession', {
       receiptData: { merchantName: 'Закрытые токены', subtotal: 350, total: 350, tax: 0, tip: 0, currency: 'RUB' },
       items: [{ name: 'Чай', quantity: 1, unitPrice: 350, totalPrice: 350 }],
-      people: ['Создатель', 'Анна', 'Борис'],
-      creatorName: 'Создатель',
-      paidByName: 'Создатель',
+      guestCount: 2,
       joinCreator: true,
     });
     expect(response.ok(), await response.text()).toBe(true);
@@ -6641,62 +6626,70 @@ test('Issue 3.25.4.2: public REST and SSE never reveal a guest personal credenti
       creator: { personToken: string };
     };
     token = created.shareToken;
-    const join = async (name: string) => {
-      const result = await trpcMutation(page.request, 'guest.joinSession', { token, name });
-      expect(result.ok(), await result.text()).toBe(true);
-      return JSON.parse(await result.text()).result.data.json as {
-        personId: string;
-        personToken: string;
-        name: string;
-      };
-    };
-    const anna = await join('Анна');
-    const boris = await join('Борис');
+    const anna = await joinBrowserGuest(page, token, 'Анна', 1);
+    const secondDevice = await browser.newContext({
+      viewport: { width: 360, height: 760 },
+      isMobile: true,
+      hasTouch: true,
+    });
+    const snapshot = await trpcResult(await trpcQuery(creator, 'guest.getSession', { token }));
+    const annaId = snapshot.people[1].id as string;
+    const borisId = snapshot.people[2].id as string;
+    const borisPage = await secondDevice.newPage();
+    let boris: Awaited<ReturnType<typeof browserGuestIdentity>>;
+    try {
+      boris = await joinBrowserGuest(borisPage, token, 'Борис', 2);
+      const saved = await guestBrowserMutation(borisPage, 'guest.claimItems', {
+        token,
+        personId: borisId,
+        personToken: boris.personToken,
+        addItemIndices: [0],
+      });
+      expect(saved.status).toBe(200);
+    } finally {
+      await secondDevice.close();
+    }
+    await page.bringToFront();
+    const saved = await guestBrowserMutation(page, 'guest.claimItems', {
+      token,
+      personId: annaId,
+      personToken: anna.personToken,
+      addItemIndices: [0],
+    });
+    expect(saved.status).toBe(200);
     const privateTokens = [created.creator.personToken, anna.personToken, boris.personToken];
-
+    for (const personId of [annaId, borisId]) {
+      const link = await trpcMutation(creator, 'guest.getGuestPersonalLink', { token, personId });
+      expect(link.status(), 'Creator-only personal link issuance').toBe(200);
+      const secret = (await link.json()).result.data.json.personToken as string;
+      expect(secret).toHaveLength(43);
+      privateTokens.push(secret);
+    }
+    expect(new Set(privateTokens).size).toBe(5);
+    await page.bringToFront();
     for (const request of [page.request, creator]) {
       const snapshot = await trpcQuery(request, 'guest.getSession', { token });
       expect(snapshot.ok(), await snapshot.text()).toBe(true);
       const body = await snapshot.text();
-      for (const secret of privateTokens) expect(body).not.toContain(secret);
+      for (const secret of privateTokens)
+        expect(body.includes(secret), 'Private credential leaked in REST').toBe(false);
       for (const field of ['accountUserId', 'personToken', 'guestPushSubscriptions', 'delegatedReceiptAudit']) {
         expect(body).not.toContain('"' + field + '"');
       }
     }
-    const wrong = await page.request.post('/api/guest/' + token + '/events', {
-      data: { personId: anna.personId, personToken: boris.personToken },
+    const legacy = await page.request.post('/api/guest/' + token + '/events', {
+      data: { personToken: anna.personToken },
     });
-    expect(wrong.status()).toBe(404);
-
-    const authorized = await page.request.post('/api/guest/' + token + '/events', {
-      data: { personId: anna.personId, personToken: anna.personToken },
-    });
-    expect(authorized.status()).toBe(200);
-    expect(await authorized.json()).toEqual({ ok: true });
-    const headers = authorized.headers();
-    expect(headers['cache-control']).toContain('no-store');
-    expect(headers['set-cookie']).toMatch(/httponly/i);
-    expect(headers['set-cookie']).toMatch(/samesite=strict/i);
-    for (const secret of privateTokens) expect(headers['set-cookie']).not.toContain(secret);
-
-    await page.goto('/split', { waitUntil: 'domcontentloaded' });
-    const event = await page.evaluate(async (shareToken) => {
-      const controller = new AbortController();
-      try {
-        const stream = await fetch('/api/guest/' + shareToken + '/events', {
-          signal: controller.signal,
-          credentials: 'same-origin',
-        });
-        const first = await stream.body!.getReader().read();
-        return { status: stream.status, first: new TextDecoder().decode(first.value) };
-      } finally {
-        controller.abort();
-      }
-    }, token);
+    expect(legacy.status()).toBe(404);
+    expect(legacy.headers()['set-cookie']).toBeUndefined();
+    expect((await browserReceiptEvent(page, token, boris.personToken)).status).toBe(404);
+    const event = await browserReceiptEvent(page, token, anna.personToken);
     expect(event.status).toBe(200);
+    expect(event.cacheControl).toContain('no-store');
     expect(event.first).toContain('event: ready');
     expect(event.first).toContain('data: {}');
-    for (const secret of privateTokens) expect(event.first).not.toContain(secret);
+    for (const secret of privateTokens)
+      expect(event.first.includes(secret), 'Private credential leaked in SSE').toBe(false);
     await fitsPhone(page);
   } finally {
     if (token) await trpcMutation(creator, 'guest.expireSession', { token }).catch(() => undefined);
@@ -6717,6 +6710,7 @@ test('Issue 10.31: mobile tabs keep receipt data and draft edits', async ({ page
     const { shareToken } = (await response.json()).result.data.json;
     await loginWithPasskey(page, users.alice.email);
     await page.goto('/split/' + shareToken + '/claim');
+    await browserGuestIdentity(page, shareToken);
     await expect(page.getByTestId('claim-tab-items')).toHaveAttribute('aria-selected', 'true');
     await page.getByTestId('dish-parts-open-0').click();
     await expect(page.getByTestId('dish-parts-editor-0')).toBeVisible();
@@ -6729,7 +6723,8 @@ test('Issue 10.31: mobile tabs keep receipt data and draft edits', async ({ page
     await page.getByTestId('claim-tab-items').click();
     await expect(page.getByTestId('dish-parts-input-0-0')).toHaveValue('4');
     await page.getByTestId('dish-parts-cancel-0').click();
-    for (const width of [320, 375, 720]) {
+    await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+    for (const width of [320, 360, 375, 393, 412, 430, 480, 600, 720]) {
       await page.setViewportSize({ width, height: 740 });
       for (const tab of ['people', 'items', 'links']) {
         await page.getByTestId('claim-tab-' + tab).click();
@@ -6785,28 +6780,14 @@ test('TASK-BILLOK-003: creator statuses do not overlap 400 RUB amount at eight m
     const result = (await create.json()).result.data.json;
     token = String(result.shareToken);
     const initial = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
-    const joined = await trpcMutation(guestDevice.request, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[1].id,
-      name: guestName,
-      joinKey: randomUUID(),
-    });
-    expect(joined.ok(), await joined.text()).toBe(true);
-    const guestIdentity = (await joined.json()).result.data.json;
-    expect(guestIdentity).toMatchObject({ personId: initial.people[1].id, name: guestName });
-    expect(typeof guestIdentity.personToken).toBe('string');
-    const joinedRegistered = await trpcMutation(registered, 'guest.joinGuestSlot', {
-      token,
-      slotId: initial.people[2].id,
-      name: users.bob.name,
-      joinKey: randomUUID(),
-    });
-    expect(joinedRegistered.ok(), await joinedRegistered.text()).toBe(true);
-    const registeredIdentity = (await joinedRegistered.json()).result.data.json;
-    expect(registeredIdentity).toMatchObject({ personId: initial.people[2].id, name: users.bob.name });
-    expect(typeof registeredIdentity.personToken).toBe('string');
-    await rememberClaimIdentity(guestDevice, token, guestIdentity);
-    await rememberClaimIdentity(registeredDevice, token, registeredIdentity);
+    const guestPage = await guestDevice.newPage();
+    await joinBrowserGuest(guestPage, token, guestName, 1);
+    const registeredPage = await registeredDevice.newPage();
+    await loginWithPasskey(registeredPage, users.bob.email);
+    await joinBrowserGuest(registeredPage, token, users.bob.name, 2);
+    const joined = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+    expect(joined.people[1]).toMatchObject({ id: initial.people[1].id, name: guestName, isRegistered: false });
+    expect(joined.people[2]).toMatchObject({ id: initial.people[2].id, name: users.bob.name, isRegistered: true });
     for (const [itemIndex, personId] of [
       [0, result.creator.personId],
       [1, initial.people[1].id],
@@ -6822,6 +6803,7 @@ test('TASK-BILLOK-003: creator statuses do not overlap 400 RUB amount at eight m
 
     await loginWithPasskey(page, users.alice.email);
     await page.goto('/split/' + token + '/claim');
+    await browserGuestIdentity(page, token);
     await ensureReceiptTab(page, 'items');
     const statuses = page.getByTestId('preview-person-badges-0');
     const amount = page.getByTestId('preview-person-amount-0');
@@ -6838,17 +6820,14 @@ test('TASK-BILLOK-003: creator statuses do not overlap 400 RUB amount at eight m
     await expect(page.locator('[data-testid^="switch-person-"]')).toHaveCount(0);
     await expect(page.getByTestId('save-claims-btn')).toHaveCount(0);
     await expect(page.getByTestId('claim-item-0')).not.toHaveAttribute('role', 'button');
-    const guestPage = await guestDevice.newPage();
-    await guestPage.goto('/split/' + token + '/claim');
+    await guestPage.bringToFront();
     await expect(guestPage.getByTestId('guest-display-name-1')).toHaveText(guestName + ' (вы)');
     await ensureReceiptTab(guestPage, 'items');
     await expect(guestPage.getByTestId('preview-person-name-1')).toHaveText(guestName + ' (вы)');
     await expect(guestPage.getByTestId('preview-person-name-0')).toHaveText(result.creator.name);
     await expectDishColors(page, 0, [0, 1, 2], 3);
     await expectDishColors(guestPage, 0, [1], 3);
-    const registeredPage = await registeredDevice.newPage();
-    await loginWithPasskey(registeredPage, users.bob.email);
-    await registeredPage.goto('/split/' + token + '/claim');
+    await registeredPage.bringToFront();
     await expect(registeredPage.getByTestId('guest-display-name-2')).toContainText('(вы)');
     await expectDishColors(registeredPage, 0, [2], 3);
 
@@ -6900,6 +6879,7 @@ test('TASK-BILLOK-003: creator statuses do not overlap 400 RUB amount at eight m
       expectedRevision: null,
     });
     expect((await trpcError(unauthorized))?.data?.code).toBe('FORBIDDEN');
+    await page.bringToFront();
     await page.getByTestId('change-payer-person').selectOption(initial.people[1].id);
     await page.getByTestId('change-payer-submit').click();
     await page.getByRole('alertdialog').getByRole('button', { name: 'Изменить плательщика' }).click();
@@ -7009,22 +6989,19 @@ test('TASK-BILLOK-003: creator statuses do not overlap 400 RUB amount at eight m
     const sampleToken = String(example.shareToken);
     try {
       const sample = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token: sampleToken }));
-      let andrey: { name: string; personId: string; personToken: string } | undefined;
-      for (const [index, name] of [
-        [1, 'Андрей'],
-        [2, 'Гость 2'],
-      ] as const) {
-        const join = await trpcMutation(guestDevice.request, 'guest.joinGuestSlot', {
-          token: sampleToken,
-          slotId: sample.people[index].id,
-          name,
-          joinKey: randomUUID(),
-        });
-        expect(join.ok(), await join.text()).toBe(true);
-        if (index === 1) andrey = (await join.json()).result.data.json;
+      const identityPage = await guestDevice.newPage();
+      const andreyIdentity = await joinBrowserGuest(identityPage, sampleToken, 'Андрей', 1);
+      const andrey = { personId: sample.people[1].id as string, personToken: andreyIdentity.personToken };
+      const extraDevice = await browser.newContext({
+        viewport: { width: 320, height: 570 },
+        isMobile: true,
+        hasTouch: true,
+      });
+      try {
+        await joinBrowserGuest(await extraDevice.newPage(), sampleToken, 'Гость 2', 2);
+      } finally {
+        await extraDevice.close();
       }
-      if (!andrey) throw new Error('Андрей не присоединился к чеку');
-      expect(andrey.personId).toBe(sample.people[1].id);
       for (let itemIndex = 0; itemIndex < 3; itemIndex++) {
         const changes = (itemIndex === 0 ? sample.people.slice(1, 2) : sample.people).map((p: { id: string }) => ({
           personId: p.id,
@@ -7038,13 +7015,13 @@ test('TASK-BILLOK-003: creator statuses do not overlap 400 RUB amount at eight m
         });
         expect(assign.ok(), await assign.text()).toBe(true);
       }
-      const tip = await trpcMutation(owner, 'guest.setPersonalTip', {
+      const tip = await guestBrowserMutation(identityPage, 'guest.setPersonalTip', {
         token: sampleToken,
         personId: andrey.personId,
         personToken: andrey.personToken,
         tipCents: 10000,
       });
-      expect(tip.ok(), await tip.text()).toBe(true);
+      expect(tip.status).toBe(200);
       const ready = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token: sampleToken }));
       const finishExample = await trpcMutation(owner, 'guest.finalizeSession', {
         token: sampleToken,
@@ -7060,9 +7037,8 @@ test('TASK-BILLOK-003: creator statuses do not overlap 400 RUB amount at eight m
       const publicPage = await clean.newPage();
       const signedPage = await page.context().newPage();
       try {
-        const identityPage = await clean.newPage();
-        await rememberClaimIdentity(clean, sampleToken, andrey);
-        await identityPage.goto('/split/' + sampleToken + '/claim');
+        await identityPage.bringToFront();
+        await identityPage.reload({ waitUntil: 'domcontentloaded' });
         await expect(identityPage.getByTestId('finalized-person-name-1')).toHaveText('Андрей (вы)');
         const visualIdentity = async (card: ReturnType<typeof page.getByTestId>) =>
           card.evaluate((element) => ({
@@ -7070,7 +7046,8 @@ test('TASK-BILLOK-003: creator statuses do not overlap 400 RUB amount at eight m
             avatar: (element.querySelector('[data-slot="avatar-fallback"]') as HTMLElement).style.backgroundColor,
           }));
         for (const viewer of [publicPage, signedPage]) {
-          await viewer.goto('/split/' + sampleToken);
+          await viewer.bringToFront();
+          await viewer.goto('/split/' + sampleToken, { waitUntil: 'domcontentloaded' });
           await expect(viewer.getByTestId('split-result-total')).toContainText('980,00');
           await expect(viewer.locator('[data-testid^="result-person-name-"]').first()).toHaveText('Андрей');
           await viewer.addStyleTag({ content: 'html { font-size: 20px !important; }' });
@@ -7129,7 +7106,8 @@ test('TASK-BILLOK-003: creator statuses do not overlap 400 RUB amount at eight m
           }
         }
         // Different author and payer, with the earlier long guest name.
-        await publicPage.goto('/split/' + token);
+        await publicPage.bringToFront();
+        await publicPage.goto('/split/' + token, { waitUntil: 'domcontentloaded' });
         await expect(publicPage.getByTestId('split-result')).toBeVisible();
         for (const index of [0, 1, 2]) {
           const card = publicPage.getByTestId('result-person-layout-' + index);
@@ -7146,6 +7124,7 @@ test('TASK-BILLOK-003: creator statuses do not overlap 400 RUB amount at eight m
       } finally {
         await signedPage.close();
         await clean.close();
+        await identityPage.close();
       }
     } finally {
       await trpcMutation(owner, 'guest.expireSession', { token: sampleToken }).catch(() => undefined);
@@ -7237,8 +7216,8 @@ test.describe('Issue 19 groups — real Passkey and mobile integration', () => {
         guest4 = id('Гость 4');
       const authorIndex = index('Илья');
       await loginWithPasskey(page, users.alice.email);
-      await rememberClaimIdentity(page.context(), token, created.creator);
       await page.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+      await browserGuestIdentity(page, token);
       await expect(page.getByTestId('claim-tab-people')).toBeVisible({ timeout: 20_000 });
       await page.getByTestId('claim-tab-people').click();
       const editor = page.getByTestId('receipt-payment-groups-editor');
@@ -7287,10 +7266,8 @@ test.describe('Issue 19 groups — real Passkey and mobile integration', () => {
       expect(groupState.people.find((p: { id: string }) => p.id === guest4).paymentGroupRepresentativeId).toBe(guest3);
       // Representative receives no group-administration controls, but can edit
       // only the display name of their own group member.
-      const representative = await joinGuestSession(guestDevice.request, { token, name: 'Андрей' });
-      await rememberClaimIdentity(guestDevice, token, representative);
       const guestPage = await guestDevice.newPage();
-      await guestPage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+      const representative = await joinBrowserGuest(guestPage, token, 'Андрей');
       await guestPage.getByTestId('claim-tab-people').click();
       const memberEditor = guestPage.getByTestId('receipt-payment-groups-editor');
       await expect(memberEditor.getByTestId('people-subtab-create')).toHaveCount(0);
@@ -7304,13 +7281,14 @@ test.describe('Issue 19 groups — real Passkey and mobile integration', () => {
       await memberEditor.getByTestId('people-subtab-group-1').click();
       await expect(memberEditor.getByTestId('group-edit-person-' + guest3)).toHaveCount(0);
       await expect(memberEditor.getByTestId('group-edit-person-' + guest4)).toHaveCount(0);
-      const forbidden = await trpcMutation(guestDevice.request, 'guest.editPersonName', {
+      const forbidden = await guestBrowserMutation(guestPage, 'guest.editPersonName', {
         token,
         personToken: representative.personToken,
         targetId: guest4,
         newName: 'Чужой',
       });
-      expect(forbidden.ok()).toBe(false);
+      expect(forbidden.status).toBe(403);
+      expect(forbidden.body.error.json.data.code).toBe('FORBIDDEN');
       await expect
         .poll(
           async () => {
@@ -7320,6 +7298,7 @@ test.describe('Issue 19 groups — real Passkey and mobile integration', () => {
           { timeout: 20_000 },
         )
         .toBe('Мария');
+      await page.bringToFront();
       // Current group's leader may change without losing the selected tab.
       await editor.getByTestId('people-subtab-group-0').click();
       await editor.getByTestId('payment-group-leader-' + guest2).click();
@@ -7459,8 +7438,8 @@ test.describe('Issue 19.17: payer reimbursements layout', () => {
       expect(saved.summary).toHaveLength(6);
       expect(saved.summary.reduce((sum: number, x: { total: number }) => sum + x.total, 0)).toBe(180000);
       await loginWithPasskey(page, users.alice.email);
-      await rememberClaimIdentity(page.context(), token, created.creator);
       await page.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+      await browserGuestIdentity(page, token);
       const card = page.getByTestId('guest-payer-reimbursements');
       await expect(card).toBeVisible({ timeout: 20000 });
       await expect(card.locator('[data-testid^="guest-payer-reimbursement-row-"]')).toHaveCount(3);
@@ -7575,8 +7554,8 @@ test.describe('Issue 19.17: payer reimbursements layout', () => {
       const moreFinalize = await trpcMutation(owner, 'guest.finalizeSession', { token: moreToken });
       expect(moreFinalize.ok(), await moreFinalize.text()).toBe(true);
       token = moreToken;
-      await rememberClaimIdentity(page.context(), moreToken, more.creator);
       await page.goto('/split/' + moreToken + '/claim', { waitUntil: 'domcontentloaded' });
+      await browserGuestIdentity(page, moreToken);
       const moreCard = page.getByTestId('guest-payer-reimbursements');
       await expect(moreCard).toBeVisible({ timeout: 20000 });
       await expect(moreCard.locator('[data-testid^="guest-payer-reimbursement-row-"]')).toHaveCount(3);

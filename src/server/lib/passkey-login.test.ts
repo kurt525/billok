@@ -1,4 +1,6 @@
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
+import { parseBrowserPublicKey } from './browser-request-proof';
+import type { VerifiedBrowserEnrollment } from './browser-enrollment';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PrismaClient } from '@/generated/prisma/client';
 import type { AuthenticationResponseJSON } from '@simplewebauthn/server';
@@ -22,6 +24,13 @@ const otherBrowser = 'x'.repeat(43);
 const challenge = 'c'.repeat(43);
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 const env = { NODE_ENV: 'production' };
+function testEnrollment(): VerifiedBrowserEnrollment {
+  const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const parsed = parseBrowserPublicKey(publicKey.export({ format: 'jwk' }));
+  return { keyThumbprint: parsed.thumbprint, keyX: parsed.jwk.x, keyY: parsed.jwk.y } as VerifiedBrowserEnrollment;
+}
+const enrollment = testEnrollment();
+
 const response = {
   id: 'registered-credential',
   rawId: 'registered-credential',
@@ -62,6 +71,7 @@ function fixture() {
     userId: null,
     challengeHash: hash(challenge),
     bindingHash: hashWebAuthnBinding(browserSecret),
+    browserKeyThumbprint: enrollment.keyThumbprint,
     usedAt: null,
     expiresAt: new Date(now.getTime() + 300_000),
   };
@@ -69,6 +79,7 @@ function fixture() {
     id: 'ticket-1',
     userId: user.id,
     tokenHash: '',
+    browserKeyThumbprint: enrollment.keyThumbprint,
     consumedAt: null as Date | null,
     expiresAt: new Date(now.getTime() + 60_000),
   };
@@ -91,6 +102,12 @@ function fixture() {
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
     },
     user: { findUnique: vi.fn().mockResolvedValue(user) },
+    sessionSecurityCutover: {
+      findUnique: vi
+        .fn()
+        .mockResolvedValue({ protocolVersion: 2, migrationId: randomUUID(), invariantHash: 'a'.repeat(64) }),
+    },
+    browserSession: { create: vi.fn().mockResolvedValue({}) },
     $queryRawUnsafe: vi.fn().mockResolvedValue([{ id: passkey.id }]),
     $transaction: vi.fn(async (cb: (tx: unknown) => Promise<unknown>) => cb(db)),
   };
@@ -124,6 +141,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
     const { db } = fixture();
     const result = await beginPasskeyLogin({
       db: asDb(db),
+      enrollment,
       bindingSecret: browserSecret,
       now,
       env,
@@ -137,6 +155,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
         challengeHash: hash(challenge),
         bindingHash: hashWebAuthnBinding(browserSecret),
         purpose: 'LOGIN',
+        browserKeyThumbprint: enrollment.keyThumbprint,
         expiresAt: new Date('2026-11-11T12:05:00.000Z'),
       },
     });
@@ -155,6 +174,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
     await expect(
       finishPasskeyLogin({
         db: asDb(db),
+        enrollment,
         bindingSecret: browserSecret,
         response,
         now,
@@ -176,6 +196,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
       await expect(
         finishPasskeyLogin({
           db: asDb(db),
+          enrollment,
           bindingSecret: browserSecret,
           response,
           now,
@@ -192,6 +213,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
     await expect(
       finishPasskeyLogin({
         db: asDb(db),
+        enrollment,
         bindingSecret: browserSecret,
         response,
         now,
@@ -204,10 +226,11 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
       id: 'ticket-1',
       userId: user.id,
       tokenHash: hash(ticket),
+      browserKeyThumbprint: enrollment.keyThumbprint,
       expiresAt: new Date(now.getTime() + 30000),
       consumedAt: null,
     });
-    await expect(consumePasskeyLoginTicket({ db: asDb(db), token: ticket, now })).resolves.toBeNull();
+    await expect(consumePasskeyLoginTicket({ db: asDb(db), enrollment, token: ticket, now })).resolves.toBeNull();
     expect(db.passkeyLoginTicket.updateMany).not.toHaveBeenCalled();
   });
 
@@ -223,7 +246,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
     const { db, user } = fixture();
     user.email = email;
     await expect(
-      finishPasskeyLogin({ db: asDb(db), bindingSecret: browserSecret, response, now, env }),
+      finishPasskeyLogin({ db: asDb(db), enrollment, bindingSecret: browserSecret, response, now, env }),
     ).rejects.toMatchObject({ code: 'FORBIDDEN' });
     expect(db.passkeyLoginTicket.create).not.toHaveBeenCalled();
     const ticket = 'Z'.repeat(43);
@@ -231,10 +254,11 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
       id: 'ticket-1',
       userId: user.id,
       tokenHash: hash(ticket),
+      browserKeyThumbprint: enrollment.keyThumbprint,
       expiresAt: new Date(now.getTime() + 30000),
       consumedAt: null,
     });
-    expect(await consumePasskeyLoginTicket({ db: asDb(db), token: ticket, now })).toBeNull();
+    expect(await consumePasskeyLoginTicket({ db: asDb(db), enrollment, token: ticket, now })).toBeNull();
     expect(db.passkeyLoginTicket.updateMany).not.toHaveBeenCalled();
   });
 
@@ -242,6 +266,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
     const { db, passkey, request } = fixture();
     const result = await finishPasskeyLogin({
       db: asDb(db),
+      enrollment,
       bindingSecret: browserSecret,
       response,
       now,
@@ -270,6 +295,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
         challengeHash: request.challengeHash,
         bindingHash: request.bindingHash,
         purpose: 'LOGIN',
+        browserKeyThumbprint: enrollment.keyThumbprint,
         usedAt: null,
         expiresAt: { gt: now },
       },
@@ -283,6 +309,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
       data: {
         tokenHash: hash(result.loginTicket),
         userId: 'verified-user',
+        browserKeyThumbprint: enrollment.keyThumbprint,
         expiresAt: new Date(now.getTime() + PASSKEY_LOGIN_TICKET_TTL_MS),
       },
     });
@@ -307,6 +334,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
       await expect(
         finishPasskeyLogin({
           db: asDb(db),
+          enrollment,
           bindingSecret: browserSecret,
           response,
           now,
@@ -323,6 +351,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
     await expect(
       finishPasskeyLogin({
         db: asDb(db),
+        enrollment,
         bindingSecret: browserSecret,
         response,
         now,
@@ -334,10 +363,10 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
 
   it('refuses missing or expired or reused tickets, and never creates a session without a valid key', async () => {
     const { db, proof, user } = fixture();
-    expect(await consumePasskeyLoginTicket({ db: asDb(db), token: 'invalid', now })).toBeNull();
+    expect(await consumePasskeyLoginTicket({ db: asDb(db), enrollment, token: 'invalid', now })).toBeNull();
     const validTicket = 'z'.repeat(43);
     proof.tokenHash = hash(validTicket);
-    const redeemed = await consumePasskeyLoginTicket({ db: asDb(db), token: validTicket, now });
+    const redeemed = await consumePasskeyLoginTicket({ db: asDb(db), enrollment, token: validTicket, now });
     expect(redeemed).toMatchObject({
       id: user.id,
       email: user.email,
@@ -350,21 +379,56 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
       where: {
         id: proof.id,
         tokenHash: hash(validTicket),
+        browserKeyThumbprint: enrollment.keyThumbprint,
         consumedAt: null,
         expiresAt: { gt: now },
       },
       data: { consumedAt: now },
     });
     db.passkeyLoginTicket.updateMany.mockResolvedValueOnce({ count: 0 });
-    expect(await consumePasskeyLoginTicket({ db: asDb(db), token: validTicket, now })).toBeNull();
+    expect(await consumePasskeyLoginTicket({ db: asDb(db), enrollment, token: validTicket, now })).toBeNull();
     proof.consumedAt = now;
-    expect(await consumePasskeyLoginTicket({ db: asDb(db), token: validTicket, now })).toBeNull();
+    expect(await consumePasskeyLoginTicket({ db: asDb(db), enrollment, token: validTicket, now })).toBeNull();
     proof.consumedAt = null;
     proof.expiresAt = now;
-    expect(await consumePasskeyLoginTicket({ db: asDb(db), token: validTicket, now })).toBeNull();
+    expect(await consumePasskeyLoginTicket({ db: asDb(db), enrollment, token: validTicket, now })).toBeNull();
     proof.expiresAt = new Date(now.getTime() + 60_000);
     db.user.findUnique.mockResolvedValueOnce({ ...user, suspendedAt: now });
-    expect(await consumePasskeyLoginTicket({ db: asDb(db), token: validTicket, now })).toBeNull();
+    expect(await consumePasskeyLoginTicket({ db: asDb(db), enrollment, token: validTicket, now })).toBeNull();
+  });
+
+  it('rejects a stolen challenge or ticket even when the attacker supplies a valid proof from a different key', async () => {
+    const { db, proof } = fixture();
+    const wrong = testEnrollment();
+    await expect(
+      finishPasskeyLogin({ db: asDb(db), bindingSecret: browserSecret, response, now, env, enrollment: wrong }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(verifyAuthenticationResponse).not.toHaveBeenCalled();
+    const ticket = 'x'.repeat(43);
+    proof.tokenHash = hash(ticket);
+    await expect(
+      consumePasskeyLoginTicket({ db: asDb(db), token: ticket, now, enrollment: wrong }),
+    ).resolves.toBeNull();
+    expect(db.passkeyLoginTicket.updateMany).not.toHaveBeenCalled();
+    expect(db.browserSession.create).not.toHaveBeenCalled();
+    const result = await consumePasskeyLoginTicket({ db: asDb(db), token: ticket, now, enrollment });
+    expect(result?.browserSessionId).toMatch(/^[a-f0-9-]{36}$/u);
+    expect(db.browserSession.create).toHaveBeenCalledWith({
+      data: {
+        id: result?.browserSessionId,
+        kind: 'ACCOUNT',
+        userId: proof.userId,
+        userSecurityVersion: 0,
+        keyThumbprint: enrollment.keyThumbprint,
+        keyX: enrollment.keyX,
+        keyY: enrollment.keyY,
+        createdAt: now,
+        expiresAt: new Date(now.getTime() + 12 * 60 * 60 * 1000),
+      },
+    });
+    expect(db.passkeyLoginTicket.updateMany.mock.invocationCallOrder[0]).toBeLessThan(
+      db.browserSession.create.mock.invocationCallOrder[0]!,
+    );
   });
 
   it('blocks placeholder accounts at ticket redemption even when one key exists', async () => {
@@ -372,7 +436,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
     const token = 'x'.repeat(43);
     proof.tokenHash = hash(token);
     user.isPlaceholder = true;
-    expect(await consumePasskeyLoginTicket({ db: asDb(db), token, now })).toBeNull();
+    expect(await consumePasskeyLoginTicket({ db: asDb(db), enrollment, token, now })).toBeNull();
     expect(db.passkeyLoginTicket.updateMany).not.toHaveBeenCalled();
   });
 
@@ -385,6 +449,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
     await expect(
       finishPasskeyLogin({
         db: asDb(db),
+        enrollment,
         bindingSecret: browserSecret,
         response,
         now,
@@ -405,7 +470,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
       Object.assign(user, { suspendedAt: now });
       return [{ id: user.id }];
     });
-    expect(await consumePasskeyLoginTicket({ db: asDb(db), token, now })).toBeNull();
+    expect(await consumePasskeyLoginTicket({ db: asDb(db), enrollment, token, now })).toBeNull();
     expect(db.passkeyLoginTicket.updateMany).not.toHaveBeenCalled();
   });
 
@@ -428,6 +493,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
       (
         await finishPasskeyLogin({
           db: asDb(db),
+          enrollment,
           bindingSecret: browserSecret,
           response,
           now,

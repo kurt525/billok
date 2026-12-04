@@ -1,15 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import { loginWithPasskey } from './passkey-auth';
-import {
-  authedContext,
-  joinGuestSession,
-  rememberClaimIdentity,
-  trpcMutation,
-  trpcQuery,
-  trpcResult,
-  users,
-} from './helpers';
+import { authedContext, trpcMutation, trpcQuery, trpcResult, users } from './helpers';
+import { browserGuestIdentity, guestBrowserMutation, joinBrowserGuest } from './guest-browser-api.mjs';
 
 test.use({ viewport: { width: 320, height: 760 }, isMobile: true, hasTouch: true });
 
@@ -65,8 +58,8 @@ test('Issue #19 13: author allocates dishes across groups, guest edits only own 
     });
     expect(grouped.ok(), await grouped.text()).toBe(true);
     await loginWithPasskey(page, users.alice.email);
-    await rememberClaimIdentity(page.context(), token, created.creator);
     await page.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+    await browserGuestIdentity(page, token);
     await expect(page.getByTestId('claim-tab-items')).toBeVisible({ timeout: 20_000 });
     for (const [itemIndex, targetIndex] of [
       [0, 2],
@@ -96,10 +89,8 @@ test('Issue #19 13: author allocates dishes across groups, guest edits only own 
       await expect(button).toBeEnabled();
       expect(await button.evaluate((el) => (el as HTMLElement).style.backgroundColor)).not.toBe('');
     }
-    const representative = await joinGuestSession(guestDevice.request, { token, name: 'Гость 1' });
-    await rememberClaimIdentity(guestDevice, token, representative);
     const guestPage = await guestDevice.newPage();
-    await guestPage.goto('/split/' + token + '/claim', { waitUntil: 'domcontentloaded' });
+    const representative = await joinBrowserGuest(guestPage, token, 'Гость 1');
     await expect(guestPage.getByTestId('claim-tab-items')).toBeVisible({ timeout: 20_000 });
     for (const idx of [1, 2]) await expect(guestPage.getByTestId('dish-person-0-' + idx)).toBeEnabled();
     for (const idx of [0, 3, 4]) {
@@ -107,14 +98,15 @@ test('Issue #19 13: author allocates dishes across groups, guest edits only own 
       await expect(button).toBeDisabled();
       expect(await button.evaluate((el) => (el as HTMLElement).style.backgroundColor)).toBe('');
     }
-    const forbidden = await trpcMutation(guestDevice.request, 'guest.setReceiptItemParts', {
+    const forbidden = await guestBrowserMutation(guestPage, 'guest.setReceiptItemParts', {
       token,
       personToken: representative.personToken,
       itemIndex: 0,
       changes: [{ personId: guest3, parts: 2 }],
       requestKey: randomUUID(),
     });
-    expect(forbidden.ok()).toBe(false);
+    expect(forbidden.status).toBe(403);
+    expect(forbidden.body.error.json.data.code).toBe('FORBIDDEN');
     const savedParts = await trpcMutation(owner, 'guest.setReceiptItemParts', {
       token,
       itemIndex: 2,
@@ -126,6 +118,7 @@ test('Issue #19 13: author allocates dishes across groups, guest edits only own 
     expect(saved.assignments.find((a: { itemIndex: number }) => a.itemIndex === 2).partsByPersonId[guest4]).toBe(2);
     expect(saved.people.map((p: { id: string }) => p.id)).toEqual(initial.people.map((p: { id: string }) => p.id));
     expect(saved.people.find((p: { id: string }) => p.id === ilya).paymentGroupRepresentativeId).toBe(guest3);
+    await page.bringToFront();
     await page.reload({ waitUntil: 'domcontentloaded' });
     await expect(page.getByTestId('dish-parts-count-2-4')).toContainText('2', { timeout: 20_000 });
     await page.addStyleTag({ content: 'html {font-size:20px !important;}' });

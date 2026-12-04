@@ -5,14 +5,14 @@ const { authMock, actionMock, rateMock, fingerprintMock } = vi.hoisted(() => ({
   rateMock: vi.fn(),
   fingerprintMock: vi.fn(),
 }));
-vi.mock('@/server/auth', () => ({ auth: authMock }));
+vi.mock('@/server/lib/verified-account-request', () => ({ verifiedAccountSession: authMock }));
 vi.mock('@/server/db', () => ({ db: {} }));
 vi.mock('@/server/lib/owner-access', () => ({ requireOwner: vi.fn().mockResolvedValue('owner') }));
 vi.mock('@/server/lib/owner-passkey-management', () => ({
   revokeApprovedOwnerPasskey: actionMock,
 }));
 vi.mock('@/server/lib/owner-passkey-action-approval', () => ({
-  ownerSessionFingerprint: fingerprintMock,
+  verifiedOwnerApproval: fingerprintMock,
 }));
 vi.mock('@/server/lib/owner-webauthn-burst', () => ({ allowOwnerWebAuthnRequest: rateMock }));
 import { POST } from './route';
@@ -27,7 +27,10 @@ const request = (body: unknown = payload, cookie = 'authjs.session-token=owner-j
 beforeEach(() => {
   vi.resetAllMocks();
   authMock.mockResolvedValue({ user: { id: 'owner' } });
-  fingerprintMock.mockReturnValue('a'.repeat(64));
+  fingerprintMock.mockReturnValue({
+    sessionHash: 'a'.repeat(64),
+    account: { id: '11111111-1111-4111-8111-111111111111', userId: 'owner', version: 2, keyThumbprint: 'a'.repeat(64) },
+  });
   rateMock.mockReturnValue(true);
   actionMock.mockResolvedValue({ revoked: true, activeRemaining: 1 });
 });

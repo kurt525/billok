@@ -6,10 +6,10 @@ const { authMock, beginMock, rateMock, sessionFingerprintMock } = vi.hoisted(() 
   rateMock: vi.fn(),
   sessionFingerprintMock: vi.fn(),
 }));
-vi.mock('@/server/auth', () => ({ auth: authMock }));
+vi.mock('@/server/lib/verified-account-request', () => ({ verifiedAccountSession: authMock }));
 vi.mock('@/server/db', () => ({ db: {} }));
 vi.mock('@/server/lib/upstream-session-binding', () => ({
-  upstreamSessionFingerprint: vi.fn().mockResolvedValue('c'.repeat(64)),
+  verifiedUpstreamActor: vi.fn(),
 }));
 vi.mock('@/server/lib/upstream-crypto-operations', () => ({
   validateUpstreamApprovalTarget: vi.fn().mockResolvedValue(false),
@@ -17,7 +17,7 @@ vi.mock('@/server/lib/upstream-crypto-operations', () => ({
 vi.mock('@/server/lib/owner-access', () => ({ requireOwner: vi.fn().mockResolvedValue('owner') }));
 vi.mock('@/server/lib/owner-passkey-action-approval', () => ({
   beginOwnerPasskeyActionApproval: beginMock,
-  ownerSessionFingerprint: sessionFingerprintMock,
+  verifiedOwnerApproval: sessionFingerprintMock,
   isOwnerPasskeyAction: (value: unknown) =>
     [
       'ADD',
@@ -46,7 +46,7 @@ vi.mock('@/server/lib/webauthn-relying-party', () => ({
   WEBAUTHN_CHALLENGE_TTL_MS: 300_000,
 }));
 vi.mock('@/server/lib/rate-limit', () => ({ checkRateLimit: rateMock }));
-import { upstreamSessionFingerprint } from '@/server/lib/upstream-session-binding';
+import { verifiedUpstreamActor } from '@/server/lib/upstream-session-binding';
 import { requireOwner } from '@/server/lib/owner-access';
 import { POST } from './route';
 import { validateUpstreamApprovalTarget } from '@/server/lib/upstream-crypto-operations';
@@ -63,8 +63,15 @@ beforeEach(() => {
   authMock.mockResolvedValue({ user: { id: 'owner' } });
   rateMock.mockReturnValue({ allowed: true });
   beginMock.mockResolvedValue({ challenge: 'q'.repeat(43), allowCredentials: [] });
-  sessionFingerprintMock.mockReturnValue('a'.repeat(64));
-  vi.mocked(upstreamSessionFingerprint).mockResolvedValue('c'.repeat(64));
+  sessionFingerprintMock.mockReturnValue({
+    sessionHash: 'a'.repeat(64),
+    account: { id: '11111111-1111-4111-8111-111111111111', userId: 'owner', version: 2, keyThumbprint: 'a'.repeat(64) },
+  });
+  vi.mocked(verifiedUpstreamActor).mockResolvedValue({
+    ownerId: 'owner',
+    sessionHash: 'c'.repeat(64),
+    account: { id: '11111111-1111-4111-8111-111111111111', userId: 'owner', version: 1, keyThumbprint: 'a'.repeat(64) },
+  });
 });
 
 describe('Issue #1 6.10.2.2: approval/start requires logged-in owner', () => {
@@ -148,7 +155,11 @@ describe('TASK-BILLOK-013: неподключённый криптоимпорт
     expect((await POST(createRequest({ action: 'UPSTREAM_EXPORT', targetId }))).status).toBe(200);
     expect(validateUpstreamApprovalTarget).toHaveBeenCalledWith(
       expect.anything(),
-      { ownerId: 'owner', sessionHash: 'c'.repeat(64) },
+      expect.objectContaining({
+        ownerId: 'owner',
+        sessionHash: 'c'.repeat(64),
+        account: expect.objectContaining({ userId: 'owner' }),
+      }),
       'UPSTREAM_EXPORT',
       targetId,
     );

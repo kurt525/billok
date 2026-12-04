@@ -1,5 +1,5 @@
 import ruErrors from '../../../../messages/ru/errors.json';
-import { createECDH } from 'node:crypto';
+import { createECDH, createHash, randomUUID } from 'node:crypto';
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('next/headers', () => ({
@@ -30,9 +30,11 @@ const mockDb = {
   receipt: { findUnique: vi.fn(), findMany: vi.fn(), updateMany: vi.fn(), update: vi.fn(), deleteMany: vi.fn() },
   groupMember: { findUnique: vi.fn() },
   guestPresence: { upsert: vi.fn(), groupBy: vi.fn() },
+  browserSession: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
   guestSplit: {
     findUnique: vi.fn(),
     findMany: vi.fn(),
+    findFirst: vi.fn().mockResolvedValue(null),
     update: vi.fn(),
     create: vi.fn(),
     delete: vi.fn(),
@@ -74,22 +76,153 @@ vi.mock('@/server/lib/rate-limit', () => ({
 
 type Session = { user: { id: string } } | null;
 
-async function caller(session: Session = null) {
+// Business-rule fixtures used historical UUIDs and link strings as labels.
+// For V2 tests the boundary is mocked explicitly: a selected fixture label
+// identifies a simulated, already verified browser session. The production
+// verifier and actual P-256 proof/DB behavior are exercised separately in
+// guest-browser-session.test.ts and qa-guest-browser-session.ts.
+const migratedActorProcedures = new Set([
+  'getOwnGuestPersonalLink',
+  'getMyPaymentDeclaration',
+  'getMyGuestPushStatus',
+  'subscribeMyGuestPush',
+  'unsubscribeMyGuestPush',
+  'markMyPaymentNotificationRead',
+  'markMyPayment',
+  'unmarkMyPayment',
+  'getMyPayerPaymentReview',
+  'recordGuestPaymentReceived',
+  'cancelGuestReceivedTransfer',
+  'correctGuestReceivedTransfer',
+  'setGuestOverpaymentChoice',
+  'confirmGuestOverpaymentRefund',
+  'confirmGuestPaymentReceived',
+  'cancelGuestPaymentReceived',
+  'getMyPayerSbpContact',
+  'getPayerSbpForReimbursement',
+  'setMyPayerSbpContact',
+  'heartbeatPresence',
+  'joinGuestSlot',
+  'joinSession',
+  'resumeSession',
+  'editPersonName',
+  'removePerson',
+  'splitClaimItem',
+  'setPersonalTip',
+  'setReceiptItemParts',
+  'setMyItemParts',
+  'claimItems',
+  'finalizeSession',
+]);
+// Explicit test fixture boundary: these business-rule cases do not have a
+// PostgreSQL BrowserSession table. Real issuance and proof validation are
+// tested separately in qa-guest-browser-session.ts.
+const fixtureLinkBySelector = new Map<string, string>();
+const enrollmentFixture = { keyThumbprint: 'a'.repeat(64), keyX: 'qa-x', keyY: 'qa-y' };
+vi.mock('@/server/lib/browser-enrollment', async (original) => {
+  const actual = await original<typeof import('@/server/lib/browser-enrollment')>();
+  return { ...actual, currentBrowserEnrollment: vi.fn() };
+});
+vi.mock('@/server/lib/guest-browser-session', async (original) => {
+  const actual = await original<typeof import('@/server/lib/guest-browser-session')>();
+  return {
+    ...actual,
+    createGuestBrowserSession: vi.fn(
+      async (_tx: unknown, input: { receiptId: string; personId: string; requireExisting?: boolean }) => {
+        const write = mockDb.guestSplit.update.mock.calls.at(-1)?.[0]?.data?.people as TestPerson[] | undefined;
+        const last = mockDb.guestSplit.findUnique.mock.results.at(-1);
+        const receipt = last?.type === 'return' ? await last.value : null;
+        const created = mockDb.guestSplit.create.mock.calls.at(-1)?.[0]?.data?.people as TestPerson[] | undefined;
+        const people = (
+          created?.some((p) => p.id === input.personId)
+            ? created
+            : write?.some((p) => p.id === input.personId)
+              ? write
+              : receipt?.people
+        ) as TestPerson[] | undefined;
+        const person = people?.find((p) => p.id === input.personId);
+        if (!person?.personToken) throw Error('Missing fixture participant');
+        const sessionId = fixtureSelector(person.personToken);
+        fixtureLinkBySelector.set(sessionId, person.personToken);
+        return { sessionId, personId: input.personId, name: person.name };
+      },
+    ),
+  };
+});
+type FixtureGuestProof = { id: string; personId: string; fixtureLabel: string; token: string };
+function fixtureSelector(label: string): string {
+  if (/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(label)) return label;
+  const h = createHash('sha256').update(label).digest('hex');
+  return h.slice(0, 8) + '-' + h.slice(8, 12) + '-4' + h.slice(13, 16) + '-8' + h.slice(17, 20) + '-' + h.slice(20, 32);
+}
+
+vi.mock('@/server/lib/verified-guest-request', async (original) => {
+  const actual = await original<typeof import('@/server/lib/verified-guest-request')>();
+  const { AppError } = await import('@/server/lib/app-error');
+  return {
+    ...actual,
+    requireVerifiedGuestScope: async (
+      _store: unknown,
+      guest: FixtureGuestProof | null,
+      input: { token: string; sessionId: string; receiptId?: string },
+    ) => {
+      if (!guest || guest.id !== input.sessionId || guest.token !== input.token)
+        throw new AppError('FORBIDDEN', 'invalidPersonToken');
+      // Read the same mock snapshot already fetched by the business procedure;
+      // do not manufacture a person or allow a stale fixture to keep access.
+      const last = mockDb.guestSplit.findUnique.mock.results.at(-1);
+      const receipt = last?.type === 'return' ? await last.value : null;
+      const person = receipt?.people?.find((p: TestPerson) => p.personToken === guest.fixtureLabel);
+      if (!receipt || receipt.id !== input.receiptId || !person?.id)
+        throw new AppError('FORBIDDEN', 'invalidPersonToken');
+      return { personId: person.id };
+    },
+  };
+});
+
+async function caller(session: Session = null, verifiedFixture = true) {
   const { guestRouter } = await import('./guest');
-  const ctx = { session, db: mockDb, headers: new Headers(), impersonating: null };
-  return guestRouter.createCaller(ctx as unknown as Parameters<typeof guestRouter.createCaller>[0]);
+  const ctx = { session, db: mockDb, headers: new Headers(), impersonating: null, guest: null };
+  const make = (guest: FixtureGuestProof | null) =>
+    guestRouter.createCaller({ ...ctx, guest } as unknown as Parameters<typeof guestRouter.createCaller>[0]);
+  const api = make(null);
+  const { currentBrowserEnrollment } = await import('@/server/lib/browser-enrollment');
+  vi.mocked(currentBrowserEnrollment).mockReturnValue(
+    verifiedFixture ? (enrollmentFixture as ReturnType<typeof currentBrowserEnrollment>) : undefined,
+  );
+  if (!verifiedFixture) return api;
+  return new Proxy(api, {
+    get(target, property, receiver) {
+      if (typeof property !== 'string' || !migratedActorProcedures.has(property))
+        return Reflect.get(target, property, receiver);
+      return (input: Record<string, unknown>) => {
+        const label = input.personToken;
+        if (typeof label !== 'string' || typeof input.token !== 'string')
+          return Reflect.get(target, property, receiver)(input);
+        // Fixture labels select an explicit simulated verified session.
+        // The returned selector itself is never persisted as a link secret.
+        const original = fixtureLinkBySelector.get(label) ?? label;
+        const id = fixtureSelector(original);
+        return Reflect.get(
+          make({ id, personId: id, fixtureLabel: original, token: input.token }),
+          property,
+        )({ ...input, personToken: id });
+      };
+    },
+  });
 }
 
 const signedIn: Session = { user: { id: 'user-1' } };
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  fixtureLinkBySelector.clear();
   vi.stubEnv('AUTH_SECRET', 'isolated-qa-guest-share-link-secret-123456789-abcdef');
   mockDb.ownerBootstrap.findUnique.mockResolvedValue(null);
   checkRateLimit.mockReturnValue({ allowed: true, retryAfterMs: 0 });
   peekRateLimit.mockReturnValue({ allowed: true, retryAfterMs: 0 });
   mockDb.user.findUnique.mockResolvedValue({ suspendedAt: null, email: 'member@qa.billok.ru' });
-  mockDb.guestPresence.groupBy.mockResolvedValue([]);
+  mockDb.$queryRaw.mockResolvedValue([]);
   mockDb.guestPresence.upsert.mockResolvedValue({ id: 'presence-1' });
   // New splits clear expired ones in the background
   deleteExpiredSplits.mockResolvedValue(0);
@@ -904,6 +1037,7 @@ type TestPerson = {
   reservedOwner?: boolean;
   visualColorId?: number;
   personalLinkReadyAt?: string;
+  personalLinkCutoverRecovery?: true;
   personalLinkRotation?: { requestKey: string; rotatedAt: string; count: number };
   paymentGroupRepresentativeId?: string;
   paymentDeclaredAt?: string;
@@ -1130,12 +1264,17 @@ describe('guest.joinSession', () => {
     const joined = await (await caller()).joinSession({ token: 'share-1', name: 'Bob' });
     expect(joined.personIndex).toBe(1);
     expect(joined.name).toBe('Bob');
-    expect(joined.personToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(joined.personToken).toMatch(UUID);
     expect(joined.personId).toMatch(UUID);
     expect(joined.personId).not.toBe(pid(0));
     expect(savedPeople()).toEqual([
       { id: pid(0), name: 'Host' },
-      { id: joined.personId, name: 'Bob', personToken: joined.personToken, visualColorId: 1 },
+      {
+        id: joined.personId,
+        name: 'Bob',
+        personToken: fixtureLinkBySelector.get(joined.personToken),
+        visualColorId: 1,
+      },
     ]);
   });
 
@@ -1144,14 +1283,14 @@ describe('guest.joinSession', () => {
     const before = Date.now();
     const joined = await (await caller()).joinSession({ token: 'share-1', name: ' Bob ', joinKey: JOIN_KEY });
     expect(joined.personIndex).toBe(1);
-    expect(joined.personToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(joined.personToken).toMatch(UUID);
     expect(joined.personToken).not.toBe(JOIN_KEY);
     expect(savedPeople()).toEqual([
       { id: pid(0), name: 'Host' },
       {
         id: joined.personId,
         name: 'Bob',
-        personToken: joined.personToken,
+        personToken: fixtureLinkBySelector.get(joined.personToken),
         visualColorId: 1,
         join: { key: JOIN_KEY, name: 'bob', expiresAt: expect.any(Number) },
       },
@@ -1161,13 +1300,14 @@ describe('guest.joinSession', () => {
     expect(expiresAt - Date.now()).toBeLessThanOrEqual(DAY_MS);
   });
 
-  test('never gives a presented token that nobody holds to anyone', async () => {
-    // e.g. the token of someone who was removed, still stored on their old device or in a leaked link
+  test('refuses a stale or unknown session selector instead of creating a new identity', async () => {
     claimSession([{ name: 'Host' }]);
-    const joined = await (await caller()).joinSession({ token: 'share-1', name: 'Bob', personToken: OTHER_TOKEN });
-    expect(joined.personToken).not.toBe(OTHER_TOKEN);
-    const seeded = await (await caller()).joinSession({ token: 'share-1', name: 'Host', personToken: OTHER_TOKEN });
-    expect(seeded.personToken).not.toBe(OTHER_TOKEN);
+    const api = await caller();
+    for (const name of ['Bob', 'Host'])
+      await expect(api.joinSession({ token: 'share-1', name, personToken: OTHER_TOKEN })).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+    expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
   });
 
   test('gives a pre-seeded name nobody has joined as yet to its first joiner', async () => {
@@ -1181,7 +1321,7 @@ describe('guest.joinSession', () => {
       {
         id: pid(0),
         name: 'Host',
-        personToken: joined.personToken,
+        personToken: fixtureLinkBySelector.get(joined.personToken),
         join: { key: JOIN_KEY, name: 'host', expiresAt: expect.any(Number) },
       },
     ]);
@@ -1194,7 +1334,7 @@ describe('guest.joinSession', () => {
     expect(await (await caller()).joinSession({ token: 'share-1', name: 'BOB', joinKey: JOIN_KEY })).toEqual({
       personIndex: 1,
       personId: pid(1),
-      personToken: OTHER_TOKEN,
+      personToken: fixtureSelector(OTHER_TOKEN),
       name: 'Bobby',
     });
     // A replay changes nothing, not even the group size
@@ -1229,7 +1369,7 @@ describe('guest.joinSession', () => {
       await (
         await caller()
       ).joinSession({ token: 'share-1', name: 'Carol', joinKey: JOIN_KEY, personToken: OTHER_TOKEN }),
-    ).toEqual({ personIndex: 2, personId: pid(2), personToken: OTHER_TOKEN, name: 'Bob' });
+    ).toEqual({ personIndex: 2, personId: pid(2), personToken: fixtureSelector(OTHER_TOKEN), name: 'Bob' });
   });
 
   test('ignores an expired join key', async () => {
@@ -1251,7 +1391,7 @@ describe('guest.joinSession', () => {
     expect(await (await caller()).joinSession({ token: 'share-1', name: 'Alice', personToken: ALICE_TOKEN })).toEqual({
       personIndex: 1,
       personId: pid(1),
-      personToken: ALICE_TOKEN,
+      personToken: fixtureSelector(ALICE_TOKEN),
       name: 'Alice S.',
     });
     expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
@@ -1274,7 +1414,7 @@ describe('guest.joinSession', () => {
     )
       .joinSession({ token: 'share-1', name: 'Alice', personToken: OTHER_TOKEN })
       .catch((e: unknown) => e);
-    expect(error).toMatchObject({ code: 'CONFLICT' });
+    expect(error).toMatchObject({ code: 'FORBIDDEN' });
     expect((error as Error).message).not.toContain(ALICE_TOKEN);
     expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
   });
@@ -1284,7 +1424,7 @@ describe('guest.joinSession', () => {
     expect(await (await caller()).joinSession({ token: 'share-1', name: 'Alice', personToken: ALICE_TOKEN })).toEqual({
       personIndex: 1,
       personId: pid(1),
-      personToken: ALICE_TOKEN,
+      personToken: fixtureSelector(ALICE_TOKEN),
       name: 'Alice',
     });
     expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
@@ -1311,18 +1451,20 @@ describe('guest.joinSession', () => {
     const joined = await (await caller()).joinSession({ token: 'share-1', name: 'Bob', joinKey: JOIN_KEY });
     const saved = savedPeople() as { id: string }[];
     expect(saved.map((p) => p.id)).toEqual([expect.stringMatching(UUID), expect.stringMatching(UUID)]);
-    expect(joined).toEqual({ personIndex: 1, personId: saved[1]!.id, personToken: OTHER_TOKEN, name: 'Bob' });
+    expect(joined).toEqual({
+      personIndex: 1,
+      personId: saved[1]!.id,
+      personToken: fixtureSelector(OTHER_TOKEN),
+      name: 'Bob',
+    });
   });
 
-  test("gives people saved before person ids existed their ids, and returns the caller's", async () => {
+  test('does not recover a pre-migration bearer record without stable IDs as an authenticated guest', async () => {
     claimSession([{ name: 'Host' }, { name: 'Alice', personToken: ALICE_TOKEN }], { legacy: true });
-    const joined = await (await caller()).joinSession({ token: 'share-1', name: 'Alice', personToken: ALICE_TOKEN });
-    const saved = savedPeople() as { id: string }[];
-    expect(saved).toEqual([
-      { id: expect.stringMatching(UUID), name: 'Host' },
-      { id: expect.stringMatching(UUID), name: 'Alice', personToken: ALICE_TOKEN },
-    ]);
-    expect(joined).toEqual({ personIndex: 1, personId: saved[1]!.id, personToken: ALICE_TOKEN, name: 'Alice' });
+    await expect(
+      (await caller()).joinSession({ token: 'share-1', name: 'Alice', personToken: ALICE_TOKEN }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
   });
 });
 
@@ -1381,12 +1523,10 @@ describe('guest.resumeSession', () => {
     });
   });
 
-  test("gives people saved before person ids existed their ids, and returns the caller's", async () => {
+  test('does not resume a pre-migration record without stable IDs', async () => {
     claimSession([{ name: 'Host' }, { name: 'Alice', personToken: ALICE_TOKEN }], { legacy: true });
-    const resumed = await (await caller()).resumeSession({ token: 'share-1', personToken: ALICE_TOKEN });
-    const saved = savedPeople() as { id: string }[];
-    expect(saved.map((p) => p.id)).toEqual([expect.stringMatching(UUID), expect.stringMatching(UUID)]);
-    expect(resumed).toEqual({ personIndex: 1, personId: saved[1]!.id, name: 'Alice' });
+    expect(await (await caller()).resumeSession({ token: 'share-1', personToken: ALICE_TOKEN })).toBeNull();
+    expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
   });
 });
 
@@ -1438,14 +1578,14 @@ describe('Issue 3.5: independent short-lived device presence and organizer-only 
     expect(write.where.sessionId_personId_deviceId).toEqual({
       sessionId: 'gs1',
       personId: pid(2),
-      deviceId: devA,
+      deviceId: fixtureSelector(OTHER_TOKEN),
     });
     expect(write.create.lastSeenAt).toBeInstanceOf(Date);
     expect(write.update.lastSeenAt).toBeInstanceOf(Date);
     expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
   });
 
-  test('another browser has a separate device row and cannot erase the first browser', async () => {
+  test('arbitrary client device IDs cannot forge extra presence rows', async () => {
     prepared();
     const api = await caller();
     for (const deviceId of [devA, devB]) {
@@ -1460,7 +1600,7 @@ describe('Issue 3.5: independent short-lived device presence and organizer-only 
     const keys = mockDb.guestPresence.upsert.mock.calls.map(
       ([query]) => query.where.sessionId_personId_deviceId.deviceId,
     );
-    expect(keys).toEqual([devA, devB]);
+    expect(keys).toEqual([fixtureSelector(OTHER_TOKEN), fixtureSelector(OTHER_TOKEN)]);
     expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
   });
 
@@ -1492,9 +1632,9 @@ describe('Issue 3.5: independent short-lived device presence and organizer-only 
   test('creator sees never joined / joined / online / offline separately, calculated from TTL', async () => {
     prepared();
     const now = Date.now();
-    mockDb.guestPresence.groupBy.mockResolvedValue([
-      { personId: pid(2), _max: { lastSeenAt: new Date(now - 2000) } },
-      { personId: pid(3), _max: { lastSeenAt: new Date(now - 60_000) } },
+    mockDb.$queryRaw.mockResolvedValue([
+      { personId: pid(2), lastSeenAt: new Date(now - 2000) },
+      { personId: pid(3), lastSeenAt: new Date(now - 60_000) },
     ]);
     const view = await (await caller(signedIn)).getSession({ token: 'share-1' });
     expect(view.presence).toEqual([
@@ -1503,11 +1643,9 @@ describe('Issue 3.5: independent short-lived device presence and organizer-only 
       { personId: pid(2), status: 'online' },
       { personId: pid(3), status: 'offline' },
     ]);
-    expect(mockDb.guestPresence.groupBy).toHaveBeenCalledWith({
-      by: ['personId'],
-      where: { sessionId: 'gs1' },
-      _max: { lastSeenAt: true },
-    });
+    expect(mockDb.$queryRaw.mock.calls[0]?.[0].join('')).toContain('JOIN "BrowserSession"');
+    expect(mockDb.$queryRaw.mock.calls[0]?.[0].join('')).toContain('b."revokedAt" IS NULL');
+    expect(mockDb.$queryRaw.mock.calls[0]?.[1]).toBe('gs1');
     expect(JSON.stringify(view.presence)).not.toContain(OTHER_TOKEN);
   });
 
@@ -1518,7 +1656,7 @@ describe('Issue 3.5: independent short-lived device presence and organizer-only 
       expect(view.presence).toBeNull();
       expect(view.people[2]?.hasJoined).toBe(true);
     }
-    expect(mockDb.guestPresence.groupBy).not.toHaveBeenCalled();
+    expect(mockDb.$queryRaw).not.toHaveBeenCalled();
   });
 
   test('explicitly appointed co-organizer sees statuses without participant identity or email leaks', async () => {
@@ -1527,7 +1665,7 @@ describe('Issue 3.5: independent short-lived device presence and organizer-only 
     expect(view.presence).toHaveLength(4);
     expect(view.isCreator).toBe(false);
     expect(JSON.stringify(view)).not.toContain('helper-account');
-    expect(mockDb.guestPresence.groupBy).toHaveBeenCalledOnce();
+    expect(mockDb.$queryRaw).toHaveBeenCalledOnce();
   });
 });
 
@@ -1644,7 +1782,7 @@ describe('Issue 3.6.1: reserved owner name Илья, verified by account, not gu
       name: 'Илья',
       accountUserId: 'billok-owner',
       reservedOwner: true,
-      personToken: created.creator?.personToken,
+      personToken: fixtureLinkBySelector.get(created.creator!.personToken),
     });
     expect(payload.paidByIndex).toBe(0);
     expect(created.creator?.name).toBe('Илья');
@@ -1760,7 +1898,12 @@ describe('Issue 3.6.1: reserved owner name Илья, verified by account, not gu
       { name: 'Гость 1' },
     ]);
     const result = await (await caller(ownerAccount)).joinSession({ token: 'share-1', name: 'Случайный текст' });
-    expect(result).toEqual({ personIndex: 0, personId: pid(0), personToken: ALICE_TOKEN, name: 'Илья' });
+    expect(result).toEqual({
+      personIndex: 0,
+      personId: pid(0),
+      personToken: fixtureSelector(ALICE_TOKEN),
+      name: 'Илья',
+    });
     expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
   });
 
@@ -2001,6 +2144,14 @@ describe('Issue 3.8.4: creator revokes and rotates a personal link without mutat
       personalLinkRotation: { requestKey, rotatedAt: result.rotatedAt, count: 1 },
     });
     expect(updated[1]?.join).toBeUndefined();
+    expect(mockDb.browserSession.updateMany).toHaveBeenCalledWith({
+      where: { kind: 'GUEST', guestSplitId: expect.any(String), personId: pid(1), revokedAt: null },
+      data: { revokedAt: expect.any(Date) },
+    });
+    expect(mockDb.guestSplit.update.mock.invocationCallOrder[0]).toBeLessThan(
+      mockDb.browserSession.updateMany.mock.invocationCallOrder[0]!,
+    );
+
     expect(updated[1]?.saves).toBeUndefined();
     expect(updated[2]?.personToken).toBe(people[2]?.personToken);
     const payload = mockDb.guestSplit.update.mock.calls[0]![0].data;
@@ -2318,6 +2469,25 @@ describe('Issue 3.8.2: creator retrieves a guest personal link only with verifie
     });
   });
 
+  test('allows migration-only recovery of a previously joined guest without changing readiness rules for new guests', async () => {
+    claimSession([{ name: 'Мигрированный гость', personToken: ALICE_TOKEN, personalLinkCutoverRecovery: true }], {
+      status: 'FINALIZED',
+    });
+    const api = await caller(signedIn);
+    await expect(api.getGuestPersonalLink({ token: 'share-1', personId: pid(0) })).resolves.toEqual({
+      personId: pid(0),
+      name: 'Мигрированный гость',
+      personToken: ALICE_TOKEN,
+    });
+    await expect(
+      (await caller({ user: { id: 'not-creator' } })).getGuestPersonalLink({ token: 'share-1', personId: pid(0) }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    const state = await (await caller()).getSession({ token: 'share-1' });
+    expect(state.people[0]).toMatchObject({ personalLinkReady: true });
+    expect(JSON.stringify(state)).not.toContain('personalLinkCutoverRecovery');
+    expect(JSON.stringify(state)).not.toContain(ALICE_TOKEN);
+  });
+
   test('old named receipts do not accidentally release secrets via the new API', async () => {
     claimSession([{ name: 'Андрей', personToken: ALICE_TOKEN }]);
     await expect(
@@ -2579,12 +2749,12 @@ describe('TASK-BILLOK-002 10–15: shared invitation auto-selects and safely exp
     expect((final.people as TestPerson[])[1]).toMatchObject({
       name: 'Анна',
       tipCents: 25,
-      personToken: first.personToken,
+      personToken: fixtureLinkBySelector.get(first.personToken),
     });
     expect((final.people as TestPerson[])[2]).toMatchObject({
       name: 'Борис',
       tipCents: 30,
-      personToken: second.personToken,
+      personToken: fixtureLinkBySelector.get(second.personToken),
     });
     const publicView = await api.getSession({ token: 'share-1' });
     expect(publicView.people).toHaveLength(5);
@@ -2612,7 +2782,7 @@ describe('TASK-BILLOK-002 10–15: shared invitation auto-selects and safely exp
       id: result.personId,
       name: 'Первый гость',
       guestSlotNumber: 1,
-      personToken: result.personToken,
+      personToken: fixtureLinkBySelector.get(result.personToken),
     });
     expect(readSaved().paidByIndex).toBe(0);
   });
@@ -2763,7 +2933,7 @@ describe('Issue 3.7.2: atomic fixed guest slot reservation with a shared link', 
       personIndex: 1,
       personId: pid(1),
       name: 'Андрей',
-      personToken: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+      personToken: expect.stringMatching(UUID),
     });
     const people = savedPeople() as TestPerson[];
     expect(people).toHaveLength(3);
@@ -2772,7 +2942,7 @@ describe('Issue 3.7.2: atomic fixed guest slot reservation with a shared link', 
       name: 'Андрей',
       guestSlotNumber: 1,
       tipCents: 25,
-      personToken: joined.personToken,
+      personToken: fixtureLinkBySelector.get(joined.personToken),
       join: { key: JOIN_KEY, name: 'андрей', expiresAt: expect.any(Number) },
     });
     expect(people[2]).toMatchObject({ id: pid(2), name: 'Гость 2', guestSlotNumber: 2 });
@@ -2820,7 +2990,7 @@ describe('Issue 3.7.2: atomic fixed guest slot reservation with a shared link', 
     expect(returned).toEqual({
       personIndex: 1,
       personId: pid(1),
-      personToken: ALICE_TOKEN,
+      personToken: fixtureSelector(ALICE_TOKEN),
       name: 'Андрей П.',
     });
     expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
@@ -2838,7 +3008,7 @@ describe('Issue 3.7.2: atomic fixed guest slot reservation with a shared link', 
     expect(people[1]).toMatchObject({
       name: 'Андрей',
       guestSlotNumber: 1,
-      personToken: joined.personToken,
+      personToken: fixtureLinkBySelector.get(joined.personToken),
       accountUserId: 'registered-guest',
     });
     claimSession(people, { receiptData });
@@ -2921,7 +3091,7 @@ describe('Issue 3.7.2: atomic fixed guest slot reservation with a shared link', 
     expect(recovered.name).toBe('Создатель');
     expect((savedPeople() as TestPerson[])[0]).toMatchObject({
       accountUserId: 'user-1',
-      personToken: recovered.personToken,
+      personToken: fixtureLinkBySelector.get(recovered.personToken),
     });
     expect((savedPeople() as TestPerson[]).length).toBe(3);
   });
@@ -3137,7 +3307,7 @@ describe('Issue 3.7.1: creator plus exactly N additional unclaimed guest slots',
       id: saved.receiptData.organizerPersonId,
       name: 'Анна',
       accountUserId: 'user-1',
-      personToken: result.creator?.personToken,
+      personToken: fixtureLinkBySelector.get(result.creator!.personToken),
     });
     expect(saved.people[0]?.guestSlotNumber).toBeUndefined();
     expect(saved.people.slice(1).map((p) => p.guestSlotNumber)).toEqual([1, 2]);
@@ -3333,11 +3503,11 @@ describe('guest.createClaimSession', () => {
     ).createClaimSession({ ...session, creatorName: 'Host', paidByName: 'Payer' });
     const { people } = created();
     expect(people).toEqual([
-      { id: expect.stringMatching(UUID), name: 'Host', visualColorId: 1_000_000 },
+      { id: expect.stringMatching(UUID), name: 'Host', visualColorId: 1_000_000, accountUserId: 'user-1' },
       { id: expect.stringMatching(UUID), name: 'Payer', visualColorId: 1_000_001 },
     ]);
     expect(people[0]!.id).not.toBe(people[1]!.id);
-    // Nobody is joined unless the client asks: older clients join the creator by name afterwards
+    // Without immediate enrollment the author is still reserved to the authenticated account.
     expect(result).toEqual({ shareToken: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), creator: null });
   });
 
@@ -3414,9 +3584,10 @@ describe('guest.createClaimSession', () => {
     const { people } = created();
     expect(result).toEqual({
       shareToken: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
-      creator: { personId: people[1]!.id, personToken: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), name: 'Pat' },
+      creator: { personId: people[1]!.id, personToken: expect.stringMatching(UUID), name: 'Pat' },
     });
-    expect(people[1]!.personToken).toBe(result.creator!.personToken);
+    expect(people[1]!.personToken).toBe(fixtureLinkBySelector.get(result.creator!.personToken));
+    expect(people[1]!.personToken).not.toBe(result.creator!.personToken);
     expect(people[0]!.personToken).toBeUndefined();
   });
 });
@@ -5976,7 +6147,7 @@ describe('making a split from a receipt', () => {
       api.createClaimSession({ receiptId: 'r1', receiptData, items, creatorName: 'Pat', paidByName: 'Pat' }),
   };
 
-  const guestUpload = { isGuest: true, uploadedById: null, groupId: null };
+  const guestUpload = { isGuest: true, uploadedById: 'user-1', groupId: null };
   const groupReceipt = { isGuest: false, uploadedById: 'owner', groupId: 'g1' };
 
   beforeEach(() => {
@@ -5994,6 +6165,7 @@ describe('making a split from a receipt', () => {
       await expect(makeSplit[name](await caller(signedIn))).rejects.toMatchObject({ code: 'NOT_FOUND' });
       expect(mockDb.groupMember.findUnique).toHaveBeenCalledWith({
         where: { userId_groupId: { userId: 'user-1', groupId: 'g1' } },
+        select: { removedAt: true },
       });
       expect(mockDb.guestSplit.create).not.toHaveBeenCalled();
     },
@@ -6003,7 +6175,7 @@ describe('making a split from a receipt', () => {
     "%s takes a group's receipt from a member of its group, and one outside a group from its uploader",
     async (name) => {
       mockDb.$queryRaw.mockResolvedValue([groupReceipt]);
-      mockDb.groupMember.findUnique.mockResolvedValue({ userId: 'user-1', groupId: 'g1' });
+      mockDb.groupMember.findUnique.mockResolvedValue({ userId: 'user-1', groupId: 'g1', removedAt: null });
       await makeSplit[name](await caller(signedIn));
       mockDb.$queryRaw.mockResolvedValue([{ ...groupReceipt, groupId: null }]);
       mockDb.groupMember.findUnique.mockResolvedValue(null);
@@ -6034,7 +6206,7 @@ describe('making a split from a receipt', () => {
     "%s refuses a group's receipt to a member whose account is suspended or was deleted",
     async (name) => {
       mockDb.$queryRaw.mockResolvedValue([groupReceipt]);
-      mockDb.groupMember.findUnique.mockResolvedValue({ userId: 'user-1', groupId: 'g1' });
+      mockDb.groupMember.findUnique.mockResolvedValue({ userId: 'user-1', groupId: 'g1', removedAt: null });
       for (const [account, code] of [
         [{ suspendedAt: new Date() }, 'FORBIDDEN'],
         [{ suspendedAt: null, isPlaceholder: true }, 'NOT_FOUND'],
@@ -6075,6 +6247,63 @@ describe('making a split from a receipt', () => {
       expect(mockDb.guestSplit.create.mock.calls[0]![0].data).not.toHaveProperty('receiptId');
     },
   );
+});
+
+describe('TASK-BILLOK-021 historical receipt locators are not access grants', () => {
+  const row = {
+    id: 'legacy-r1',
+    isGuest: true,
+    groupId: null,
+    uploadedById: 'user-1',
+    status: 'COMPLETED',
+    extractedData: { total: 100 },
+    items: [],
+  };
+  beforeEach(() => {
+    mockDb.receipt.findUnique.mockResolvedValue(row);
+    mockDb.guestSplit.findFirst.mockResolvedValue(null);
+  });
+  test('anonymous requests cannot read even an existing guest receipt', async () => {
+    await expect((await caller()).getReceiptItems({ receiptId: row.id })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(mockDb.receipt.findUnique).not.toHaveBeenCalled();
+  });
+  test('the uploader or existing split author may read, another account may not', async () => {
+    await expect((await caller(signedIn)).getReceiptItems({ receiptId: row.id })).resolves.toMatchObject({
+      receipt: { id: row.id },
+    });
+    await expect(
+      (await caller({ user: { id: 'other' } })).getReceiptItems({ receiptId: row.id }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    mockDb.receipt.findUnique.mockResolvedValue({ ...row, uploadedById: null });
+    mockDb.guestSplit.findFirst.mockResolvedValueOnce({ id: 'existing-split' });
+    await expect((await caller(signedIn)).getReceiptItems({ receiptId: row.id })).resolves.toMatchObject({
+      receipt: { id: row.id },
+    });
+    expect(mockDb.guestSplit.findFirst).toHaveBeenLastCalledWith({
+      where: { receiptId: row.id, userId: 'user-1' },
+      select: { id: true },
+    });
+  });
+  test('an unowned legacy upload may not be attached to a new split using its ID', async () => {
+    mockDb.$queryRaw.mockResolvedValue([{ ...row, uploadedById: null }]);
+    await expect(
+      (await caller(signedIn)).createClaimSession({
+        receiptId: row.id,
+        receiptData: { subtotal: 100, tax: 0, tip: 0, total: 100, currency: 'RUB' },
+        items: [{ name: 'QA', quantity: 1, unitPrice: 100, totalPrice: 100 }],
+        creatorName: 'Pat',
+        paidByName: 'Pat',
+      }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(mockDb.guestSplit.create).not.toHaveBeenCalled();
+  });
+  test('removed group membership does not authorize the old receipt', async () => {
+    mockDb.receipt.findUnique.mockResolvedValue({ ...row, groupId: 'g1' });
+    mockDb.groupMember.findUnique.mockResolvedValue({ removedAt: new Date() });
+    await expect((await caller(signedIn)).getReceiptItems({ receiptId: row.id })).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+    });
+  });
 });
 
 describe('Issue #17: change payer by current revision, without editing a receipt', () => {
@@ -6850,7 +7079,7 @@ describe('BillOK guest payment declaration (Issue #1 1.3.19)', () => {
       await expect(api.subscribeMyGuestPush({ ...debtorAuth, subscription })).resolves.toEqual({ subscribed: true });
       const changed = mockDb.guestSplit.update.mock.calls[0]![0].data.people;
       expect(changed[0].guestPushSubscriptions).toEqual([
-        { ...subscription, tokenBinding: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) },
+        { ...subscription, browserSessionId: fixtureSelector(debtorAuth.personToken) },
       ]);
       expect(changed[1].guestPushSubscriptions).toBeUndefined();
       mockDb.guestSplit.findUnique.mockResolvedValue({ ...base, people: changed });
@@ -9197,5 +9426,85 @@ describe('Issue #19 section 20: receipt title permissions and preservation', () 
     expect(mockDb.guestSplit.findMany).toHaveBeenLastCalledWith(
       expect.objectContaining({ where: { userId: 'user-1' } }),
     );
+  });
+});
+
+describe('TASK-BILLOK-021 migrated claim operations require verified guest authority', () => {
+  test('copied UUID selectors and raw personal-link secrets cannot write claims or tips', async () => {
+    claimSession([{ name: 'QA', personToken: ALICE_TOKEN }], {
+      receiptData: { subtotal: 100, tax: 0, tip: 0, total: 100, currency: 'RUB' },
+      items: [{ name: 'QA', quantity: 1, unitPrice: 100, totalPrice: 100 }],
+    });
+    const api = await caller(null, false);
+    const selector = randomUUID();
+    await expect(
+      api.setPersonalTip({ token: 'share-1', personId: pid(0), personToken: selector, tipCents: 20 }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(
+      api.claimItems({ token: 'share-1', personId: pid(0), personToken: selector, addItemIndices: [0] }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(
+      api.setPersonalTip({ token: 'share-1', personId: pid(0), personToken: 'A'.repeat(43), tipCents: 20 }),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
+  });
+});
+
+describe('TASK-BILLOK-021 creator recovery and own personal links', () => {
+  const data = {
+    subtotal: 100,
+    tax: 0,
+    tip: 0,
+    total: 100,
+    currency: 'RUB',
+    organizerPersonId: pid(0),
+    guestSlotsMode: true,
+  };
+  test('recovers the original author row without occupying a guest slot', async () => {
+    claimSession(
+      [
+        { name: 'Автор', accountUserId: 'user-1', personToken: ALICE_TOKEN },
+        { name: 'Гость', guestSlotNumber: 1, personToken: OTHER_TOKEN },
+      ],
+      { receiptData: data, status: 'FINALIZED' },
+    );
+    const result = await (await caller(signedIn)).recoverCreatorSession({ token: 'share-1' });
+    expect(result).toEqual({
+      personId: pid(0),
+      personIndex: 0,
+      name: 'Автор',
+      personToken: fixtureSelector(ALICE_TOKEN),
+    });
+    expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
+    await expect(
+      (await caller({ user: { id: 'other' } })).recoverCreatorSession({ token: 'share-1' }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+  test('only the verified member can retrieve their separate link after readiness', async () => {
+    claimSession(
+      [
+        { name: 'Автор', personToken: ALICE_TOKEN },
+        { name: 'Гость', guestSlotNumber: 1, personToken: OTHER_TOKEN },
+      ],
+      { receiptData: data },
+    );
+    await expect(
+      (await caller()).getOwnGuestPersonalLink({ token: 'share-1', personToken: OTHER_TOKEN }),
+    ).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
+    claimSession(
+      [
+        { name: 'Автор', personToken: ALICE_TOKEN },
+        { name: 'Гость', guestSlotNumber: 1, personToken: OTHER_TOKEN, personalLinkReadyAt: new Date().toISOString() },
+      ],
+      { receiptData: data },
+    );
+    const result = await (await caller()).getOwnGuestPersonalLink({ token: 'share-1', personToken: OTHER_TOKEN });
+    expect(result).toEqual({ personId: pid(1), name: 'Гость', linkSecret: OTHER_TOKEN });
+    await expect(
+      (await caller(null, false)).getOwnGuestPersonalLink({
+        token: 'share-1',
+        personToken: fixtureSelector(OTHER_TOKEN),
+      }),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
   });
 });

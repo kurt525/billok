@@ -6,6 +6,8 @@ import {
 } from '@simplewebauthn/server';
 import { type PrismaClient } from '@/generated/prisma/client';
 import { AppError } from './app-error';
+import type { VerifiedBrowserEnrollment } from './browser-enrollment';
+import { createAccountBrowserSession, requireSessionCutover } from './account-browser-session';
 import { hashWebAuthnBinding } from './webauthn-registration';
 import { isAllowedRegistrationEmailDomain } from './registration-email-domain';
 import { readBillokWebAuthnRelyingParty, WEBAUTHN_CHALLENGE_TTL_MS } from './webauthn-relying-party';
@@ -19,10 +21,12 @@ const sha256 = (value: string) => createHash('sha256').update(value, 'utf8').dig
 export async function beginPasskeyLogin(input: {
   db: PrismaClient;
   bindingSecret: string;
+  enrollment: VerifiedBrowserEnrollment;
   env?: Readonly<Record<string, string | undefined>>;
   now?: Date;
 }) {
   const now = input.now ?? new Date();
+  await requireSessionCutover(input.db);
   const rp = readBillokWebAuthnRelyingParty(input.env ?? process.env);
   const options = await generateAuthenticationOptions({
     rpID: rp.rpId,
@@ -35,6 +39,7 @@ export async function beginPasskeyLogin(input: {
       challengeHash: sha256(options.challenge),
       bindingHash: hashWebAuthnBinding(input.bindingSecret),
       purpose: 'LOGIN',
+      browserKeyThumbprint: input.enrollment.keyThumbprint,
       expiresAt: new Date(now.getTime() + WEBAUTHN_CHALLENGE_TTL_MS),
     },
   });
@@ -58,6 +63,7 @@ function responseChallenge(response: AuthenticationResponseJSON): string {
 export async function finishPasskeyLogin(input: {
   db: PrismaClient;
   bindingSecret: string;
+  enrollment: VerifiedBrowserEnrollment;
   response: AuthenticationResponseJSON;
   now?: Date;
   env?: Readonly<Record<string, string | undefined>>;
@@ -70,6 +76,7 @@ export async function finishPasskeyLogin(input: {
     !challenge ||
     challenge.purpose !== 'LOGIN' ||
     challenge.bindingHash !== bindingHash ||
+    challenge.browserKeyThumbprint !== input.enrollment.keyThumbprint ||
     challenge.usedAt ||
     challenge.expiresAt <= now
   ) {
@@ -183,6 +190,7 @@ export async function finishPasskeyLogin(input: {
         challengeHash,
         bindingHash,
         purpose: 'LOGIN',
+        browserKeyThumbprint: input.enrollment.keyThumbprint,
         usedAt: null,
         expiresAt: { gt: now },
       },
@@ -203,6 +211,7 @@ export async function finishPasskeyLogin(input: {
       data: {
         tokenHash: sha256(ticket),
         userId: current.user.id,
+        browserKeyThumbprint: input.enrollment.keyThumbprint,
         expiresAt: new Date(now.getTime() + PASSKEY_LOGIN_TICKET_TTL_MS),
       },
     });
@@ -211,13 +220,24 @@ export async function finishPasskeyLogin(input: {
 }
 
 /** Called only by the dedicated Auth.js Passkey provider; never from an email link. */
-export async function consumePasskeyLoginTicket(input: { db: PrismaClient; token: unknown; now?: Date }) {
+export async function consumePasskeyLoginTicket(input: {
+  db: PrismaClient;
+  token: unknown;
+  enrollment: VerifiedBrowserEnrollment;
+  now?: Date;
+}) {
   const now = input.now ?? new Date();
   if (typeof input.token !== 'string' || !SECRET_PATTERN.test(input.token)) return null;
   const digest = sha256(input.token);
   return input.db.$transaction(async (tx) => {
     const proof = await tx.passkeyLoginTicket.findUnique({ where: { tokenHash: digest } });
-    if (!proof || proof.consumedAt || proof.expiresAt <= now) return null;
+    if (
+      !proof ||
+      proof.consumedAt ||
+      proof.expiresAt <= now ||
+      proof.browserKeyThumbprint !== input.enrollment.keyThumbprint
+    )
+      return null;
     // A concurrent key revoke/recovery must not invalidate the account
     // between ticket redemption and Auth.js JWT creation.
     await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', proof.userId);
@@ -248,11 +268,24 @@ export async function consumePasskeyLoginTicket(input: { db: PrismaClient; token
       return null;
     }
     const result = await tx.passkeyLoginTicket.updateMany({
-      where: { id: proof.id, tokenHash: digest, consumedAt: null, expiresAt: { gt: now } },
+      where: {
+        id: proof.id,
+        tokenHash: digest,
+        browserKeyThumbprint: input.enrollment.keyThumbprint,
+        consumedAt: null,
+        expiresAt: { gt: now },
+      },
       data: { consumedAt: now },
     });
     if (result.count !== 1) return null;
+    const browserSessionId = await createAccountBrowserSession(tx, {
+      userId: user.id,
+      version: user.sessionSecurityVersion,
+      enrollment: input.enrollment,
+      now,
+    });
     return {
+      browserSessionId,
       id: user.id,
       name: user.name,
       email: user.email,

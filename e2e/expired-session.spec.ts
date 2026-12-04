@@ -1,222 +1,135 @@
-import { test, expect, request } from '@playwright/test';
-import { trpcMutation, trpcError, authedContext, personIdByName, users } from './helpers';
+import { test, expect } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
+import { trpcMutation, trpcQuery, trpcResult, trpcError, authedContext, users } from './helpers';
+import { newQaProofContext, qaGuestMutation } from './browser-proof-api';
 
-const BASE = process.env.BASE_URL || 'http://localhost:3001';
-
-async function createSessionWithToken() {
-  const authed = await authedContext(users.alice.email, users.alice.password);
-
-  const createRes = await trpcMutation(authed, 'guest.createClaimSession', {
-    receiptData: {
-      merchantName: 'Guard Test',
-      subtotal: 1000,
-      tax: 100,
-      tip: 0,
-      total: 1100,
-      currency: 'USD',
-    },
-    items: [{ name: 'Item', quantity: 1, unitPrice: 1000, totalPrice: 1000 }],
-    creatorName: 'Alice',
-    paidByName: 'Bob',
-  });
-  const shareToken = (await createRes.json()).result?.data?.json?.shareToken;
-
-  const ctx = await request.newContext({ baseURL: BASE });
-  const joinRes = await trpcMutation(ctx, 'guest.joinSession', {
-    token: shareToken,
-    name: 'Alice',
-  });
-  const { personToken, personId: aliceId } = (await joinRes.json()).result?.data?.json;
-  // Bob is the payer; the guards below target people by id
-  const bobId = await personIdByName(ctx, shareToken, 'Bob');
-
-  return { ctx, authed, shareToken, personToken, aliceId, bobId };
+async function setup() {
+  const owner = await authedContext(users.alice.email);
+  const guest = await newQaProofContext();
+  try {
+    const created = await trpcMutation(owner, 'guest.createClaimSession', {
+      receiptData: { merchantName: 'Guard Test', subtotal: 1000, tax: 0, tip: 0, total: 1000, currency: 'RUB' },
+      items: [{ name: 'Item', quantity: 1, unitPrice: 1000, totalPrice: 1000 }],
+      people: ['Host', 'Alice', 'Bob'],
+      creatorName: 'Host',
+      paidByName: 'Bob',
+    });
+    expect(created.status()).toBe(200);
+    const token = (await created.json()).result.data.json.shareToken as string;
+    const join = await qaGuestMutation(guest, 'guest.joinSession', { token, name: 'Alice', joinKey: randomUUID() });
+    expect(join.status()).toBe(200);
+    const { personToken, personId } = (await join.json()).result.data.json as { personToken: string; personId: string };
+    const mutate = (procedure: string, input: Record<string, unknown>) =>
+      qaGuestMutation(guest, 'guest.' + procedure, { token, personToken, ...input }, personToken);
+    const finalize = async () => {
+      expect((await mutate('claimItems', { personId, claimedItemIndices: [0] })).status()).toBe(200);
+      expect((await trpcMutation(owner, 'guest.confirmSessionParts', { token })).status()).toBe(200);
+      expect((await trpcMutation(owner, 'guest.finalizeSession', { token })).status()).toBe(200);
+      expect((await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }))).status).toBe('FINALIZED');
+    };
+    const expire = async () => {
+      expect((await trpcMutation(owner, 'guest.expireSession', { token })).status()).toBe(200);
+    };
+    return {
+      owner,
+      guest,
+      token,
+      personId,
+      personToken,
+      mutate,
+      finalize,
+      expire,
+      close: async () => {
+        await guest.dispose();
+        await owner.dispose();
+      },
+    };
+  } catch (error) {
+    await guest.dispose();
+    await owner.dispose();
+    throw error;
+  }
 }
 
-/** Alice claims the only item (a split finalizes only once every item is claimed, #237) and finalizes. */
-async function finalizeAsAlice(
-  ctx: Awaited<ReturnType<typeof request.newContext>>,
-  shareToken: string,
-  aliceId: string,
-  personToken: string,
-) {
-  const claimed = await trpcMutation(ctx, 'guest.claimItems', {
-    token: shareToken,
-    personId: aliceId,
-    personToken,
-    claimedItemIndices: [0],
-  });
-  expect(claimed.ok(), await claimed.text()).toBe(true);
-  const finalized = await trpcMutation(ctx, 'guest.finalizeSession', {
-    token: shareToken,
-    personId: aliceId,
-    personToken,
-  });
-  expect(finalized.ok(), await finalized.text()).toBe(true);
-}
-
+const cases = [
+  { proc: 'editPersonName', data: (personId: string) => ({ targetId: personId, newName: 'Carol' }) },
+  { proc: 'removePerson', data: (personId: string) => ({ targetId: personId }) },
+  { proc: 'splitClaimItem', data: () => ({ itemIndex: 0, splitQuantity: 1 }) },
+];
 test.describe('Session mutation guards — finalized', () => {
-  test('editPersonName rejects finalized sessions', async () => {
-    const { ctx, authed, shareToken, personToken, aliceId } = await createSessionWithToken();
-
-    await finalizeAsAlice(ctx, shareToken, aliceId, personToken);
-
-    const res = await trpcMutation(ctx, 'guest.editPersonName', {
-      token: shareToken,
-      personToken,
-      targetId: aliceId,
-      newName: 'Carol',
+  for (const { proc, data } of cases) {
+    test(proc + ' rejects finalized sessions', async () => {
+      const f = await setup();
+      try {
+        await f.finalize();
+        const before = await trpcResult(await trpcQuery(f.owner, 'guest.getSession', { token: f.token }));
+        const response = await f.mutate(proc, data(f.personId));
+        expect(response.status()).toBe(400);
+        expect((await trpcError(response))?.data?.code).toBe('BAD_REQUEST');
+        const after = await trpcResult(await trpcQuery(f.owner, 'guest.getSession', { token: f.token }));
+        for (const key of ['people', 'items', 'assignments', 'summary']) expect(after[key]).toEqual(before[key]);
+      } finally {
+        await f.close();
+      }
     });
-    expect((await trpcError(res))?.data?.code).toBe('BAD_REQUEST');
-    await authed.dispose();
-    await ctx.dispose();
-  });
-
-  test('removePerson rejects finalized sessions', async () => {
-    const { ctx, authed, shareToken, personToken, aliceId, bobId } = await createSessionWithToken();
-
-    await finalizeAsAlice(ctx, shareToken, aliceId, personToken);
-
-    const res = await trpcMutation(ctx, 'guest.removePerson', {
-      token: shareToken,
-      personToken,
-      targetId: bobId,
-    });
-    expect((await trpcError(res))?.data?.code).toBe('BAD_REQUEST');
-    await authed.dispose();
-    await ctx.dispose();
-  });
-
-  test('splitClaimItem rejects finalized sessions', async () => {
-    const { ctx, authed, shareToken, personToken, aliceId } = await createSessionWithToken();
-
-    await finalizeAsAlice(ctx, shareToken, aliceId, personToken);
-
-    const res = await trpcMutation(ctx, 'guest.splitClaimItem', {
-      token: shareToken,
-      personToken,
-      itemIndex: 0,
-      splitQuantity: 1,
-    });
-    expect((await trpcError(res))?.data?.code).toBe('BAD_REQUEST');
-    await authed.dispose();
-    await ctx.dispose();
-  });
+  }
 });
-
 test.describe('Session mutation guards — expired', () => {
-  test('editPersonName rejects expired sessions', async () => {
-    const { ctx, authed, shareToken, personToken, aliceId } = await createSessionWithToken();
-
-    await trpcMutation(authed, 'guest.expireSession', { token: shareToken });
-
-    const res = await trpcMutation(ctx, 'guest.editPersonName', {
-      token: shareToken,
-      personToken,
-      targetId: aliceId,
-      newName: 'Carol',
+  for (const { proc, data } of [
+    ...cases,
+    { proc: 'claimItems', data: (personId: string) => ({ personId, claimedItemIndices: [0] }) },
+  ]) {
+    test(proc + ' rejects expired sessions', async () => {
+      const f = await setup();
+      try {
+        await f.expire();
+        const response = await f.mutate(proc, data(f.personId));
+        expect(response.status()).toBe(404);
+        expect((await trpcError(response))?.data?.code).toBe('NOT_FOUND');
+      } finally {
+        await f.close();
+      }
     });
-    const err = await trpcError(res);
-    expect(err?.data?.code).toBe('NOT_FOUND');
-    await authed.dispose();
-    await ctx.dispose();
-  });
-
-  test('removePerson rejects expired sessions', async () => {
-    const { ctx, authed, shareToken, personToken, bobId } = await createSessionWithToken();
-
-    await trpcMutation(authed, 'guest.expireSession', { token: shareToken });
-
-    const res = await trpcMutation(ctx, 'guest.removePerson', {
-      token: shareToken,
-      personToken,
-      targetId: bobId,
-    });
-    const err = await trpcError(res);
-    expect(err?.data?.code).toBe('NOT_FOUND');
-    await authed.dispose();
-    await ctx.dispose();
-  });
-
-  test('splitClaimItem rejects expired sessions', async () => {
-    const { ctx, authed, shareToken, personToken } = await createSessionWithToken();
-
-    await trpcMutation(authed, 'guest.expireSession', { token: shareToken });
-
-    const res = await trpcMutation(ctx, 'guest.splitClaimItem', {
-      token: shareToken,
-      personToken,
-      itemIndex: 0,
-      splitQuantity: 1,
-    });
-    const err = await trpcError(res);
-    expect(err?.data?.code).toBe('NOT_FOUND');
-    await authed.dispose();
-    await ctx.dispose();
-  });
-
+  }
   test('joinSession rejects expired sessions', async () => {
-    const { ctx, authed, shareToken } = await createSessionWithToken();
-
-    await trpcMutation(authed, 'guest.expireSession', { token: shareToken });
-
-    const res = await trpcMutation(ctx, 'guest.joinSession', {
-      token: shareToken,
-      name: 'Carol',
-    });
-    const err = await trpcError(res);
-    expect(err?.data?.code).toBe('NOT_FOUND');
-    await authed.dispose();
-    await ctx.dispose();
+    const f = await setup();
+    try {
+      await f.expire();
+      const response = await qaGuestMutation(f.guest, 'guest.joinSession', {
+        token: f.token,
+        name: 'Carol',
+        joinKey: randomUUID(),
+      });
+      expect(response.status()).toBe(404);
+      expect((await trpcError(response))?.data?.code).toBe('NOT_FOUND');
+    } finally {
+      await f.close();
+    }
   });
-
-  test('claimItems rejects expired sessions', async () => {
-    const { ctx, authed, shareToken, personToken, aliceId } = await createSessionWithToken();
-
-    await trpcMutation(authed, 'guest.expireSession', { token: shareToken });
-
-    const res = await trpcMutation(ctx, 'guest.claimItems', {
-      token: shareToken,
-      personId: aliceId,
-      personToken,
-      claimedItemIndices: [0],
-    });
-    const err = await trpcError(res);
-    expect(err?.data?.code).toBe('NOT_FOUND');
-    await authed.dispose();
-    await ctx.dispose();
-  });
-
   test('finalizeSession rejects expired sessions', async () => {
-    const { ctx, authed, shareToken, personToken, aliceId } = await createSessionWithToken();
-
-    await trpcMutation(authed, 'guest.expireSession', { token: shareToken });
-
-    const res = await trpcMutation(ctx, 'guest.finalizeSession', {
-      token: shareToken,
-      personId: aliceId,
-      personToken,
-    });
-    const err = await trpcError(res);
-    expect(err?.data?.code).toBe('NOT_FOUND');
-    await authed.dispose();
-    await ctx.dispose();
+    const f = await setup();
+    try {
+      await f.expire();
+      const response = await trpcMutation(f.owner, 'guest.finalizeSession', { token: f.token });
+      expect(response.status()).toBe(404);
+      expect((await trpcError(response))?.data?.code).toBe('NOT_FOUND');
+      const anonymous = await f.mutate('finalizeSession', { personId: f.personId });
+      expect(anonymous.status()).toBe(401);
+    } finally {
+      await f.close();
+    }
   });
-
   test('getSession rejects expired sessions', async () => {
-    const { ctx, authed, shareToken } = await createSessionWithToken();
-
-    await trpcMutation(authed, 'guest.expireSession', { token: shareToken });
-
-    const res = await request.newContext({ baseURL: BASE });
-    const getRes = await res.get(
-      `/api/trpc/guest.getSession?batch=1&input=${encodeURIComponent(JSON.stringify({ '0': { json: { token: shareToken } } }))}`,
-    );
-    const body = await getRes.json();
-    const error = body[0]?.error;
-    expect(error?.json?.data?.code).toBe('NOT_FOUND');
-    await authed.dispose();
-    await ctx.dispose();
-    await res.dispose();
+    const f = await setup();
+    try {
+      await f.expire();
+      const response = await trpcQuery(f.guest, 'guest.getSession', { token: f.token });
+      expect(response.status()).toBe(404);
+      expect((await trpcError(response))?.data?.code).toBe('NOT_FOUND');
+      const restored = await f.mutate('resumeSession', {});
+      expect(restored.status()).toBe(404);
+    } finally {
+      await f.close();
+    }
   });
 });

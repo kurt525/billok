@@ -1,3 +1,4 @@
+import { verifyBrowserEnrollmentRequest } from '@/server/lib/browser-enrollment';
 import { NextResponse } from 'next/server';
 import { db } from '@/server/db';
 import { getClientIp } from '@/server/lib/client-ip';
@@ -16,8 +17,9 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: 'Слишком много попыток входа.' }, { status: 429 });
   }
   try {
+    const { enrollment } = await verifyBrowserEnrollmentRequest(db, request);
     const bindingSecret = newWebAuthnBindingSecret();
-    const options = await beginPasskeyLogin({ db, bindingSecret });
+    const options = await beginPasskeyLogin({ db, bindingSecret, enrollment });
     const rp = readBillokWebAuthnRelyingParty(process.env);
     const result = NextResponse.json({ options });
     result.cookies.set(WEBAUTHN_LOGIN_BINDING_COOKIE, bindingSecret, {

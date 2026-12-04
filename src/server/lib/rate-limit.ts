@@ -135,4 +135,4 @@ setInterval(() => {
   const now = Date.now();
   mainStore.sweep(now);
   tokenStore.sweep(now);
-}, 60000);
+}, 60000).unref();

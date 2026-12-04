@@ -1,14 +1,9 @@
+import { browserAccountMutation } from './browser-account-api';
 import { expect, test, type Page } from '@playwright/test';
-import { authedPasskeyContext } from './passkey-auth';
-import { trpcMutation } from './helpers';
+import { loginWithQaZeroCounter } from './passkey-auth';
 
 async function signIn(page: Page) {
-  const api = await authedPasskeyContext('bob@qa.billok.ru');
-  try {
-    await page.context().addCookies((await api.storageState()).cookies);
-  } finally {
-    await api.dispose();
-  }
+  await loginWithQaZeroCounter(page, 'bob@qa.billok.ru');
 }
 
 function recordNativeDialogs(page: Page) {
@@ -25,12 +20,12 @@ test.use({ viewport: { width: 320, height: 800 }, isMobile: true, hasTouch: true
 test('9.3: removing a group placeholder requires confirmation and Cancel preserves it', async ({ page }) => {
   await signIn(page);
   const native = recordNativeDialogs(page);
-  const created = await trpcMutation(page.request, 'groups.create', { name: 'Временный участник ' + Date.now() });
+  const created = await browserAccountMutation(page, 'groups.create', { name: 'Временный участник ' + Date.now() });
   const body = await created.json();
   expect(created.ok(), JSON.stringify(body)).toBe(true);
   const groupId = body.result?.data?.json?.id as string;
   expect(groupId).toBeTruthy();
-  const added = await trpcMutation(page.request, 'groups.addPlaceholder', { groupId, name: 'Диана' });
+  const added = await browserAccountMutation(page, 'groups.addPlaceholder', { groupId, name: 'Диана' });
   expect(added.ok(), await added.text()).toBe(true);
 
   await page.goto('/groups/' + groupId + '/settings');
@@ -58,7 +53,7 @@ test('9.3: deleting a RUB split requires confirmation and Cancel preserves it', 
   await signIn(page);
   const native = recordNativeDialogs(page);
   const merchantName = 'Чек для удаления ' + Date.now();
-  const created = await trpcMutation(page.request, 'guest.createClaimSession', {
+  const created = await browserAccountMutation(page, 'guest.createClaimSession', {
     receiptData: { merchantName, subtotal: 12500, tax: 0, tip: 0, total: 12500, currency: 'RUB' },
     items: [{ name: 'Обед', quantity: 1, unitPrice: 12500, totalPrice: 12500 }],
     guestCount: 0,

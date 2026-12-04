@@ -1,3 +1,4 @@
+import type { AccountSessionAuthority } from './account-session-binding';
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@/generated/prisma/client';
 import { consumeOwnerPasskeyActionProof } from './owner-passkey-action-approval';
@@ -70,6 +71,7 @@ export async function redeemUpstreamImportApproval(
   input: {
     ownerId: string;
     sessionHash: string;
+    account: AccountSessionAuthority;
     token: string;
     binding: VerifiedImportBinding;
   },
@@ -77,6 +79,7 @@ export async function redeemUpstreamImportApproval(
   await consumeOwnerPasskeyActionProof(tx, {
     userId: input.ownerId,
     sessionHash: input.sessionHash,
+    account: input.account,
     approvalToken: input.token,
     action: 'UPSTREAM_IMPORT',
     targetId: upstreamImportApprovalTarget(input.binding),
