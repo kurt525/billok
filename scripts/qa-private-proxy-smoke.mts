@@ -19,6 +19,7 @@ import { PrismaClient } from '../src/generated/prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { assertDisposableQaDatabase } from './qa-fixture-database';
 import { initializeFreshQaSessionSecurity } from './qa-fresh-session-security';
+import { verifyBrowserReceiptIsolation } from '../e2e/guest-browser-api.mjs';
 
 assert.equal(process.env.BILLOK_QA_FIXTURES, '1');
 assert.ok(process.getuid && process.getuid() !== 0, 'QA must not run as root');
@@ -65,6 +66,18 @@ let pgLogs = '';
 let app: ChildProcess | undefined;
 let browser: Browser | undefined;
 let proxy: ReturnType<typeof createHttpsServer> | undefined;
+let nginx: ChildProcess | undefined;
+const nginxQa = process.env.BILLOK_QA_NGINX === '1';
+
+async function stopNginx() {
+  if (!nginx || nginx.exitCode !== null) return;
+  const exited = new Promise<void>((resolve) => nginx!.once('exit', () => resolve()));
+  nginx.kill('SIGTERM');
+  await Promise.race([exited, delay(5000)]);
+  assert.notEqual(nginx.exitCode, null, 'QA Nginx did not stop');
+  nginx = undefined;
+}
+
 let logs = '';
 try {
   // The Playwright image has C/POSIX only. Use the actual pinned PostgreSQL
@@ -186,37 +199,131 @@ try {
   const pin = createHash('sha256')
     .update(new X509Certificate(certificate).publicKey.export({ type: 'spki', format: 'der' }))
     .digest('base64');
-  // Model the trusted TLS termination boundary, not a bypass of app auth.
-  proxy = createHttpsServer({ key: await readFile(key), cert: certificate }, (incoming, outgoing) => {
-    const headers = {
-      ...incoming.headers,
-      host: 'billok.ru',
-      'x-forwarded-host': 'billok.ru',
-      'x-forwarded-proto': 'https',
-      'x-forwarded-port': '443',
-      'x-forwarded-for': '127.0.0.1',
+  if (nginxQa) {
+    // All listen addresses are synthetic loopback in a network-none container.
+    // Adapt only listen, certificate, ACME and log paths. The actual reviewed
+    // proxy headers, TLS settings, body limits and SSE settings stay intact.
+    for (const dir of ['body', 'proxy', 'fastcgi', 'uwsgi', 'scgi', 'acme']) await mkdir(join(root, dir));
+    for (const file of ['billok-acme.conf', 'billok-https.conf', 'billok-private.conf', 'billok-pilot-common.conf']) {
+      const template = await readFile(join('ops/billok/nginx', file), 'utf8');
+      await writeFile(
+        join(root, file),
+        template
+          .replaceAll('89.169.2.31:80', '127.0.0.3:80')
+          .replaceAll('89.169.2.31:443', '127.0.0.3:443')
+          .replaceAll('10.77.77.1:80', '127.0.0.2:80')
+          .replaceAll('10.77.77.1:443', '127.0.0.2:443')
+          .replaceAll('/etc/letsencrypt/live/billok.ru/fullchain.pem', cert)
+          .replaceAll('/etc/letsencrypt/live/billok.ru/privkey.pem', key)
+          .replaceAll('/var/www/billok-acme', join(root, 'acme'))
+          .replaceAll('/var/log/nginx/', root + '/'),
+      );
+    }
+    const startNginx = async (mode: 'PRIVATE' | 'PUBLIC') => {
+      const site = mode === 'PRIVATE' ? 'billok-acme.conf' : 'billok-https.conf';
+      const fallback =
+        mode === 'PRIVATE'
+          ? `server { listen 127.0.0.3:443 ssl default_server; server_name _; ssl_certificate ${cert}; ssl_certificate_key ${key}; access_log off; return 404; }`
+          : '';
+      const conf = join(root, 'nginx.conf');
+      await writeFile(
+        conf,
+        `daemon off; master_process off; pid ${root}/nginx.pid; error_log ${root}/error.log; events { worker_connections 128; } http { client_body_temp_path ${root}/body; proxy_temp_path ${root}/proxy; fastcgi_temp_path ${root}/fastcgi; uwsgi_temp_path ${root}/uwsgi; scgi_temp_path ${root}/scgi; include ${root}/billok-pilot-common.conf; include ${root}/billok-private.conf; include ${root}/${site}; ${fallback} }`,
+      );
+      execFileSync('/qa-nginx', ['-t', '-p', root + '/', '-c', conf], { stdio: 'pipe', timeout: 10000 });
+      nginx = spawn('/qa-nginx', ['-p', root + '/', '-c', conf], { stdio: ['ignore', 'pipe', 'pipe'] });
+      for (let i = 0; i < 50; i++) {
+        try {
+          const status = execFileSync(
+            'curl',
+            [
+              '-sS',
+              '--cacert',
+              cert,
+              '--noproxy',
+              '*',
+              '--resolve',
+              'billok.ru:443:127.0.0.2',
+              '--max-time',
+              '2',
+              '-o',
+              '/dev/null',
+              '-w',
+              '%{http_code}',
+              origin + '/login',
+            ],
+            { stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 },
+          ).toString();
+          if (status === '200') return;
+        } catch {}
+        if (nginx.exitCode !== null) throw Error('QA_NGINX_EXIT');
+        await delay(100);
+      }
+      throw Error('QA_NGINX_NOT_READY');
     };
-    const upstream = httpRequest(
-      { hostname: '127.0.0.1', port: 3000, path: incoming.url, method: incoming.method, headers },
-      (response) => {
-        outgoing.writeHead(response.statusCode ?? 502, response.headers);
-        response.pipe(outgoing);
-      },
-    );
-    upstream.on('error', () => {
-      if (!outgoing.headersSent) outgoing.writeHead(502);
-      outgoing.end();
+    const probe = (address: string, route: string) =>
+      execFileSync(
+        'curl',
+        [
+          '-sS',
+          '--cacert',
+          cert,
+          '--noproxy',
+          '*',
+          '--resolve',
+          'billok.ru:443:' + address,
+          '--max-time',
+          '5',
+          '-o',
+          '/dev/null',
+          '-w',
+          '%{http_code}',
+          origin + route,
+        ],
+        { timeout: 6000 },
+      ).toString();
+    await startNginx('PRIVATE');
+    assert.equal(probe('127.0.0.3', '/login'), '404');
+    assert.equal(probe('127.0.0.2', '/login'), '200');
+    await stopNginx();
+    await startNginx('PUBLIC');
+    assert.equal(probe('127.0.0.2', '/login'), '200');
+    assert.equal(probe('127.0.0.3', '/login'), '200');
+    assert.equal(probe('127.0.0.3', '/admin'), '307');
+    console.log('QA_NGINX_BOTH_ACCESS_MODES=PASS');
+  } else {
+    // Model the trusted TLS termination boundary, not a bypass of app auth.
+    proxy = createHttpsServer({ key: await readFile(key), cert: certificate }, (incoming, outgoing) => {
+      const headers = {
+        ...incoming.headers,
+        host: 'billok.ru',
+        'x-forwarded-host': 'billok.ru',
+        'x-forwarded-proto': 'https',
+        'x-forwarded-port': '443',
+        'x-forwarded-for': '127.0.0.1',
+      };
+      const upstream = httpRequest(
+        { hostname: '127.0.0.1', port: 3000, path: incoming.url, method: incoming.method, headers },
+        (response) => {
+          outgoing.writeHead(response.statusCode ?? 502, response.headers);
+          response.pipe(outgoing);
+        },
+      );
+      upstream.on('error', () => {
+        if (!outgoing.headersSent) outgoing.writeHead(502);
+        outgoing.end();
+      });
+      incoming.pipe(upstream);
     });
-    incoming.pipe(upstream);
-  });
-  await new Promise<void>((resolve, reject) => {
-    proxy!.once('error', reject);
-    proxy!.listen(443, '127.0.0.1', resolve);
-  });
+    await new Promise<void>((resolve, reject) => {
+      proxy!.once('error', reject);
+      proxy!.listen(443, '127.0.0.1', resolve);
+    });
+  }
   browser = await chromium.launch({
     args: [
       '--no-proxy-server',
-      '--host-resolver-rules=MAP billok.ru 127.0.0.1',
+      '--host-resolver-rules=MAP billok.ru ' + (nginxQa ? '127.0.0.3' : '127.0.0.1'),
       '--ignore-certificate-errors-spki-list=' + pin,
     ],
   });
@@ -322,9 +429,59 @@ try {
   await expect(page.getByTestId('admin-system-version')).toHaveText('v' + version);
   assert.doesNotMatch(logs, /Failed to proxy/);
   console.log('QA_HTTPS_RELOGIN_NO_EXTERNAL_REWRITE=PASS');
+  if (nginxQa) {
+    async function createReceipt(name: string) {
+      await page.goto('/split');
+      await expect(page.getByTestId('guest-count-input')).toBeVisible();
+      await page.getByTestId('manual-receipt-name').fill(name);
+      await page.getByTestId('guest-count-input').fill('2');
+      await page.locator('#invite-payer').selectOption('0');
+      await page.getByTestId('next-assign-btn').click();
+      await page.getByTestId('guest-add-item-btn').click();
+      const inputs = page.getByTestId('guest-add-item-submit').locator('xpath=ancestor::form').locator('input');
+      await inputs.nth(0).fill('Пицца');
+      await inputs.nth(1).fill('1');
+      await inputs.nth(2).fill('500,00');
+      await page.getByTestId('guest-add-item-submit').click();
+      await expect(page.getByTestId('receipt-item-name-0')).toHaveText('Пицца');
+      await page.getByTestId('share-for-claiming-btn').click();
+      await expect(page).toHaveURL(/\/split\/[^/]+\/claim(?:\?.*)?$/);
+      return new URL(page.url()).pathname.split('/')[2]!;
+    }
+    const first = await createReceipt('QA Чек 1');
+    const second = await createReceipt('QA Чек 2');
+    const visitor = await browser.newContext({
+      baseURL: origin,
+      viewport: { width: 393, height: 704 },
+      isMobile: true,
+      hasTouch: true,
+    });
+    try {
+      const guest = await visitor.newPage();
+      await verifyBrowserReceiptIsolation(guest, first, second, { ignoreHTTPSErrors: true });
+      for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
+        await guest.setViewportSize({ width, height: 704 });
+        await guest.evaluate(() => (document.documentElement.style.fontSize = '125%'));
+        await expect(guest.getByTestId('claim-item-0')).toBeVisible();
+        assert.equal(
+          await guest.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1),
+          false,
+          'Guest overflow at ' + width,
+        );
+      }
+    } finally {
+      await visitor.close();
+    }
+    console.log('QA_NGINX_GUEST_SSE_ISOLATION_8_WIDTHS=PASS');
+  }
 } catch (error) {
   // Avoid returning raw application exceptions or credentials.
-  console.error(String(error).replaceAll(password, '[redacted]').replaceAll(env.AUTH_SECRET!, '[redacted]'));
+  console.error(
+    String(error)
+      .replaceAll(password, '[redacted]')
+      .replaceAll(env.AUTH_SECRET!, '[redacted]')
+      .replace(/(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g, '[redacted]'),
+  );
   console.error(
     logs
       .split('\n')
@@ -339,6 +496,7 @@ try {
 } finally {
   await browser?.close();
   proxy?.close();
+  await stopNginx();
   app?.kill('SIGTERM');
   await db?.$disconnect();
   if (pgServer && pgServer.exitCode === null) {

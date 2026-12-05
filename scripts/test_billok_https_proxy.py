@@ -6,8 +6,11 @@ The tests never bind or publish a network port and do not request certificates.
 from pathlib import Path
 import json
 import re
+import runpy
 import subprocess
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 NGINX = ROOT / "ops/billok/nginx"
@@ -66,6 +69,75 @@ class BillokHttpsProxyTests(unittest.TestCase):
         self.assertIn("proxy_set_header Connection $billok_connection_upgrade;", conf)
         self.assertIn("proxy_buffering off;", conf)
         self.assertIn("proxy_read_timeout 3600s;", conf)
+
+    def test_both_pilot_https_vhosts_drop_untrusted_proxy_identity(self):
+        for name in ("billok-private.conf", "billok-https.conf"):
+            with self.subTest(name=name):
+                conf = (NGINX / name).read_text(encoding="utf-8")
+                self.assertIn("set_real_ip_from unix:;", conf)
+                self.assertIn("real_ip_recursive off;", conf)
+                self.assertIn('proxy_set_header CF-Connecting-IP "";', conf)
+                self.assertIn('proxy_set_header Forwarded "";', conf)
+                self.assertIn("proxy_set_header X-Real-IP $remote_addr;", conf)
+                self.assertIn("proxy_set_header X-Forwarded-For $remote_addr;", conf)
+                self.assertIn("proxy_set_header Host billok.ru;", conf)
+                self.assertIn("proxy_cache off;", conf)
+                self.assertIn("proxy_hide_header X-Powered-By;", conf)
+                self.assertIn("proxy_hide_header Referrer-Policy;", conf)
+                self.assertIn("add_header Referrer-Policy no-referrer always;", conf)
+                self.assertNotIn("$proxy_add_x_forwarded_for", conf)
+
+    def test_pilot_logs_have_no_request_secrets_or_identity(self):
+        common = (NGINX / "billok-pilot-common.conf").read_text(encoding="utf-8")
+        log_format = common.split("log_format billok_pilot", 1)[1].split(";", 1)[0]
+        self.assertEqual(set(re.findall(r"\$[a-z_0-9]+", log_format)),
+                         {"$time_iso8601", "$status", "$request_time", "$body_bytes_sent"})
+        for name in ("billok-acme.conf", "billok-private.conf", "billok-https.conf"):
+            conf = (NGINX / name).read_text(encoding="utf-8")
+            self.assertTrue(all(line.endswith(" billok_pilot;")
+                                for line in conf.splitlines() if line.strip().startswith("access_log ")))
+            self.assertEqual(conf.count("error_log /dev/null emerg;"), conf.count("server_name billok.ru;"))
+
+    def test_private_and_public_templates_do_not_publish_internal_ports(self):
+        private = (NGINX / "billok-private.conf").read_text(encoding="utf-8")
+        public = (NGINX / "billok-https.conf").read_text(encoding="utf-8")
+        self.assertIn("listen 10.77.77.1:443 ssl http2;", private)
+        self.assertNotIn("89.169.2.31", private)
+        self.assertNotIn("10.77.77.1", public)
+        self.assertNotRegex(private + public, r"listen[^;]*:(3000|5432)\b")
+        self.assertEqual((private + public).count("proxy_pass http://127.0.0.1:3000;"), 2)
+
+    def test_certbot_hook_is_scoped_to_billok(self):
+        hook = runpy.run_path(str(ROOT / "ops/billok/certbot-billok-deploy-hook.py"))
+        self.assertFalse(hook["matches"]("/etc/letsencrypt/live/example.invalid", "example.invalid"))
+        self.assertTrue(hook["matches"](hook["LINEAGE"], "billok.ru"))
+        with self.assertRaises(RuntimeError):
+            hook["matches"](hook["LINEAGE"], "billok.ru www.billok.ru")
+
+    def test_certbot_hook_never_reloads_on_failed_preflight(self):
+        hook = runpy.run_path(str(ROOT / "ops/billok/certbot-billok-deploy-hook.py"))
+        g = hook["reload_nginx"].__globals__
+        for mode, calls in (("ok", 2), ("pending", 0), ("nginx_fail", 1)):
+            with self.subTest(mode=mode), \
+                 patch.object(g["os"], "geteuid", return_value=0), \
+                 patch.object(g["Path"], "lstat", return_value=SimpleNamespace(st_mode=0o40700, st_uid=0)), \
+                 patch.object(g["os"], "open", return_value=42), \
+                 patch.object(g["os"], "fstat", return_value=SimpleNamespace(st_mode=0o100600, st_uid=0)), \
+                 patch.object(g["os"], "close") as close, \
+                 patch.object(g["fcntl"], "flock"), \
+                 patch.object(g["os"].path, "lexists", return_value=mode == "pending"), \
+                 patch.object(g["subprocess"], "run", side_effect=(
+                     subprocess.CalledProcessError(1, "nginx") if mode == "nginx_fail" else None
+                 )) as run:
+                if mode == "ok":
+                    hook["reload_nginx"]()
+                    self.assertEqual(run.call_args_list[0].args[0], ["/usr/sbin/nginx", "-t"])
+                    self.assertEqual(run.call_args_list[1].args[0], ["/usr/bin/systemctl", "reload", "nginx"])
+                else:
+                    with self.assertRaises((RuntimeError, subprocess.CalledProcessError)):
+                        hook["reload_nginx"]()
+                self.assertEqual(run.call_count, calls)
+                close.assert_called_once_with(42)
 
     def test_https_does_not_accidentally_enable_before_certificate(self):
         guide = (ROOT / "ops/billok/HTTPS-PREDEPLOY.md").read_text(encoding="utf-8")

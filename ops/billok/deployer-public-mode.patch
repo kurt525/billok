@@ -1,0 +1,229 @@
+--- installed-pr63
++++ task020-review
+@@ -941,14 +941,201 @@
+-def probe(log):
+-    for name, addr, route, expected in (('HTTPS_WG', WG_IP, '/api/health', '200'),
+-                                        ('PUBLIC_BLOCK', PUBLIC_IP, '/ru', '404')):
+-        # Public default vhost serves a different certificate. This credential-free
+-        # denial probe checks the HTTP 404 only; it is not a trusted TLS connection.
+-        # The private WireGuard endpoint must still pass full certificate validation.
+-        result = log.run(['/usr/bin/curl', '-fsS' if name == 'HTTPS_WG' else '-ksS',
+-                          '--connect-timeout', '8', '--max-time', '20', '--noproxy', '*',
+-                          '--resolve', 'billok.ru:443:' + addr,
+-                          '-o', '/dev/null', '-w', '%{http_code}', 'https://billok.ru' + route],
+-                         timeout=25, capture=True)
+-        require(result == expected, f'{name}: expected {expected}, got {result}')
+-        log.say(f'BILLOK_{name}=PASS http={expected}')
+-
++# TASK-BILLOK-020 — reviewed operational candidate, never enabled from Git.
++PILOT_MODE = BASE / 'access-mode'
++PILOT_PENDING = BASE / 'access-mode-pending'
++PILOT_NGINX = Path('/etc/nginx')
++PILOT_HASHES = {'billok-acme.conf': '21fdd6003d7fa3e6b4755a281950371aee2062e30356d1dd447b43c219e68384', 'billok-https.conf': 'bb1740e72690a84be503af65fe0622ce9a7682beec48e55ac480d9a9c2a4dc4b', 'billok-private.conf': '186887a84ecbf22f17752605574a0a00a2d8f714e63becfb90b03b82f2c3096c', 'billok-pilot-common.conf': 'df50c4c7141d900c3e5556633fe99b062e0631a5e42ac8d43a0f33f2ce046e98'}
++
++def pilot_files():
++    private_dir(BASE)
++    private_dir(PILOT_NGINX)
++    for dirname in ('conf.d','sites-available','sites-enabled'):
++        private_dir(PILOT_NGINX / dirname)
++    for name,expected in PILOT_HASHES.items():
++        path=PILOT_NGINX / ('conf.d' if name=='billok-pilot-common.conf' else 'sites-available') / name
++        trusted_file(path)
++        require(digest(path)==expected, 'BillOK reviewed Nginx file differs: '+name)
++    enabled=PILOT_NGINX / 'sites-enabled'
++    available=PILOT_NGINX / 'sites-available'
++    for name,targets in (('billok-private.conf',('billok-private.conf',)),
++                         ('billok-acme.conf',('billok-acme.conf','billok-https.conf'))):
++        link=enabled/name
++        st=link.lstat()
++        require(stat.S_ISLNK(st.st_mode) and st.st_uid==0
++                and os.readlink(link) in tuple(str(available/target) for target in targets),
++                'unreviewed BillOK vhost link: '+name)
++    require(not os.path.lexists(enabled/'billok-https.conf'), 'duplicate BillOK public vhost')
++
++def pilot_mode(*, allow_pending=False):
++    pilot_files()
++    require(allow_pending or not os.path.lexists(PILOT_PENDING), 'unfinished access-mode transition; administrator recovery required')
++    trusted_file(PILOT_MODE)
++    require(stat.S_IMODE(PILOT_MODE.stat().st_mode)==0o600 and PILOT_MODE.stat().st_size<=8,
++            'invalid access-mode file')
++    mode=PILOT_MODE.read_bytes()
++    require(mode in (b'PRIVATE\n',b'PUBLIC\n'), 'unknown BillOK access mode')
++    mode=mode.decode().strip()
++    target='billok-acme.conf' if mode=='PRIVATE' else 'billok-https.conf'
++    require(os.readlink(PILOT_NGINX/'sites-enabled/billok-acme.conf')==
++            str(PILOT_NGINX/'sites-available'/target), 'BillOK vhost and access-mode differ')
++    return mode
++
++def pilot_http(log, addr, route, *, tls=True, denial=False, body=False):
++    url=('https' if tls else 'http')+'://billok.ru'+route
++    port='443' if tls else '80'
++    args=['/usr/bin/curl','-sS','--connect-timeout','8','--max-time','20',
++          '--max-filesize','2097152','--noproxy','*','--resolve','billok.ru:'+port+':'+addr]
++    if denial and tls:
++        args.append('-k')  # PRIVATE denial only: other default vhost certificate.
++    if not body:
++        args.extend(('-o','/dev/null'))
++    args.extend(('-w','\n%{http_code}\n%{redirect_url}',url))
++    result=log.run(args,timeout=25,capture=True)
++    fields=result.splitlines()
++    redirect=''
++    if fields and fields[-1].startswith(('https://','http://')):
++        redirect=fields.pop()
++    require(bool(fields) and re.fullmatch(r'[0-9]{3}',fields[-1]) is not None, 'invalid BillOK HTTP probe')
++    status=fields.pop()
++    return status,redirect,'\n'.join(fields)
++
++def pilot_expect(log, addr, route, status, *, tls=True, denial=False, redirect='', health=False):
++    code,location,body=pilot_http(log,addr,route,tls=tls,denial=denial,body=health)
++    require(code==status and location==redirect, 'BillOK access-mode probe mismatch: '+route)
++    if health:
++        require(json.loads(body)=={'status':'ok','db':'connected'}, 'unexpected public health payload')
++
++def probe(log, *, allow_pending=False):
++    mode=pilot_mode(allow_pending=allow_pending)
++    pilot_expect(log,WG_IP,'/api/health','200',health=True)
++    pilot_expect(log,WG_IP,'/login','200')
++    log.say('BILLOK_HTTPS_WG=PASS http=200')
++    if mode=='PRIVATE':
++        for route in ('/login','/api/health','/ru'):
++            pilot_expect(log,PUBLIC_IP,route,'404',denial=True)
++        pilot_expect(log,PUBLIC_IP,'/login','404',tls=False)
++        log.say('BILLOK_PUBLIC_BLOCK=PASS http=404')
++    else:
++        pilot_expect(log,PUBLIC_IP,'/api/health','200',health=True)
++        pilot_expect(log,PUBLIC_IP,'/login','200')
++        pilot_expect(log,PUBLIC_IP,'/admin','307',redirect='https://billok.ru/login?callbackUrl=%2Fadmin')
++        pilot_expect(log,PUBLIC_IP,'/login','308',tls=False,redirect='https://billok.ru/login')
++        log.say('BILLOK_PUBLIC_HTTPS=PASS http=200')
++    log.say('BILLOK_ACCESS_MODE='+mode)
++
++
++def pilot_fsync_dir(path):
++    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
++    try: os.fsync(fd)
++    finally: os.close(fd)
++
++def pilot_write(path,value):
++    if os.path.lexists(path):
++        trusted_file(path)
++        require(stat.S_IMODE(path.stat().st_mode)==0o600,'unsafe access-mode state')
++    fd,tmp=tempfile.mkstemp(prefix='.access-mode-',dir=BASE)
++    try:
++        with os.fdopen(fd,'wb') as out:
++            os.fchmod(out.fileno(),0o600)
++            out.write(value.encode('ascii')+b'\n')
++            out.flush()
++            os.fsync(out.fileno())
++        os.replace(tmp,path)
++        pilot_fsync_dir(BASE)
++    finally:
++        if os.path.lexists(tmp): os.unlink(tmp)
++
++def pilot_set_files(mode):
++    pilot_files()
++    require(mode in ('PRIVATE','PUBLIC'),'unknown target mode')
++    target='billok-acme.conf' if mode=='PRIVATE' else 'billok-https.conf'
++    enabled=PILOT_NGINX/'sites-enabled'
++    # Build outside the sites-enabled glob and atomically replace only the
++    # already reviewed BillOK symlink. Never modify another site's files.
++    staging=Path(tempfile.mkdtemp(prefix='.billok-mode-',dir=PILOT_NGINX))
++    try:
++        link=staging/'link'
++        link.symlink_to(PILOT_NGINX/'sites-available'/target)
++        os.replace(link,enabled/'billok-acme.conf')
++        pilot_fsync_dir(enabled)
++    finally:
++        shutil.rmtree(staging)
++    pilot_write(PILOT_MODE,mode)
++
++def pilot_clear_pending():
++    trusted_file(PILOT_PENDING)
++    require(PILOT_PENDING.read_bytes()==b'TRANSITION\n','unexpected access transition receipt')
++    PILOT_PENDING.unlink()
++    pilot_fsync_dir(BASE)
++
++def pilot_reload(log,mode):
++    pilot_set_files(mode)
++    log.run(['/usr/sbin/nginx','-t'],timeout=30)
++    log.run(['/usr/bin/systemctl','reload','nginx'],timeout=60)
++    probe(log,allow_pending=True)
++
++def pilot_switch(log,mode,expected_sha):
++    # Called only by root under the SAME release lock as --apply/--check.
++    require(mode in ('PRIVATE','PUBLIC'),'unknown target mode')
++    require(not os.path.lexists(v2_pending()) and not os.path.lexists(task021_pending()),
++            'migration pending; administrator recovery required')
++    pilot_files()
++    pending=os.path.lexists(PILOT_PENDING)
++    if pending:
++        trusted_file(PILOT_PENDING)
++        require(PILOT_PENDING.read_bytes()==b'TRANSITION\n' and mode=='PRIVATE',
++                'unfinished access transition; recover PRIVATE first')
++    if mode=='PUBLIC':
++        require(expected_sha is not None and SHA.fullmatch(expected_sha), 'explicit reviewed release SHA required')
++        require(not pending and pilot_mode()=='PRIVATE','PUBLIC must start from verified PRIVATE')
++        sha,ci,attempt=verified_ci()
++        require(sha==expected_sha,'main differs from approved release')
++        actual,image=active_container(log)
++        require(actual==sha,'approved release not installed')
++        version=read_running_version(log,sha,image)
++        require(re.fullmatch(r'2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)',version)
++                and int(version.split('.')[1])>=1,'reviewed BillOK 2.1.0 or later 2.x required')
++        require(newest_deployment(sha,version) is not None,'confirmed deployment metadata missing')
++        # Separate prerequisite acceptance is a project gate, not a substitute
++        # for the exact SHA/CI/install verification or the owner's root approval.
++        for number in (64,65):
++            issue=github('/issues/'+str(number))
++            require(issue.get('state')=='closed' and issue.get('state_reason')=='completed',
++                    'required security acceptance remains open: #'+str(number))
++        log.run([CTL,'health'],timeout=45)
++        probe(log)
++    else:
++        require(expected_sha is None,'PRIVATE recovery does not accept a SHA argument')
++    systemctl='/usr/bin/systemctl'
++    timer='billok-auto-deploy.timer'; service='billok-auto-deploy.service'
++    state=lambda unit:log.run([systemctl,'show',unit,'-p','ActiveState','--value'],capture=True,timeout=20)
++    require(state(service) in ('inactive','failed'),'deployment service still active')
++    require(state(timer)=='active' or pending,'unexpected stopped deploy timer')
++    stopped=False; attempted=False; safe=False
++    try:
++        log.run([systemctl,'stop',timer],timeout=30)
++        stopped=True
++        require(state(service) in ('inactive','failed'),'deployment started concurrently')
++        if mode=='PUBLIC':
++            require(verified_ci()==(sha,ci,attempt) and active_container(log)==(actual,image),
++                    'release changed before public switch')
++        pilot_write(PILOT_PENDING,'TRANSITION')
++        attempted=True
++        pilot_reload(log,mode)
++        pilot_clear_pending()
++        safe=True
++        log.say('BILLOK_MODE_SWITCH=PASS mode='+mode)
++    except BaseException:
++        if attempted:
++            try:
++                # A failed publication never restores PUBLIC. Recovery of a
++                # failed PRIVATE switch also retries the safer PRIVATE target.
++                pilot_reload(log,'PRIVATE')
++                pilot_clear_pending()
++                safe=True
++                log.say('BILLOK_MODE_ROLLBACK=PASS mode=PRIVATE')
++            except BaseException:
++                log.say('BILLOK_MODE_ROLLBACK=FAIL; keep timer stopped and recover PRIVATE as root')
++        raise
++    finally:
++        if stopped and (safe or (not attempted and not os.path.lexists(PILOT_PENDING))):
++            log.run([systemctl,'start',timer],timeout=30)
++            require(state(timer)=='active','deploy timer did not restart')
+@@ -1316,0 +1504,2 @@
++    mode.add_argument('--set-access-mode',choices=('PRIVATE','PUBLIC'),help='explicit root-only mode switch')
++    parser.add_argument('--expected-sha',help='exact reviewed and deployed eligible SHA for PUBLIC only')
+@@ -1317,0 +1507 @@
++    require(args.expected_sha is None or args.set_access_mode=='PUBLIC','unexpected release SHA argument')
+@@ -1337 +1527,4 @@
+-            deploy(args.apply, log)
++            if args.set_access_mode:
++                pilot_switch(log,args.set_access_mode,args.expected_sha)
++            else:
++                deploy(args.apply, log)

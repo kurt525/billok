@@ -157,11 +157,19 @@ export async function browserReceiptEvent(page, token, selector) {
   );
 }
 
-/** @param {import('@playwright/test').Page} page @param {string} first @param {string} second */
-export async function verifyBrowserReceiptIsolation(page, first, second) {
-  assert.equal((await page.request.get('/api/guest/' + first + '/events')).status(), 404);
+/**
+ * @param {import('@playwright/test').Page} page
+ * @param {string} first
+ * @param {string} second
+ * @param {{ ignoreHTTPSErrors?: boolean }} [requestOptions]
+ */
+export async function verifyBrowserReceiptIsolation(page, first, second, requestOptions = {}) {
+  // The optional TLS exception is used only by the network-none QA with its
+  // generated certificate; ordinary browser/CI callers retain TLS validation.
+  assert.equal((await page.request.get('/api/guest/' + first + '/events', requestOptions)).status(), 404);
   const identity = await joinBrowserGuest(page, first, 'Анна', 1);
   const legacy = await page.request.post('/api/guest/' + first + '/events', {
+    ...requestOptions,
     data: { personToken: identity.personToken },
   });
   assert.equal(legacy.status(), 404);
@@ -175,6 +183,7 @@ export async function verifyBrowserReceiptIsolation(page, first, second) {
   assert.ok(!ready.first.includes(identity.personToken));
   assert.equal((await browserReceiptEvent(page, second, identity.personToken)).status, 404);
   const forged = await page.request.post('/api/guest/' + first + '/events', {
+    ...requestOptions,
     headers: { Origin: 'https://untrusted.invalid' },
     data: { personToken: identity.personToken },
   });
