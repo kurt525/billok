@@ -28,16 +28,20 @@ const origin = 'https://billok.ru';
 const root = await mkdtemp(join(tmpdir(), 'billok-private-proxy-'));
 const socket = join(root, 'socket');
 await mkdir(socket, { mode: 0o700 });
-const dbPort = await new Promise<number>((resolve, reject) => {
-  const s = createTcpServer();
-  s.once('error', reject);
-  s.listen(0, '127.0.0.1', () => {
-    const addr = s.address();
-    if (!addr || typeof addr === 'string') return reject(Error('QA_PORT'));
-    s.close(() => resolve(addr.port));
-  });
-});
-const password = randomBytes(24).toString('hex');
+const externalPg16 = process.env.BILLOK_TASK023_QA_PG16 === '1';
+const dbPort = externalPg16
+  ? 5432
+  : await new Promise<number>((resolve, reject) => {
+      const s = createTcpServer();
+      s.once('error', reject);
+      s.listen(0, '127.0.0.1', () => {
+        const addr = s.address();
+        if (!addr || typeof addr === 'string') return reject(Error('QA_PORT'));
+        s.close(() => resolve(addr.port));
+      });
+    });
+const password = externalPg16 ? process.env.BILLOK_TASK023_QA_PASSWORD : randomBytes(24).toString('hex');
+assert.ok(password && /^[a-f0-9]{48,64}$/u.test(password), 'Synthetic QA password required');
 const databaseUrl = 'postgresql://billokqa:' + password + '@127.0.0.1:' + dbPort + '/billokqa';
 const env: NodeJS.ProcessEnv = {
   PATH: process.env.PATH,
@@ -80,66 +84,92 @@ async function stopNginx() {
 
 let logs = '';
 try {
-  // The Playwright image has C/POSIX only. Use the actual pinned PostgreSQL
-  // binaries with C locale rather than embedded-postgres's en_US default.
-  const passwordFile = join(root, 'pg-password');
-  await writeFile(passwordFile, password + '\n', { mode: 0o600 });
-  execFileSync(
-    join(pgBin, 'initdb'),
-    [
-      '-D',
-      pgDir,
-      '--auth=scram-sha-256',
-      '--username=billokqa',
-      '--pwfile=' + passwordFile,
-      '--encoding=UTF8',
-      '--locale=C',
-    ],
-    { env: pgEnv, stdio: 'pipe', timeout: 60000 },
-  );
-  await rm(passwordFile);
-  pgServer = spawn(join(pgBin, 'postgres'), ['-D', pgDir, '-h', '127.0.0.1', '-p', String(dbPort), '-k', socket], {
-    env: pgEnv,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  for (const stream of [pgServer.stdout, pgServer.stderr])
-    stream?.on('data', (d) => (pgLogs = (pgLogs + d).slice(-6000)));
-  const postgresUrl = new URL(databaseUrl);
-  postgresUrl.pathname = '/postgres';
-  for (let i = 0; i < 80; i++) {
-    const client = new Client({
-      connectionString: postgresUrl.href,
-      connectionTimeoutMillis: 1000,
-    });
-    try {
-      await client.connect();
-      await client.query('CREATE DATABASE billokqa');
-      break;
-    } catch {
-      if (i === 79 || pgServer.exitCode !== null) throw Error('QA_POSTGRES_NOT_READY');
-      await delay(250);
-    } finally {
-      await client.end().catch(() => {});
-    }
-  }
-  execFileSync('node_modules/.bin/prisma', ['db', 'push'], { env, stdio: 'pipe', timeout: 60000 });
-  db = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }), errorFormat: 'minimal' });
-  for (const file of [
-    'user_email_lower_unique.sql',
-    'user_email_ru_su_guard.sql',
-    'owner_bootstrap_identity_guard.sql',
-    'guest_person_link_storage_guard.sql',
-    'guest_share_link_storage_guard.sql',
-  ]) {
-    const client = new Client({ connectionString: databaseUrl });
+  if (externalPg16) {
+    // Separate disposable network-none PG16 namespace. Keep the existing
+    // billokqa fixture guard; never accept an arbitrary external URL.
+    const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 5000 });
     await client.connect();
     try {
-      await client.query(await readFile('prisma/after-push/' + file, 'utf8'));
+      const result = await client.query<{ safe: boolean }>(`
+        SELECT current_database()='billokqa' AND current_user='billokqa'
+          AND current_setting('server_version_num')::int BETWEEN 160000 AND 169999
+          AND inet_server_addr()='127.0.0.1'::inet
+          AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolinherit)
+          AND NOT has_schema_privilege(current_user,'public','CREATE')
+          AND NOT has_database_privilege(current_user,current_database(),'CREATE,TEMP')
+          AND NOT has_table_privilege(current_user,'public."SessionSecurityCutover"','INSERT,UPDATE,DELETE,TRUNCATE')
+          AND (SELECT count(*) FROM public."SessionSecurityCutover" WHERE id=1 AND "protocolVersion"=2)=1
+          AND (SELECT count(*) FROM public."User")=0
+          AND (SELECT count(*) FROM public."GuestSplit")=0 AS safe
+        FROM pg_roles WHERE rolname=current_user`);
+      assert.deepEqual(result.rows, [{ safe: true }], 'Fresh restricted PG16 QA required');
     } finally {
       await client.end();
     }
+    db = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }), errorFormat: 'minimal' });
+    console.log('QA_TASK023_RESTRICTED_PG16=PASS');
+  } else {
+    // The Playwright image has C/POSIX only. Use the actual pinned PostgreSQL
+    // binaries with C locale rather than embedded-postgres's en_US default.
+    const passwordFile = join(root, 'pg-password');
+    await writeFile(passwordFile, password + '\n', { mode: 0o600 });
+    execFileSync(
+      join(pgBin, 'initdb'),
+      [
+        '-D',
+        pgDir,
+        '--auth=scram-sha-256',
+        '--username=billokqa',
+        '--pwfile=' + passwordFile,
+        '--encoding=UTF8',
+        '--locale=C',
+      ],
+      { env: pgEnv, stdio: 'pipe', timeout: 60000 },
+    );
+    await rm(passwordFile);
+    pgServer = spawn(join(pgBin, 'postgres'), ['-D', pgDir, '-h', '127.0.0.1', '-p', String(dbPort), '-k', socket], {
+      env: pgEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    for (const stream of [pgServer.stdout, pgServer.stderr])
+      stream?.on('data', (d) => (pgLogs = (pgLogs + d).slice(-6000)));
+    const postgresUrl = new URL(databaseUrl);
+    postgresUrl.pathname = '/postgres';
+    for (let i = 0; i < 80; i++) {
+      const client = new Client({
+        connectionString: postgresUrl.href,
+        connectionTimeoutMillis: 1000,
+      });
+      try {
+        await client.connect();
+        await client.query('CREATE DATABASE billokqa');
+        break;
+      } catch {
+        if (i === 79 || pgServer.exitCode !== null) throw Error('QA_POSTGRES_NOT_READY');
+        await delay(250);
+      } finally {
+        await client.end().catch(() => {});
+      }
+    }
+    execFileSync('node_modules/.bin/prisma', ['db', 'push'], { env, stdio: 'pipe', timeout: 60000 });
+    db = new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }), errorFormat: 'minimal' });
+    for (const file of [
+      'user_email_lower_unique.sql',
+      'user_email_ru_su_guard.sql',
+      'owner_bootstrap_identity_guard.sql',
+      'guest_person_link_storage_guard.sql',
+      'guest_share_link_storage_guard.sql',
+    ]) {
+      const client = new Client({ connectionString: databaseUrl });
+      await client.connect();
+      try {
+        await client.query(await readFile('prisma/after-push/' + file, 'utf8'));
+      } finally {
+        await client.end();
+      }
+    }
+    await initializeFreshQaSessionSecurity(db, env);
   }
-  await initializeFreshQaSessionSecurity(db, env);
   const handle = randomBytes(32).toString('base64url');
   const id = randomBytes(32).toString('base64url');
   const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
