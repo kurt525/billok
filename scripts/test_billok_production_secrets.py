@@ -6,6 +6,7 @@ and the real secret validation logic remain active.
 """
 import json
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import tempfile
@@ -139,6 +140,55 @@ class ProductionSecretsTests(unittest.TestCase):
         s = LOADER.read_text()
         self.assertIn("read_billok_secret vapid-private-key", s)
         self.assertIn("export WEB_PUSH_VAPID_PRIVATE_KEY", s)
+
+
+class DatabaseRoleReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.sql = runpy.run_path(str(ROOT / "scripts/ops/billok-db-privileges.py"))
+
+    def test_only_reviewed_phases_and_separate_admin_peer(self):
+        for phase in ("prod", "test"):
+            app, admin, _ = self.sql["names"](phase)
+            hba = self.sql["hba_prefix"](phase)
+            self.assertIn(f"local all {admin},billok_role_transition peer map=billok_task023_admin", hba)
+            self.assertIn(f"host all {admin},billok_role_transition all reject", hba)
+            self.assertIn(f"host replication {admin},billok_role_transition all reject", hba)
+            self.assertIn(f"host {app} {app} all scram-sha-256", hba)
+            self.assertIn(f"host all {app} all reject", hba)
+            self.assertIn(f"billok_task023_admin postgres {admin}", self.sql["ident_entries"](phase))
+            self.assertNotIn("trust", hba)
+        with self.assertRaises(ValueError):
+            self.sql["names"]("unreviewed")
+
+    def test_role_split_is_quiescent_transaction_not_schema_migration(self):
+        for phase in ("prod", "test"):
+            app, admin, count = self.sql["names"](phase)
+            quiesce = self.sql["quiesce"](phase)
+            split = self.sql["split"](phase)
+            self.assertIn(f"ALTER ROLE {app} NOLOGIN;", quiesce)
+            self.assertIn("AND NOT rolcanlogin", split)
+            self.assertIn("pg_stat_activity", split)
+            self.assertIn(f"ALTER ROLE {app} RENAME TO {admin}", split)
+            self.assertIn(f"ALTER ROLE {admin} LOGIN PASSWORD NULL", split)
+            self.assertIn("NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT", split)
+            self.assertIn("GRANT SELECT,INSERT,UPDATE,DELETE", split)
+            self.assertNotIn("GRANT ALL", split)
+            self.assertNotIn("ALTER TABLE", split)
+            self.assertNotIn("REASSIGN OWNED", split.replace("-- all existing ACL grantors. Never REASSIGN OWNED the bootstrap role.", ""))
+            self.assertTrue(split.startswith("BEGIN;"))
+            self.assertTrue(split.endswith("COMMIT;\n"))
+            self.assertIn(f"<> {count}", self.sql["prepare"](phase))
+
+    def test_v2_marker_is_read_only_and_rollback_preserves_data(self):
+        self.assertIn('REVOKE INSERT,UPDATE,DELETE ON public."SessionSecurityCutover"', self.sql["split"]("prod"))
+        self.assertNotIn("SessionSecurityCutover", self.sql["split"]("test"))
+        for phase in ("prod", "test"):
+            reverse = self.sql["revert"](phase)
+            self.assertIn("pg_shdepend", reverse)
+            self.assertIn("DROP OWNED BY billok_"+phase+" RESTRICT", reverse)
+            self.assertNotIn("CASCADE", reverse)
+            self.assertNotIn("DROP DATABASE", reverse)
+            self.assertNotIn("TRUNCATE ", reverse)
 
 
 if __name__ == "__main__":
