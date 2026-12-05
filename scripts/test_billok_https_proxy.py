@@ -152,6 +152,21 @@ class BillokHttpsProxyTests(unittest.TestCase):
         self.assertNotIn("sudo docker compose up -d", guide)
         self.assertIn("8.11", guide)
 
+    def test_proxy_qa_uses_shared_module_available_in_docker_context(self):
+        # Docker deliberately excludes e2e, but Next checks scripts/*.mts.
+        # Keep a single implementation usable by both smoke and E2E.
+        ignore = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        self.assertIn("e2e", ignore)
+        shared = ROOT / "scripts/qa-guest-browser-api.mjs"
+        self.assertTrue(shared.is_file())
+        self.assertIn("export async function verifyBrowserReceiptIsolation(", shared.read_text(encoding="utf-8"))
+        for name in ("qa-private-proxy-smoke.mts", "qa-browser-view.mjs"):
+            source = (ROOT / "scripts" / name).read_text(encoding="utf-8")
+            self.assertIn("./qa-guest-browser-api.mjs", source)
+            self.assertNotIn("../e2e/", source)
+        wrapper = (ROOT / "e2e/guest-browser-api.mjs").read_text(encoding="utf-8")
+        self.assertIn("export * from '../scripts/qa-guest-browser-api.mjs';", wrapper)
+
     def test_earlier_release_gates_not_bypassed(self):
         ci = (ROOT / ".github/workflows/billok-ci.yml").read_text(encoding="utf-8")
         self.assertIn("python3 scripts/test_billok_https_proxy.py", ci)

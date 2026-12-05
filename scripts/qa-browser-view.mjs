@@ -9,7 +9,7 @@ import {
   browserReceiptEvent,
   browserGuestIdentity,
   joinBrowserGuest,
-} from '../e2e/guest-browser-api.mjs';
+} from './qa-guest-browser-api.mjs';
 
 const origin = process.env.BASE_URL;
 if (process.env.BILLOK_QA_FIXTURES !== '1' || !/^http:\/\/localhost:\d+$/.test(origin ?? ''))

@@ -3,5 +3,5 @@
   "version": "2.1.0",
   "taskId": "TASK-BILLOK-020",
   "taskTitle": "Подготовка публичного HTTPS и ограниченного пилота",
-  "pullRequest": 66
+  "pullRequest": 67
 }

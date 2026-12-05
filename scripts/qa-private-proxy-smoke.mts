@@ -19,7 +19,7 @@ import { PrismaClient } from '../src/generated/prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { assertDisposableQaDatabase } from './qa-fixture-database';
 import { initializeFreshQaSessionSecurity } from './qa-fresh-session-security';
-import { verifyBrowserReceiptIsolation } from '../e2e/guest-browser-api.mjs';
+import { verifyBrowserReceiptIsolation } from './qa-guest-browser-api.mjs';
 
 assert.equal(process.env.BILLOK_QA_FIXTURES, '1');
 assert.ok(process.getuid && process.getuid() !== 0, 'QA must not run as root');
