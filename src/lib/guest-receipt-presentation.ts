@@ -131,3 +131,25 @@ export function flatPeopleOrder(people: readonly Person[], actorId: string | nul
   if (actorIndex >= 0) result.sort((a, b) => Number(b === actorIndex) - Number(a === actorIndex));
   return result;
 }
+
+/** Sort already calculated receipt lines, never the items or assignments used in settlement. */
+const receiptDishCollator = new Intl.Collator('ru-RU', { sensitivity: 'accent' });
+
+function compareReceiptDishNames(left: string, right: string): number {
+  // Compare letters in order, not entire strings: ICU treats Ё as a
+  // secondary difference from Е, which would otherwise put Ёж before Ель.
+  const a = Array.from(left.normalize('NFC'));
+  const b = Array.from(right.normalize('NFC'));
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    const order = receiptDishCollator.compare(a[i]!, b[i]!);
+    if (order !== 0) return order;
+  }
+  return a.length - b.length;
+}
+
+export function alphabeticalReceiptDishes<T extends { itemIndex: number }>(
+  rows: readonly T[],
+  items: readonly { name: string }[],
+): T[] {
+  return [...rows].sort((a, b) => compareReceiptDishNames(items[a.itemIndex]!.name, items[b.itemIndex]!.name));
+}
