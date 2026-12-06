@@ -23,17 +23,30 @@ for f in auth-secret nextauth-secret reg-ru-smtp-password postgres/test.password
  [[ -f "$sec/$f" && ! -L "$sec/$f" ]] || die "Required secret missing: $f"
 done
 [[ $(docker exec "$db" psql -X -qAt -U billok_test -d billok_test -c "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'") == 26 ]] || die "Expected schema missing"
+task="${BILLOK_TASK_ID:-}"
+if [[ -d /opt/actions-runner-billok ]]; then
+  [[ "$task" =~ ^TASK-BILLOK-[0-9]{3}$ ]] || die "Set BILLOK_TASK_ID"
+  [[ "$BUILD" == false ]] || die "Use the registered billok-ci builder, not docker build on CI-runner"
+fi
 if [[ "$BUILD" == true ]]; then docker build -f docker/Dockerfile -t "$IMAGE" --build-arg COMMIT_SHA="$(git rev-parse HEAD)" .; fi
-container="billok-smoke-$$-$RANDOM"
-trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
-docker run -d --name "$container" --network "$net" --env BILLOK_DB_PHASE=test  --env NEXTAUTH_URL=http://localhost:3000  --mount "type=bind,src=$sec,dst=/run/billok-secrets,readonly" "$IMAGE" >/dev/null
+labels=(--label ru.billok.project=billok --label ru.billok.component=docker-smoke
+  --label billok.ci.ephemeral=true --label "org.opencontainers.image.revision=$(git rev-parse HEAD)")
+if [[ -n "$task" ]]; then
+  [[ "$task" =~ ^TASK-BILLOK-[0-9]{3}$ ]] || die "Invalid task"
+  labels+=(--label "ru.billok.task=$task")
+fi
+container="billok-smoke-${task,,}-$$-$RANDOM"
+cid=
+trap 'if [[ "$cid" =~ ^[a-f0-9]{64}$ ]]; then docker rm -f -v "$cid" >/dev/null 2>&1 || true; fi' EXIT
+cid=$(docker run -d --name "$container" "${labels[@]}" --tmpfs /app/uploads:rw,nosuid,nodev,size=64m --network "$net" --env BILLOK_DB_PHASE=test  --env NEXTAUTH_URL=http://localhost:3000  --mount "type=bind,src=$sec,dst=/run/billok-secrets,readonly" "$IMAGE")
+[[ "$cid" =~ ^[a-f0-9]{64}$ ]] || die "Container identity missing"
 ready=false
 for _ in $(seq 1 50); do
- [[ $(docker inspect -f '{{.State.Running}}' "$container") == true ]] || die "App exited"
- if docker exec "$container" wget -qO- http://127.0.0.1:3000/api/health >/dev/null 2>&1; then ready=true; break; fi
+ [[ $(docker inspect -f '{{.State.Running}}' "$cid") == true ]] || die "App exited"
+ if docker exec "$cid" wget -qO- http://127.0.0.1:3000/api/health >/dev/null 2>&1; then ready=true; break; fi
  sleep 2
 done
 [[ "$ready" == true ]] || die "App health failed"
-[[ -z $(docker port "$container") ]] || die "App published ports"
-[[ $(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}BAD{{end}}{{end}}' "$container") != BAD ]] || die "Embedded database volume"
+[[ -z $(docker port "$cid") ]] || die "App published ports"
+[[ $(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}BAD{{end}}{{end}}' "$cid") != BAD ]] || die "Embedded database volume"
 echo "BILLOK_SMOKE=PASS (app-only; preexisting test DB)"

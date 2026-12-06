@@ -47,7 +47,12 @@ check_health() {
   fi
   log 'RESULT=HEALTHY'
 }
-runner_busy() { pgrep -f '/opt/actions-runner[^ ]*/bin/Runner.Worker' >/dev/null 2>&1; }
+runner_busy() {
+  local rc
+  if pgrep -f '/opt/actions-runner[^ ]*/bin/Runner.Worker' >/dev/null 2>&1;then return 0;else rc=$?;fi
+  # A failed process inspection must not be interpreted as idle.
+  (( rc != 1 ))
+}
 case "$MODE" in daily|pressure|status) ;; *) log "ERROR invalid mode: $MODE";exit 2 ;; esac
 # Status is safe for ordinary CI jobs and never changes the host.
 if [[ "$MODE" == status ]]; then check_health;exit "$?";fi
@@ -68,69 +73,63 @@ before_pct_root="$(disk_pct /)"
 before_pct_ci="$(disk_pct "$CI_DISK")"
 log "START mode=$MODE dry_run=$DRY_RUN $(disk_summary)"
 if runner_busy; then log 'RESULT=DEFERRED active Runner.Worker; no deletion';exit 0;fi
-# Keep pressure-only scratch/log policy, but inspect marked QA orphans every
-# scheduled cycle even below 80%. The helper must be installed as trusted root code.
+# All maintenance cycles inspect confirmed QA resources. Unknown scratch
+# directories and legacy volumes are not authorized by name/age alone.
 qa_only=0
 if [[ "$MODE" == pressure ]] && (( before_pct_root < 80 && before_pct_ci < 80 )); then
   qa_only=1
-  log 'Both disks below 80%; only preventive QA resource check'
+  log 'Both disks below 80%; preventive QA and registered scratch check'
 fi
-if [[ "$MODE" == pressure ]]; then diag_days=7;tmp_age_minutes=4320
-else diag_days=14;tmp_age_minutes=10080;fi
+diag_days=7
 
 clean_logs() {
   # Only the BillOK runner's aged diagnostic .log files; never other runners.
   local d=/opt/actions-runner-billok/_diag f
   [[ -d "$d" && ! -L "$d" ]] || return 0
   while IFS= read -r -d '' f; do
-    if [[ "$DRY_RUN" == 1 ]]; then log "DRY_RUN old BillOK runner log $f"
-    else rm -f -- "$f";fi
-  done < <(find "$d" -maxdepth 1 -type f -name '*.log' -mtime "+$diag_days" -print0)
+    if runner_busy;then log 'DEFERRED active or unverifiable runner';return 0;fi
+    [[ -f "$f" && ! -L "$f" && "$(stat -c '%h' "$f")" == 1 ]] || continue
+    if [[ -f /usr/local/sbin/billok-retention.py && ! -L /usr/local/sbin/billok-retention.py && "$(stat -c '%u:%g:%a' /usr/local/sbin/billok-retention.py)" == '0:0:755' ]];then
+      local args=(clean-log "$f" --inherited-lock)
+      if [[ "$DRY_RUN" == 1 ]];then args+=(--dry-run);fi
+      /usr/bin/python3 -I /usr/local/sbin/billok-retention.py "${args[@]}" || log 'SKIP log verification incomplete'
+    else log 'SKIP trusted log helper unavailable';fi
+  done < <(find "$d" -maxdepth 1 -type f -name '*.log' -mmin "+$((diag_days * 1440))" -print0)
 }
-clean_billok_tmp() {
-  local d fresh local_mounts
-  while IFS= read -r -d '' d; do
-    # Only aged, unmounted /tmp/billok-* worktrees. Keep important recovery,
-    # secret, deploy and Node.js restore directories even when old.
-    [[ "$d" == /tmp/billok-* && -d "$d" && ! -L "$d" ]] || continue
-    case "$d" in
-      /tmp/billok-node*|/tmp/billok-backup*|/tmp/billok-deploy*|/tmp/billok-release*|/tmp/billok-secret*|/tmp/billok-sign*|/tmp/billok-keep*|/tmp/billok-production*)
-        log "SKIP protected BillOK directory $d";continue;;
-    esac
-    local_mounts="$(findmnt -rn -o TARGET)"
-    if mountpoint -q "$d" || grep -Fq "$d/" <<< "$local_mounts"; then
-      log "SKIP mounted or nested-mounted scratch $d";continue
-    fi
-    fresh="$(find "$d" -xdev -type f -mmin -1440 -print -quit)"
-    if [[ -n "$fresh" ]]; then log "SKIP modified in last 24h $d";continue;fi
-    if [[ "$DRY_RUN" == 1 ]];then log "DRY_RUN old BillOK scratch $d"
-    else log "REMOVE old BillOK scratch $d";rm -rf --one-file-system -- "$d";fi
-  done < <(find /tmp -mindepth 1 -maxdepth 1 -xdev -type d -name 'billok-*' -mmin "+$tmp_age_minutes" -print0)
-}
-clean_labeled_volumes() {
-  # Anonymous/unlabeled volumes may contain other projects' databases.
-  # Remove ONLY explicitly labeled, unmounted, aged BillOK CI temporary volumes.
-  local v created epoch now attached
-  now="$(date +%s)"
-  while IFS= read -r v;do
-    [[ "$v" =~ ^billok-ci-temp-[0-9]+-[0-9]+$ ]] || continue
-    [[ "$(docker volume inspect -f '{{ index .Labels "billok.ci.ephemeral" }}' "$v" 2>/dev/null)" == true ]] || continue
-    attached="$(docker ps -aq --filter "volume=$v")"
-    if [[ -n "$attached" ]];then log "SKIP attached volume $v";continue;fi
-    created="$(docker volume inspect -f '{{ .CreatedAt }}' "$v")"
-    epoch="$(date -d "$created" +%s 2>/dev/null || printf 0)"
-    if (( epoch == 0 || now - epoch < 259200 ));then continue;fi
-    if [[ "$DRY_RUN" == 1 ]];then log "DRY_RUN labeled CI volume $v"
-    else log "REMOVE labeled CI volume $v";docker volume rm "$v";fi
-  done < <(docker volume ls -q --filter 'label=billok.ci.ephemeral=true')
-}
+# Legacy scratch may include the shared git-dir, worktree links, backups
+# and uncommitted/ignored data. Never delete it by prefix or age.
+# Legacy volume labels alone cannot prove the identity of an invocation.
+# Keep both classes until an explicit, validated lifecycle is installed.
+clean_logs
 if (( qa_only == 0 ));then
-  clean_logs
-  clean_billok_tmp
+  log 'PROTECTED unmanaged scratch and legacy volumes: explicit lifecycle required'
 fi
 qa_error=0
+retention_helper=/usr/local/sbin/billok-retention.py
+if [[ -f "$retention_helper" && ! -L "$retention_helper" && "$(stat -c '%u:%g:%a' "$retention_helper")" == '0:0:755' ]];then
+  retention_args=(sweep --inherited-lock)
+  if [[ "$DRY_RUN" == 1 ]];then retention_args+=(--dry-run);fi
+  if ! /usr/bin/python3 -I "$retention_helper" "${retention_args[@]}";then
+    log 'WARNING registered scratch verification incomplete'
+    qa_error=1
+  fi
+else
+  log 'WARNING trusted retention helper unavailable; no scratch deletion'
+  qa_error=1
+fi
+buildkit_helper=/usr/local/sbin/billok-buildkit.py
+if [[ -f "$buildkit_helper" && ! -L "$buildkit_helper" && "$(stat -c '%u:%g:%a' "$buildkit_helper")" == '0:0:755' ]];then
+  buildkit_args=(sweep --inherited-lock)
+  if [[ "$DRY_RUN" == 1 ]];then buildkit_args+=(--dry-run);fi
+  if ! /usr/bin/python3 -I "$buildkit_helper" "${buildkit_args[@]}";then
+    log 'WARNING dedicated BillOK builder verification incomplete'
+    qa_error=1
+  fi
+else
+  log 'WARNING trusted BuildKit helper unavailable; no cache deletion'
+  qa_error=1
+fi
 if docker info >/dev/null 2>&1;then
-  if (( qa_only == 0 ));then clean_labeled_volumes;fi
   qa_helper=/usr/local/sbin/billok-qa-resources.py
   if [[ -f "$qa_helper" && ! -L "$qa_helper" && "$(stat -c '%u:%g:%a' "$qa_helper")" == '0:0:755' ]];then
     qa_args=(orphans)
@@ -145,7 +144,7 @@ if docker info >/dev/null 2>&1;then
   fi
   log 'PROTECTED shared Docker build cache, images and containers: never prune globally'
 else
-  log 'WARNING Docker unavailable; skip labeled temporary volumes'
+  log 'WARNING Docker unavailable; skip QA resource maintenance'
   qa_error=1
 fi
 after_free_root="$(disk_free /)"

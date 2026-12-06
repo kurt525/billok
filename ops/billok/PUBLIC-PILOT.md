@@ -171,7 +171,7 @@ root deployer и штатным пакетом Nginx Ubuntu (не устанав
 production):
 
     python3 scripts/qa-public-mode-deployer.py --base PATH_TO_REVIEWED_PR63_DEPLOYER
-    BILLOK_QA_FIXTURES=1 BILLOK_QA_NGINX_BIN=PATH_TO_EXTRACTED_NGINX bash scripts/qa-private-proxy-smoke.sh
+    BILLOK_TASK_ID=TASK-BILLOK-XXX BILLOK_QA_FIXTURES=1 BILLOK_QA_NGINX_BIN=PATH_TO_EXTRACTED_NGINX bash scripts/qa-private-proxy-smoke.sh
 
 Первая проверка воспроизводит точный патч и 11 mock-сценариев, не вызывает
 реальный systemctl, nginx reload или Docker production. Вторая использует
