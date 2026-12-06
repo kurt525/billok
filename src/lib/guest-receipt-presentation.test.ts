@@ -169,6 +169,13 @@ describe('TASK-BILLOK-024: alphabetical final receipt lines', () => {
     expect(alphabeticalReceiptDishes(rows, items).map((row) => row.itemIndex)).toEqual([4, 3, 2, 1, 0, 5]);
   });
 
+  it('puts every Е-name before Ё-names, even when following letters differ, and normalizes only for comparison', () => {
+    const items = ['Ёж', 'Ель', 'Еж', 'Еда', 'Желе', 'Ёлка', 'Е\u0308ж', 'ёж'].map((name) => ({ name }));
+    const rows = items.map((_, itemIndex) => ({ itemIndex }));
+    expect(alphabeticalReceiptDishes(rows, items).map((row) => row.itemIndex)).toEqual([3, 2, 1, 0, 6, 7, 5, 4]);
+    expect(items[6]!.name).toBe('Е\u0308ж');
+  });
+
   it('orders mixed scripts and numeric names consistently, including empty and single-item receipts', () => {
     const items = ['Яблоко', 'Cola', '2 чай', '10 чай', 'Арбуз'].map((name) => ({ name }));
     const rows = items.map((_, itemIndex) => ({ itemIndex }));
