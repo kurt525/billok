@@ -131,3 +131,13 @@ export function flatPeopleOrder(people: readonly Person[], actorId: string | nul
   if (actorIndex >= 0) result.sort((a, b) => Number(b === actorIndex) - Number(a === actorIndex));
   return result;
 }
+
+/** Sort already calculated receipt lines, never the items or assignments used in settlement. */
+const receiptDishCollator = new Intl.Collator('ru-RU', { sensitivity: 'accent' });
+
+export function alphabeticalReceiptDishes<T extends { itemIndex: number }>(
+  rows: readonly T[],
+  items: readonly { name: string }[],
+): T[] {
+  return [...rows].sort((a, b) => receiptDishCollator.compare(items[a.itemIndex]!.name, items[b.itemIndex]!.name));
+}

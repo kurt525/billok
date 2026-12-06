@@ -22,6 +22,7 @@ import { GuestReceiptRoles } from '@/components/guest-receipt-roles';
 import { GuestAccountStatus } from '@/components/guest-account-status';
 import { ReceiptLinkExpiry } from '@/components/receipt-link-expiry';
 import { groupSizeWeights, personItemShares } from '@/lib/split-calculator';
+import { alphabeticalReceiptDishes } from '@/lib/guest-receipt-presentation';
 
 export default function SharedSplitPage({ params }: { params: Promise<{ token: string }> }) {
   const { token } = use(params);
@@ -241,12 +242,16 @@ export default function SharedSplitPage({ params }: { params: Promise<{ token: s
 
                   {/* Item details */}
                   <div className="space-y-1 text-sm text-muted-foreground">
-                    {personItems.map(({ itemIndex, amount, share }, i) => {
+                    {alphabeticalReceiptDishes(personItems, data.items).map(({ itemIndex, amount, share }) => {
                       const item = data.items[itemIndex]!;
                       return (
-                        <div key={i} className="flex justify-between gap-2">
-                          <span>
-                            {item.name}
+                        <div
+                          key={itemIndex}
+                          className="flex min-w-0 justify-between gap-2"
+                          data-testid="result-dish-row"
+                        >
+                          <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                            <span data-testid="result-dish-name">{item.name}</span>
                             {share.numerator < share.denominator && (
                               <span className="text-xs">
                                 {' '}
@@ -257,7 +262,9 @@ export default function SharedSplitPage({ params }: { params: Promise<{ token: s
                               </span>
                             )}
                           </span>
-                          <span data-testid="line-amount">{formatCents(amount, currency, locale)}</span>
+                          <span className="shrink-0 tabular-nums" data-testid="line-amount">
+                            {formatCents(amount, currency, locale)}
+                          </span>
                         </div>
                       );
                     })}

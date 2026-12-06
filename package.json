@@ -1,6 +1,6 @@
 {
   "name": "billok",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "description": "BillOK — ручное разделение общих чеков и расходов без OCR и AI",
   "author": "Carlos Cristobal",
   "license": "MIT",

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  alphabeticalReceiptDishes,
   canEditReceiptPerson,
   personalReceiptSections,
   personalReceiptTotals,
@@ -138,5 +139,45 @@ describe('Issue 19 sections 15–16: two or more groups, personal and representa
       2, 1,
     ]);
     expect(sums.map((p) => p.total)).toEqual([100, 200, 300, 400, 500, 600]);
+  });
+});
+
+describe('TASK-BILLOK-024: alphabetical final receipt lines', () => {
+  it('sorts the rendered dishes without changing source items, row identities, amounts or shares', () => {
+    const items = Object.freeze(['Чай', 'Борщ', 'Салат', 'Арбуз', 'Борщ'].map((name) => Object.freeze({ name })));
+    const rows = Object.freeze(
+      items.map((_, itemIndex) =>
+        Object.freeze({
+          itemIndex,
+          amount: 100 + itemIndex,
+          share: Object.freeze({ numerator: 1, denominator: itemIndex + 1 }),
+        }),
+      ),
+    );
+    const sorted = alphabeticalReceiptDishes(rows, items);
+    expect(sorted.map((row) => row.itemIndex)).toEqual([3, 1, 4, 2, 0]);
+    expect(sorted.map((row) => row.amount)).toEqual([103, 101, 104, 102, 100]);
+    expect(sorted.map((row) => row.share.denominator)).toEqual([4, 2, 5, 3, 1]);
+    expect(sorted.every((row) => row === rows[row.itemIndex])).toBe(true);
+    expect(rows.map((row) => row.itemIndex)).toEqual([0, 1, 2, 3, 4]);
+    expect(items.map((item) => item.name)).toEqual(['Чай', 'Борщ', 'Салат', 'Арбуз', 'Борщ']);
+  });
+
+  it('uses Russian collation with Ё after Е and keeps case-insensitive ties stable', () => {
+    const items = ['Желе', 'Ёж', 'еда', 'Еда', 'Борщ', 'яблоко'].map((name) => ({ name }));
+    const rows = [0, 1, 3, 2, 4, 5].map((itemIndex) => ({ itemIndex }));
+    expect(alphabeticalReceiptDishes(rows, items).map((row) => row.itemIndex)).toEqual([4, 3, 2, 1, 0, 5]);
+  });
+
+  it('orders mixed scripts and numeric names consistently, including empty and single-item receipts', () => {
+    const items = ['Яблоко', 'Cola', '2 чай', '10 чай', 'Арбуз'].map((name) => ({ name }));
+    const rows = items.map((_, itemIndex) => ({ itemIndex }));
+    const sorted = alphabeticalReceiptDishes(rows, items);
+    expect(sorted.map((row) => row.itemIndex)).toEqual([3, 2, 4, 0, 1]);
+    expect(alphabeticalReceiptDishes(sorted, items)).toEqual(sorted);
+    expect(alphabeticalReceiptDishes([], items)).toEqual([]);
+    const single = [rows[0]!];
+    expect(alphabeticalReceiptDishes(single, items)).toEqual(single);
+    expect(alphabeticalReceiptDishes(single, items)).not.toBe(single);
   });
 });

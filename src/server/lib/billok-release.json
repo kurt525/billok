@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "2.1.1",
-  "taskId": "TASK-BILLOK-023",
-  "taskTitle": "Минимизация полномочий PostgreSQL BillOK",
-  "pullRequest": 68
+  "version": "2.2.0",
+  "taskId": "TASK-BILLOK-024",
+  "taskTitle": "Алфавитная сортировка блюд в итоговом чеке участника",
+  "pullRequest": 70
 }

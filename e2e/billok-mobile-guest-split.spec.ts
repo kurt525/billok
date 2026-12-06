@@ -6977,9 +6977,9 @@ test('TASK-BILLOK-003: creator statuses do not overlap 400 RUB amount at eight m
     const screenshotReceipt = await trpcMutation(owner, 'guest.createClaimSession', {
       receiptData: { merchantName: 'Карточки итогов', subtotal: 88000, total: 88000, currency: 'RUB', tax: 0, tip: 0 },
       items: [
-        { name: 'Карбонара', quantity: 1, unitPrice: 40000, totalPrice: 40000 },
-        { name: 'Пиво', quantity: 1, unitPrice: 30000, totalPrice: 30000 },
-        { name: 'Чипсы', quantity: 1, unitPrice: 18000, totalPrice: 18000 },
+        { name: 'Чай', quantity: 1, unitPrice: 40000, totalPrice: 40000 },
+        { name: 'Борщ', quantity: 1, unitPrice: 30000, totalPrice: 30000 },
+        { name: 'Арбуз', quantity: 1, unitPrice: 18000, totalPrice: 18000 },
       ],
       guestCount: 2,
       joinCreator: true,
@@ -7062,6 +7062,16 @@ test('TASK-BILLOK-003: creator statuses do not overlap 400 RUB amount at eight m
               const badges = card.getByTestId('result-person-badges-' + index);
               const money = card.locator('[data-testid^="person-total-"]');
               const personalCard = identityPage.getByTestId('finalized-person-layout-' + index);
+              // TASK-BILLOK-024: all viewer roles see the same sorted per-person dishes and original amounts.
+              const resultCard = viewer.getByTestId('person-card-' + [1, 0, 2].indexOf(index));
+              await expect(resultCard.getByTestId('result-dish-name')).toHaveText(
+                index === 1 ? ['Арбуз', 'Борщ', 'Чай'] : ['Арбуз', 'Борщ'],
+              );
+              const rows = resultCard.getByTestId('result-dish-row');
+              const amounts = index === 1 ? ['60,00', '100,00', '400,00'] : ['60,00', '100,00'];
+              for (let dish = 0; dish < amounts.length; dish++) {
+                await expect(rows.nth(dish).getByTestId('line-amount')).toContainText(amounts[dish]!);
+              }
               const name = index === 0 ? example.creator.name : index === 1 ? 'Андрей' : 'Гость 2';
               await expect(card.getByTestId('result-person-name-' + index)).toHaveText(name);
               await expect(personalCard.getByTestId('finalized-person-name-' + index)).toHaveText(
@@ -7105,6 +7115,16 @@ test('TASK-BILLOK-003: creator statuses do not overlap 400 RUB amount at eight m
             }
           }
         }
+        await signedPage.reload({ waitUntil: 'domcontentloaded' });
+        await expect(signedPage.getByTestId('person-card-0').getByTestId('result-dish-name')).toHaveText([
+          'Арбуз',
+          'Борщ',
+          'Чай',
+        ]);
+        const afterSortedView = await trpcResult(await trpcQuery(owner, 'guest.getSplit', { token: sampleToken }));
+        expect(afterSortedView.items).toEqual(savedExample.items);
+        expect(afterSortedView.assignments).toEqual(savedExample.assignments);
+        expect(afterSortedView.summary).toEqual(savedExample.summary);
         // Different author and payer, with the earlier long guest name.
         await publicPage.bringToFront();
         await publicPage.goto('/split/' + token, { waitUntil: 'domcontentloaded' });
@@ -7194,7 +7214,11 @@ test.describe('Issue 19 groups — real Passkey and mobile integration', () => {
           tip: 0,
           currency: 'RUB',
         },
-        items: [{ name: 'Пицца', quantity: 1, unitPrice: 100000, totalPrice: 100000 }],
+        items: [
+          { name: 'Чай', quantity: 1, unitPrice: 10000, totalPrice: 10000 },
+          { name: 'Салат', quantity: 1, unitPrice: 40000, totalPrice: 40000 },
+          { name: 'Арбуз', quantity: 1, unitPrice: 50000, totalPrice: 50000 },
+        ],
         people: ['Андрей', 'Гость 2', 'Гость 3', 'Гость 4'],
         creatorName: 'Илья',
         paidByName: 'Илья',
@@ -7313,13 +7337,15 @@ test.describe('Issue 19 groups — real Passkey and mobile integration', () => {
       await editor.getByTestId('people-subtab-all').click();
       await expect(allCards.first()).toHaveAttribute('data-testid', 'guest-color-person-' + authorIndex);
       // Allocate five fixed portions, without modifying original diner identity.
-      const save = await trpcMutation(owner, 'guest.setReceiptItemParts', {
-        token,
-        itemIndex: 0,
-        changes: initial.people.map((p: { id: string }) => ({ personId: p.id, parts: 1 })),
-        requestKey: randomUUID(),
-      });
-      expect(save.ok(), await save.text()).toBe(true);
+      for (let itemIndex = 0; itemIndex < 3; itemIndex++) {
+        const save = await trpcMutation(owner, 'guest.setReceiptItemParts', {
+          token,
+          itemIndex,
+          changes: initial.people.map((p: { id: string }) => ({ personId: p.id, parts: 1 })),
+          requestKey: randomUUID(),
+        });
+        expect(save.ok(), await save.text()).toBe(true);
+      }
       await page.getByTestId('claim-tab-items').click();
       await expect(page.locator('[data-testid^="preview-group-"]')).toHaveCount(2, { timeout: 20_000 });
       await expect(page.getByTestId('person-total-' + authorIndex)).toBeVisible();
@@ -7369,6 +7395,19 @@ test.describe('Issue 19 groups — real Passkey and mobile integration', () => {
         await page.setViewportSize({ width, height: 760 });
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width + 1);
       }
+      const summaryPage = await guestDevice.newPage();
+      await summaryPage.goto('/split/' + token, { waitUntil: 'domcontentloaded' });
+      await expect(summaryPage.locator('[data-testid^="person-card-"]')).toHaveCount(5);
+      for (let cardIndex = 0; cardIndex < 5; cardIndex++) {
+        const card = summaryPage.getByTestId('person-card-' + cardIndex);
+        await expect(card.getByTestId('result-dish-name')).toHaveText(['Арбуз', 'Салат', 'Чай']);
+        await expect(card.getByTestId('person-total-' + cardIndex)).toContainText('200,00');
+      }
+      await summaryPage.close();
+      const afterSortedView = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+      expect(afterSortedView.items).toEqual(finalData.items);
+      expect(afterSortedView.assignments).toEqual(finalData.assignments);
+      expect(afterSortedView.summary).toEqual(finalData.summary);
     } finally {
       if (token) await trpcMutation(owner, 'guest.expireSession', { token }).catch(() => undefined);
       await guestDevice.close();
