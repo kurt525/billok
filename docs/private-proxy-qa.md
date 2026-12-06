@@ -8,7 +8,7 @@ BillOK использует единственный русский интерф
 
 ```bash
 export PATH=/opt/actions-runner-billok/_work/_tool/node/22.23.4/x64/bin:$PATH
-BILLOK_QA_FIXTURES=1 bash scripts/qa-private-proxy-smoke.sh
+BILLOK_TASK_ID=TASK-BILLOK-XXX BILLOK_QA_FIXTURES=1 bash scripts/qa-private-proxy-smoke.sh
 ```
 
 Сценарий не заменяет обязательный CI 5/5 или пользовательскую приёмку реального Android/PWA. Не запускать на production. Схема и мигратор production не меняются.
