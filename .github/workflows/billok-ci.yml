@@ -380,6 +380,11 @@ jobs:
           set -euo pipefail
           # Trusted-branch-only runner; Playwright container has its own browser libraries.
           docker run --rm --network host --ipc=host \
+            --name "billok-ci-playwright-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --label ru.billok.project=billok --label ru.billok.component=mobile-playwright \
+            --label billok.ci.ephemeral=true --label "billok.ci.run=$GITHUB_RUN_ID" \
+            --label "billok.ci.attempt=$GITHUB_RUN_ATTEMPT" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             -e "BASE_URL=http://localhost:$BILLOK_QA_PORT" -e CI=1 \
             -e BILLOK_QA_PASSKEY_FILE=/tmp/billok-qa-passkeys.json \
             -v "$RUNNER_TEMP/billok-qa-passkeys.json:/tmp/billok-qa-passkeys.json:ro" \
