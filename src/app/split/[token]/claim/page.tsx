@@ -1988,7 +1988,7 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
                 >
                   {formatCents(personalReimbursement.total, currency, locale)}
                 </p>
-                {senderReceipt && senderReceipt.receivedCents > 0 && (
+                {senderReceipt && (
                   <GuestSenderReceiptSummary receipt={senderReceipt} grouped={myPaymentGroup?.grouped ?? false} />
                 )}
                 {canDeclareGroupPayment && (
@@ -2025,6 +2025,7 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
                     personId={myPersonId}
                     personToken={personToken}
                     canDeclare={canDeclareGroupPayment}
+                    canSubscribe={personalReimbursement.total > 0 || (senderReceipt?.receivedCents ?? 0) > 0}
                     canPay={!data.hasSettlementRevision || (senderReceipt?.outstandingCents ?? 0) > 0}
                     onActualReceipt={onActualReceipt}
                     amountLabel={formatCents(personalReimbursement.total, currency, locale)}

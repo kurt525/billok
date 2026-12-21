@@ -72,7 +72,8 @@ test('5.22: payer corrects actual incoming RUB amount and accounts for returned 
     const row = privateReview.getByTestId('guest-payer-payment-' + sender.personId);
     await expect(row).toContainText('6,00', { timeout: 15_000 });
     await expect(senderPage.getByTestId('guest-payer-payment-review')).toHaveCount(0);
-    await expect(senderPage.getByTestId('guest-actual-receipt-status')).toHaveCount(0);
+    await expect(senderPage.getByTestId('guest-sender-received')).toContainText('0,00', { timeout: 20_000 });
+    await expect(senderPage.getByTestId('guest-sender-outstanding')).toContainText('6,00');
     const sparse = await trpcResult(await trpcQuery(other.request, 'guest.getSession', { token }));
     expect(sparse.people).toHaveLength(3);
     expect(sparse.summary).toHaveLength(2);

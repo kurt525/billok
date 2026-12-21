@@ -8613,6 +8613,34 @@ describe('Issue 3.15: creator may correct receipt lines without adding outside e
     expect(await guest.getMyPaymentDeclaration(auth)).toMatchObject({ declaredAmountCents: 120 });
   });
 
+  test('TASK-BILLOK-026: revised zero obligation is readable by its holder without enabling payment', async () => {
+    const saved = record({
+      status: 'FINALIZED',
+      receiptData: { ...record().receiptData, settlementRevision: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd' },
+      summary: [
+        { personIndex: 0, total: 300, tip: 0 },
+        { personIndex: 1, total: 0, tip: 0 },
+      ],
+      assignments: [{ itemIndex: 0, personIndices: [0] }],
+    });
+    mockDb.guestSplit.findUnique.mockResolvedValue(saved);
+    const api = await caller();
+    const auth = { token: 'share-315', personId: p2.id, personToken: p2.personToken };
+    expect((await api.getMyPaymentDeclaration(auth)).actualReceipt).toMatchObject({
+      receivedCents: 0,
+      outstandingCents: 0,
+      expectedCents: 0,
+    });
+    await expect(api.getMyPaymentDeclaration({ ...auth, personId: p1.id })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    const revision = (await (await caller(signedIn)).getSession({ token: 'share-315' })).finalizationRevision;
+    await expect(api.markMyPayment({ ...auth, expectedRevision: revision })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
+  });
+
   test('same correction is idempotent and leaves approval and assignments intact', async () => {
     const original = record({
       items: [{ name: 'Салат большой', quantity: 2, unitPrice: 200, totalPrice: 400 }],

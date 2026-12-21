@@ -561,6 +561,7 @@ function requireGuestDebtor(
   },
   personId: string,
   actorId: string,
+  allowRevisedZeroRead = false,
 ) {
   if (split.status !== GuestSplitStatus.FINALIZED) {
     throw new AppError('BAD_REQUEST', 'sessionClosedToClaims');
@@ -588,10 +589,13 @@ function requireGuestDebtor(
   });
   const group = paymentGroups?.find((entry) => entry.memberIndices.includes(personIndex));
   const due = summary.find((entry) => entry.personIndex === personIndex);
+  const zeroRead = allowRevisedZeroRead && !!parseExtractedData(split.receiptData).settlementRevision;
   if (
     group
-      ? group.totalCents <= 0 && !people.find((p) => p.id === group.representativeId)?.paymentSettlementHistory?.length
-      : !due || (due.total <= 0 && !person.paymentSettlementHistory?.length)
+      ? group.totalCents <= 0 &&
+        !zeroRead &&
+        !people.find((p) => p.id === group.representativeId)?.paymentSettlementHistory?.length
+      : !due || (due.total <= 0 && !zeroRead && !person.paymentSettlementHistory?.length)
   ) {
     throw new AppError('FORBIDDEN', 'invalidPersonToken');
   }
@@ -3803,6 +3807,7 @@ export const guestRouter = createTRPCRouter({
           split,
           input.personId,
           actorId,
+          true, // A revised zero obligation may be read, not paid or subscribed.
         );
         // 5.14: the payer's verified incoming transfer is independent of whether
         // the sender remembered to declare "I paid" (including family groups).

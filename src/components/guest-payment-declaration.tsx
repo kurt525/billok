@@ -40,6 +40,7 @@ export function GuestPaymentDeclaration({
   amountLabel,
   expectedRevision,
   canPay = true,
+  canSubscribe = true,
   onActualReceipt,
 }: {
   token: string;
@@ -50,6 +51,7 @@ export function GuestPaymentDeclaration({
   amountLabel: string;
   expectedRevision?: string;
   canPay?: boolean;
+  canSubscribe?: boolean;
   onActualReceipt: (receipt: ActualReceiptReconciliation | null, personId: string, personToken: string) => void;
 }) {
   const t = useTranslations('split.claim');
@@ -390,7 +392,9 @@ export function GuestPaymentDeclaration({
           </ul>
         </section>
       )}
-      {canDeclare && <GuestWebPushControls token={token} personId={personId} personToken={personToken} />}
+      {canDeclare && canSubscribe && (
+        <GuestWebPushControls token={token} personId={personId} personToken={personToken} />
+      )}
       {failed ? (
         <p className="text-xs text-muted-foreground" role="status" data-testid="guest-payment-declaration-loading">
           {t('paymentDeclarationLoadFailed')}
