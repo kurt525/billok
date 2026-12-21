@@ -5,6 +5,7 @@ import type {
   ActualReceiptTransfer,
   ActualReceiptRefund,
   ReceiptOverpaymentChoice,
+  ReceiptReservedExcess,
 } from '@/lib/actual-receipt-payments';
 
 /** A person id as requests send it (personId / targetId), and as stored ids must be */
@@ -70,6 +71,8 @@ export type GuestSessionPerson = {
   // Exact finalized receipt debt/group debt in kopecks, captured by the server at declaration time.
   // Never accept a caller-provided amount; never expose this private record on a public receipt.
   paymentDeclaredAmountCents?: number;
+  paymentDeclaredAgainstCents?: number;
+  paymentProcessedDeclarations?: { declaredAt: string; amountCents: number; processedAt: string; transferId: string }[];
   // The latest explicit retraction of "I paid". Private to the payer review;
   // survives reconnects even if the participant later declares again.
   paymentUnmarkedAt?: string;
@@ -88,6 +91,23 @@ export type GuestSessionPerson = {
   // Separate from original receipt shares/tips, sender declarations and push.
   paymentReceivedTransfers?: ActualReceiptTransfer[];
   paymentOverpaymentChoice?: ReceiptOverpaymentChoice;
+  // Amounts explicitly classified before a previous settlement was reopened.
+  paymentReservedExcess?: ReceiptReservedExcess;
+  // Immutable snapshots of the payment state at an authorized reopening.
+  // Never included in the public receipt/person projection.
+  paymentSettlementHistory?: {
+    revision: string;
+    reopenedAt: string;
+    previousSettlementLock?: unknown;
+    receiptNotification?: GuestSessionPerson['paymentReceiptNotification'];
+    expectedCents: number;
+    receivedCents: number;
+    declaredAt?: string;
+    declaredAmountCents?: number;
+    verifiedAt?: string;
+    verifiedByPersonId?: string;
+    overpaymentChoice?: ReceiptOverpaymentChoice;
+  }[];
   // An actual return to the sender; only the payer can record it after checking their bank.
   paymentRefunds?: ActualReceiptRefund[];
   // Preserve explicit changes to the classification of a surplus for audit.

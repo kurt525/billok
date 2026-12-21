@@ -38,6 +38,8 @@ export function GuestPaymentDeclaration({
   personToken,
   canDeclare = true,
   amountLabel,
+  expectedRevision,
+  canPay = true,
   onActualReceipt,
 }: {
   token: string;
@@ -46,6 +48,8 @@ export function GuestPaymentDeclaration({
   canDeclare?: boolean;
   /** Exact finalized receipt/group amount, formatted by the receipt page. */
   amountLabel: string;
+  expectedRevision?: string;
+  canPay?: boolean;
   onActualReceipt: (receipt: ActualReceiptReconciliation | null, personId: string, personToken: string) => void;
 }) {
   const t = useTranslations('split.claim');
@@ -180,7 +184,7 @@ export function GuestPaymentDeclaration({
   }, [loaded, token, personId, personToken]);
 
   async function declarePayment() {
-    if (!canDeclare || !loaded || declaredAt || verifiedAt || writeInFlight.current) return;
+    if (!canDeclare || !canPay || !loaded || declaredAt || verifiedAt || writeInFlight.current) return;
     writeInFlight.current = true;
     latestRead.current += 1;
     try {
@@ -189,6 +193,7 @@ export function GuestPaymentDeclaration({
         personId,
         personToken,
         requestId: window.crypto.randomUUID(),
+        expectedRevision,
       });
       setDeclaredAt(result.declaredPaidAt);
       setDeclaredAmountCents(result.declaredAmountCents);
@@ -209,6 +214,7 @@ export function GuestPaymentDeclaration({
     latestRead.current += 1;
     try {
       const result = await unmark.mutateAsync({
+        expectedRevision,
         token,
         personId,
         personToken,
@@ -431,7 +437,7 @@ export function GuestPaymentDeclaration({
             </Button>
           )}
         </>
-      ) : canDeclare ? (
+      ) : canDeclare && canPay ? (
         <>
           <Button
             type="button"
@@ -447,11 +453,11 @@ export function GuestPaymentDeclaration({
             {t('personalReimbursementTransfer')} {t('paymentDeclarationDisclaimer')}
           </p>
         </>
-      ) : (
+      ) : !canDeclare ? (
         <p className="text-xs text-muted-foreground" data-testid="guest-group-payment-readonly">
           {t('paymentGroupStatusOnly')}
         </p>
-      )}
+      ) : null}
     </div>
   );
 }

@@ -14,6 +14,7 @@ export type PayerActualRow = {
   refundedCents: number;
   pendingExcessCents: number;
   overpaymentChoice: ReceiptOverpaymentChoice | null;
+  reservedExcess?: { tipCents: number; refundCents: number };
 };
 
 export type PayerActualTotals = {
@@ -63,7 +64,11 @@ export function summarizePayerActualReceipts(
       row.pendingExcessCents,
     ];
     if (!money.every(valid)) return null;
-    const credited = Math.min(row.amount, row.receivedCents);
+    const reservedTip = row.reservedExcess?.tipCents ?? 0;
+    const reservedRefund = row.reservedExcess?.refundCents ?? 0;
+    const reserved = reservedTip + reservedRefund;
+    if (!valid(reservedTip) || !valid(reservedRefund) || !valid(reserved) || reserved > row.receivedCents) return null;
+    const credited = Math.min(row.amount, row.receivedCents - reserved);
     const excess = row.receivedCents - credited;
     if (
       row.appliedToDebtCents !== credited ||
@@ -71,13 +76,14 @@ export function summarizePayerActualReceipts(
       row.excessCents !== excess
     )
       return null;
+    const newExcess = excess - reserved;
     const expectedDistribution =
       row.overpaymentChoice === 'tip'
-        ? [excess, 0, 0, 0]
+        ? [reservedTip + newExcess, reservedRefund - row.refundedCents, row.refundedCents, 0]
         : row.overpaymentChoice === 'refund'
-          ? [0, excess - row.refundedCents, row.refundedCents, 0]
+          ? [reservedTip, reservedRefund + newExcess - row.refundedCents, row.refundedCents, 0]
           : row.overpaymentChoice === null
-            ? [0, 0, 0, excess]
+            ? [reservedTip, reservedRefund - row.refundedCents, row.refundedCents, newExcess]
             : null;
     if (
       !expectedDistribution ||

@@ -33,6 +33,9 @@ type PaymentRow = {
   refundDueCents: number;
   refundedCents: number;
   excessCents: number;
+  reservedExcessCents?: number;
+  reservedExcess?: { tipCents: number; refundCents: number };
+  declaredAmountCents?: number | null;
   overpaymentChoice: ReceiptOverpaymentChoice | null;
   confirmedRefunds?: { id: string; amountCents: number; confirmedAt: string }[];
   declaredPaidAt: string | null;
@@ -59,10 +62,14 @@ export function GuestPayerPaymentReview({
   personToken,
   people,
   onActualTotals,
+  expectedRevision,
+  revised = false,
 }: {
   token: string;
   personId: string;
   personToken: string;
+  expectedRevision?: string;
+  revised?: boolean;
   people?: { id: string; name: string }[];
   onActualTotals?: (totals: PayerActualTotals | null, personalToken: string) => void;
 }) {
@@ -144,7 +151,7 @@ export function GuestPayerPaymentReview({
               toast.info(
                 t('payerPaymentDeclarationNotice', {
                   name: payment.name,
-                  amount: formatCents(payment.amount, 'RUB', locale),
+                  amount: formatCents(payment.declaredAmountCents ?? payment.amount, 'RUB', locale),
                 }),
                 { id: noticeId },
               );
@@ -220,6 +227,7 @@ export function GuestPayerPaymentReview({
         personToken,
         debtorId,
         requestId: window.crypto.randomUUID(),
+        expectedRevision,
       });
       const updated =
         latestPayments.current?.map((entry) =>
@@ -242,7 +250,10 @@ export function GuestPayerPaymentReview({
     if (!payment || verifyingId || writeInFlight.current) return;
     const receivedAmountCents = parseExactReceivedRub(receiptDrafts[debtorId] ?? '');
     if (receivedAmountCents === null) return;
-    const extra = Math.max(0, payment.receivedCents + receivedAmountCents - payment.amount);
+    const extra = Math.max(
+      0,
+      payment.receivedCents + receivedAmountCents - payment.amount - (payment.reservedExcessCents ?? 0),
+    );
     const choice = overpaymentChoices[debtorId];
     if (extra > 0 && !choice) return;
     writeInFlight.current = true;
@@ -257,6 +268,7 @@ export function GuestPayerPaymentReview({
         debtorId,
         receivedAmountCents,
         requestId: window.crypto.randomUUID(),
+        expectedRevision,
         ...(extra > 0 ? { overpaymentChoice: choice as ReceiptOverpaymentChoice } : {}),
       });
       const updated =
@@ -303,6 +315,7 @@ export function GuestPayerPaymentReview({
         debtorId,
         choice,
         requestId: window.crypto.randomUUID(),
+        expectedRevision,
       });
       toast.success(t('payerChoiceUpdated'));
     } catch {
@@ -321,7 +334,6 @@ export function GuestPayerPaymentReview({
       !payment ||
       verifyingId ||
       writeInFlight.current ||
-      payment.overpaymentChoice !== 'refund' ||
       amountCents === null ||
       amountCents > payment.refundDueCents ||
       !window.confirm(t('payerRefundConfirm'))
@@ -339,6 +351,7 @@ export function GuestPayerPaymentReview({
         debtorId,
         amountCents,
         requestId: window.crypto.randomUUID(),
+        expectedRevision,
       });
       setRefundDrafts((current) => ({ ...current, [debtorId]: '' }));
       toast.success(t('payerRefundRecorded'));
@@ -366,10 +379,10 @@ export function GuestPayerPaymentReview({
     )
       return;
     const projected = payment.receivedCents - original.amountCents + correctedAmountCents;
-    const excessCents = Math.max(0, projected - payment.amount);
+    const excessCents = Math.max(0, projected - payment.amount - (payment.reservedExcessCents ?? 0));
     const choice = correctionChoice || payment.overpaymentChoice;
     if (excessCents > 0 && !choice) return;
-    if (payment.refundedCents > 0 && choice === 'tip') return;
+    if (payment.refundedCents > 0 && !revised && choice === 'tip') return;
     if (!window.confirm(t('payerActualCorrectionConfirm'))) return;
     writeInFlight.current = true;
     onActualTotals?.(null, personToken);
@@ -384,6 +397,7 @@ export function GuestPayerPaymentReview({
         transferId,
         correctedAmountCents,
         requestId: window.crypto.randomUUID(),
+        expectedRevision,
         ...(excessCents > 0 && choice ? { overpaymentChoice: choice } : {}),
       });
       setCorrectingTransferId(null);
@@ -416,7 +430,14 @@ export function GuestPayerPaymentReview({
     latestRead.current += 1;
     setVerifyingId(debtorId);
     try {
-      const result = await cancelActual.mutateAsync({ token, personId, personToken, debtorId, transferId });
+      const result = await cancelActual.mutateAsync({
+        token,
+        personId,
+        personToken,
+        debtorId,
+        transferId,
+        expectedRevision,
+      });
       const updated =
         latestPayments.current?.map((payment) =>
           payment.personId === debtorId
@@ -469,6 +490,7 @@ export function GuestPayerPaymentReview({
         personToken,
         debtorId,
         requestId: window.crypto.randomUUID(),
+        expectedRevision,
       });
       const updated =
         latestPayments.current?.map((entry) =>
@@ -689,7 +711,7 @@ export function GuestPayerPaymentReview({
                               ? t('payerPaymentDeclared')
                               : t('payerPaymentNotDeclared')}
                       </p>
-                      {payment.excessCents > 0 && (
+                      {(payment.excessCents > (payment.reservedExcessCents ?? 0) || payment.refundDueCents > 0) && (
                         <section
                           className="min-w-0 space-y-2 rounded-md border p-3"
                           data-testid={'payer-surplus-actions-' + payment.personId}
@@ -706,7 +728,11 @@ export function GuestPayerPaymentReview({
                                 [payment.personId]: event.target.value as ReceiptOverpaymentChoice | '',
                               }))
                             }
-                            disabled={verifyingId !== null || payment.refundedCents > 0}
+                            disabled={
+                              verifyingId !== null ||
+                              (payment.refundedCents > 0 && !revised) ||
+                              payment.excessCents <= (payment.reservedExcessCents ?? 0)
+                            }
                             className="h-11 w-full min-w-0 rounded-md border bg-background px-2 text-sm"
                             data-testid={'payer-choice-edit-' + payment.personId}
                           >
@@ -714,28 +740,29 @@ export function GuestPayerPaymentReview({
                             <option value="tip">{t('payerOverpaymentTip')}</option>
                             <option value="refund">{t('payerOverpaymentRefund')}</option>
                           </select>
-                          {payment.refundedCents > 0 && (
+                          {payment.refundedCents > 0 && !revised && (
                             <p className="text-xs text-muted-foreground">{t('payerChoiceLockedAfterRefund')}</p>
                           )}
-                          {payment.refundedCents === 0 && (
-                            <Button
-                              type="button"
-                              variant="outline"
-                              className="min-h-11 w-full min-w-0 whitespace-normal"
-                              disabled={
-                                verifyingId !== null ||
-                                !choiceDrafts[payment.personId] ||
-                                choiceDrafts[payment.personId] === payment.overpaymentChoice
-                              }
-                              onClick={() => {
-                                void saveOverpaymentChoice(payment.personId);
-                              }}
-                              data-testid={'payer-choice-save-' + payment.personId}
-                            >
-                              {t('payerChoiceSave')}
-                            </Button>
-                          )}
-                          {payment.overpaymentChoice === 'refund' && payment.refundDueCents > 0 && (
+                          {(payment.refundedCents === 0 || revised) &&
+                            payment.excessCents > (payment.reservedExcessCents ?? 0) && (
+                              <Button
+                                type="button"
+                                variant="outline"
+                                className="min-h-11 w-full min-w-0 whitespace-normal"
+                                disabled={
+                                  verifyingId !== null ||
+                                  !choiceDrafts[payment.personId] ||
+                                  choiceDrafts[payment.personId] === payment.overpaymentChoice
+                                }
+                                onClick={() => {
+                                  void saveOverpaymentChoice(payment.personId);
+                                }}
+                                data-testid={'payer-choice-save-' + payment.personId}
+                              >
+                                {t('payerChoiceSave')}
+                              </Button>
+                            )}
+                          {payment.refundDueCents > 0 && (
                             <div className="space-y-2 border-t pt-2">
                               <label htmlFor={'payer-refund-' + payment.personId} className="block text-sm font-medium">
                                 {t('payerRefundInputLabel')}
@@ -867,7 +894,11 @@ export function GuestPayerPaymentReview({
                                         ? 0
                                         : Math.max(
                                             0,
-                                            payment.receivedCents - transfer.amountCents + cents - payment.amount,
+                                            payment.receivedCents -
+                                              transfer.amountCents +
+                                              cents -
+                                              payment.amount -
+                                              (payment.reservedExcessCents ?? 0),
                                           );
                                     return excess > 0 ? (
                                       <>
@@ -884,7 +915,11 @@ export function GuestPayerPaymentReview({
                                           onChange={(event) =>
                                             setCorrectionChoice(event.target.value as ReceiptOverpaymentChoice | '')
                                           }
-                                          disabled={verifyingId !== null || payment.refundedCents > 0}
+                                          disabled={
+                                            verifyingId !== null ||
+                                            (payment.refundedCents > 0 && !revised) ||
+                                            payment.excessCents <= (payment.reservedExcessCents ?? 0)
+                                          }
                                           data-testid={'payer-actual-correction-choice-' + transfer.id}
                                         >
                                           <option value="">{t('payerOverpaymentChoose')}</option>
@@ -905,7 +940,7 @@ export function GuestPayerPaymentReview({
                                         (payment.receivedCents -
                                           transfer.amountCents +
                                           (parseExactReceivedRub(correctionDraft) ?? 0) >
-                                          payment.amount &&
+                                          payment.amount + (payment.reservedExcessCents ?? 0) &&
                                           !correctionChoice &&
                                           !payment.overpaymentChoice)
                                       }
@@ -998,14 +1033,15 @@ export function GuestPayerPaymentReview({
                             data-testid={'guest-payer-received-input-' + payment.personId}
                           />
                           {payment.receivedCents + (parseExactReceivedRub(receiptDrafts[payment.personId] ?? '') ?? 0) >
-                            payment.amount && (
+                            payment.amount + (payment.reservedExcessCents ?? 0) && (
                             <div className="min-w-0 space-y-2" data-testid={'payer-excess-choice-' + payment.personId}>
                               <p className="text-xs text-amber-800 dark:text-amber-300">
                                 {t('payerOverpaymentAmount', {
                                   amount: formatCents(
                                     payment.receivedCents +
                                       (parseExactReceivedRub(receiptDrafts[payment.personId] ?? '') ?? 0) -
-                                      payment.amount,
+                                      payment.amount -
+                                      (payment.reservedExcessCents ?? 0),
                                     'RUB',
                                     locale,
                                   ),
@@ -1041,12 +1077,13 @@ export function GuestPayerPaymentReview({
                           className="min-h-11 w-full min-w-0 whitespace-normal [overflow-wrap:anywhere] text-center"
                           disabled={
                             verifyingId !== null ||
-                            (payment.receivedCents > 0 && !(receiptDrafts[payment.personId] ?? '').trim()) ||
+                            ((revised || payment.receivedCents > 0) &&
+                              !(receiptDrafts[payment.personId] ?? '').trim()) ||
                             (!!(receiptDrafts[payment.personId] ?? '').trim() &&
                               (parseExactReceivedRub(receiptDrafts[payment.personId]!) === null ||
                                 (payment.receivedCents +
                                   (parseExactReceivedRub(receiptDrafts[payment.personId]!) ?? 0) >
-                                  payment.amount &&
+                                  payment.amount + (payment.reservedExcessCents ?? 0) &&
                                   !overpaymentChoices[payment.personId])))
                           }
                           onClick={() => {

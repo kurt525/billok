@@ -5,10 +5,9 @@ import { AppError } from './app-error';
  * in a single GuestSplit transaction. Names, account links and personal access
  * tokens are intentionally excluded: they never alter the amount owed.
  *
- * There is currently NO authorized post-finalization redistribution endpoint.
- * Any future explicitly authorized correction must create a new revision,
- * notify the participants, and separately reconcile existing declarations;
- * it must never just change this checksum or rewrite paymentDeclaredAmountCents.
+ * TASK-BILLOK-026: authorized reopening records the old revision before
+ * allowing edits. Each new finalization writes its own checksum; historical
+ * declarations may only retain their exact prior amounts from that record.
  */
 export type GuestSettlementLock = {
   version: 1;
@@ -70,6 +69,8 @@ export function assertGuestDeclaredAmountsUnchanged(input: {
   people: readonly (Participant & {
     paymentDeclaredAt?: string;
     paymentDeclaredAmountCents?: number;
+    paymentDeclaredAgainstCents?: number;
+    paymentSettlementHistory?: readonly { declaredAt?: string; declaredAmountCents?: number }[];
   })[];
   paidByIndex: number;
   summary: readonly Share[];
@@ -88,7 +89,16 @@ export function assertGuestDeclaredAmountsUnchanged(input: {
     if (
       person?.paymentDeclaredAt &&
       person.paymentDeclaredAmountCents !== undefined &&
-      person.paymentDeclaredAmountCents !== amountCents
+      person.paymentDeclaredAmountCents !== amountCents &&
+      !(
+        person.paymentDeclaredAgainstCents === amountCents &&
+        person.paymentDeclaredAmountCents > 0 &&
+        person.paymentDeclaredAmountCents <= amountCents
+      ) &&
+      !person.paymentSettlementHistory?.some(
+        (old) =>
+          old.declaredAt === person.paymentDeclaredAt && old.declaredAmountCents === person.paymentDeclaredAmountCents,
+      )
     ) {
       throw new AppError('PRECONDITION_FAILED', 'receiptSettlementChanged');
     }

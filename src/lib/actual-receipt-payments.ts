@@ -12,6 +12,8 @@ export type ActualReceiptTransfer = {
   cancelledByPersonId?: string;
   /** Exact transfer row superseded by this corrected entry, for immutable audit. */
   correctsTransferId?: string;
+  /** Existing payer confirmation with an explicitly persisted exact amount. */
+  source?: 'recorded-confirmation';
 };
 
 export type ActualReceiptRefund = {
@@ -20,6 +22,10 @@ export type ActualReceiptRefund = {
   confirmedAt: string;
   confirmedByPersonId: string;
 };
+
+/** Amounts explicitly classified before a receipt was reopened. They stay
+ * separate from new obligations and are never silently reused for food. */
+export type ReceiptReservedExcess = { tipCents: number; refundCents: number };
 
 export type ActualReceiptReconciliation = {
   expectedCents: number;
@@ -61,6 +67,7 @@ export function reconcileActualReceiptTransfers(
   transfers: readonly ActualReceiptTransfer[],
   choice: ReceiptOverpaymentChoice | null = null,
   refunds: readonly ActualReceiptRefund[] = [],
+  reserved: ReceiptReservedExcess = { tipCents: 0, refundCents: 0 },
 ): ActualReceiptReconciliation {
   if (!safeCents(expectedCents) || !safeCents(declaredTipCents) || declaredTipCents > expectedCents) {
     throw new Error('Invalid finalized payment amount or declared tips');
@@ -109,10 +116,21 @@ export function reconcileActualReceiptTransfers(
     refundedCents += refund.amountCents;
     if (!safeCents(refundedCents)) throw new Error('Refund total exceeds monetary limit');
   }
-  const appliedToDebtCents = Math.min(expectedCents, receivedCents);
+  if (
+    !safeCents(reserved.tipCents) ||
+    !safeCents(reserved.refundCents) ||
+    !safeCents(reserved.tipCents + reserved.refundCents) ||
+    reserved.tipCents + reserved.refundCents > receivedCents
+  ) {
+    throw new Error('Previously classified excess is not covered by the transfer ledger');
+  }
+  const available = receivedCents - reserved.tipCents - reserved.refundCents;
+  const appliedToDebtCents = Math.min(expectedCents, available);
   const outstandingCents = expectedCents - appliedToDebtCents;
+  const newExcess = available - appliedToDebtCents;
   const excessCents = receivedCents - appliedToDebtCents;
-  if (refundedCents > excessCents || (refundedCents > 0 && choice !== 'refund')) {
+  const refundable = reserved.refundCents + (choice === 'refund' ? newExcess : 0);
+  if (refundedCents > refundable) {
     throw new Error('Confirmed refunds cannot exceed the refundable excess or become tips');
   }
   return {
@@ -123,9 +141,9 @@ export function reconcileActualReceiptTransfers(
     appliedToDebtCents,
     outstandingCents,
     excessCents,
-    extraTipCents: choice === 'tip' ? excessCents : 0,
-    refundDueCents: choice === 'refund' ? excessCents - refundedCents : 0,
+    extraTipCents: reserved.tipCents + (choice === 'tip' ? newExcess : 0),
+    refundDueCents: refundable - refundedCents,
     refundedCents,
-    pendingExcessCents: choice === null ? excessCents : 0,
+    pendingExcessCents: choice === null ? newExcess : 0,
   };
 }

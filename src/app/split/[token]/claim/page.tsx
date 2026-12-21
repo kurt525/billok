@@ -291,6 +291,13 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
     name: string;
     quantity: string;
     price: string;
+    revision: string;
+  } | null>(null);
+  const [newReceiptItem, setNewReceiptItem] = useState<{
+    name: string;
+    quantity: string;
+    price: string;
+    revision: string;
   } | null>(null);
   const [allocationEditorIdx, setAllocationEditorIdx] = useState<number | null>(null);
   const [splittingItemIdx, setSplittingItemIdx] = useState<number | null>(null);
@@ -299,6 +306,10 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
   const [confirmPayerChange, setConfirmPayerChange] = useState(false);
   const [removeFor, setRemoveFor] = useState<{ id: string; name: string } | null>(null);
   const [confirmFinalize, setConfirmFinalize] = useState<string | null>(null);
+  const [confirmReopen, setConfirmReopen] = useState<string | null>(null);
+  const [editingReceiptReceived, setEditingReceiptReceived] = useState<{ identity: string; cents: number } | null>(
+    null,
+  );
   const { data: authSession } = useSession();
 
   // --- tRPC ---
@@ -580,6 +591,41 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
   const updateClaimReceiptItem = trpc.guest.updateClaimReceiptItem.useMutation({
     onSuccess: async () => {
       setReceiptItemEdit(null);
+      await utils.guest.getSession.invalidate({ token });
+      toast.success(t('itemCorrectionSaved'));
+    },
+    onError: (error) => toast.error(localizedTrpcError(error, tc('errors.generic'))),
+  });
+  const reopenClaimReceipt = trpc.guest.reopenClaimReceipt.useMutation({
+    onSuccess: async () => {
+      setConfirmReopen(null);
+      setReceiptTab('items');
+      await utils.guest.getSession.invalidate({ token });
+    },
+    onError: (error) => toast.error(localizedTrpcError(error, tc('errors.generic'))),
+  });
+  const readEditingReceipt = trpc.guest.getMyEditingReceiptReceived.useMutation().mutateAsync;
+  const editingPaymentIdentity =
+    session.data?.editingPreviousSettlement && myPersonId && personToken && myPersonIndex !== session.data.paidByIndex
+      ? token + ':' + personToken
+      : null;
+  useEffect(() => {
+    if (!editingPaymentIdentity || !myPersonId || !personToken) return;
+    let active = true;
+    void readEditingReceipt({ token, personId: myPersonId, personToken })
+      .then((result) => {
+        if (active) setEditingReceiptReceived({ identity: editingPaymentIdentity, cents: result.receivedCents });
+      })
+      .catch(() => {
+        if (active) setEditingReceiptReceived(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [editingPaymentIdentity, myPersonId, personToken, token, readEditingReceipt, session.data?.finalizationRevision]);
+  const addClaimReceiptItem = trpc.guest.addClaimReceiptItem.useMutation({
+    onSuccess: async () => {
+      setNewReceiptItem(null);
       await utils.guest.getSession.invalidate({ token });
       toast.success(t('itemCorrectionSaved'));
     },
@@ -1427,15 +1473,17 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
   const personalReimbursement =
     summaryReconciled && myPersonIndex !== null && myPersonIndex !== data.paidByIndex
       ? hasPaymentGroups
-        ? myPaymentGroup && myPaymentGroup.totalCents > 0
+        ? myPaymentGroup && (myPaymentGroup.totalCents > 0 || data.hasSettlementRevision)
           ? { personIndex: myPersonIndex, name: data.people[myPersonIndex]!.name, total: myPaymentGroup.totalCents }
           : null
-        : data.summary!.find((person) => person.personIndex === myPersonIndex && person.total > 0)
+        : data.summary!.find(
+            (person) => person.personIndex === myPersonIndex && (person.total > 0 || data.hasSettlementRevision),
+          )
       : null;
   // Private, server-attested amounts belong only to the current sender.
   // Never derive actual transfers from the public, immutable dish summary.
   const senderReceipt =
-    canDeclareGroupPayment &&
+    (canDeclareGroupPayment || data.hasSettlementRevision) &&
     personalReimbursement &&
     personToken &&
     liveSenderReceipt?.token === token &&
@@ -1637,62 +1685,65 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
   // --- Finalized state ---
   const currentPayer = data.people[data.paidByIndex];
   const selectedPayer = data.people.find((person) => person.id === payerChoice?.personId);
-  const payerChangePanel = data.isCreator && data.status === 'CLAIMING' && currentPayer && (
-    <Card className="w-full min-w-0 max-w-full" data-testid="change-payer-panel">
-      <CardHeader className="pb-2">
-        <CardTitle className="text-base">{t('changePayerTitle')}</CardTitle>
-      </CardHeader>
-      <CardContent className="min-w-0 space-y-3">
-        <p className="min-w-0 text-sm [overflow-wrap:anywhere]" data-testid="current-payer-name">
-          {t('currentPayerName', { name: currentPayer.name })}
-        </p>
-        <label className="block text-sm font-medium" htmlFor="change-payer-person">
-          {t('selectPayer')}
-        </label>
-        <select
-          id="change-payer-person"
-          data-testid="change-payer-person"
-          className="min-h-11 w-full min-w-0 max-w-full rounded-md border bg-background px-2 text-base"
-          value={selectedPayer && selectedPayer.id !== currentPayer.id ? selectedPayer.id : ''}
-          onChange={(event) =>
-            setPayerChoice(event.target.value ? { personId: event.target.value, revision: data.payerRevision } : null)
-          }
-          disabled={changePayer.isPending}
-        >
-          <option value="">{t('selectPayer')}</option>
-          {data.people
-            .filter((person) => person.id !== currentPayer.id)
-            .map((person) => (
-              <option key={person.id} value={person.id}>
-                {person.name}
-              </option>
-            ))}
-        </select>
-        <Button
-          type="button"
-          className="min-h-11 w-full whitespace-normal"
-          disabled={!selectedPayer || selectedPayer.id === currentPayer.id || changePayer.isPending}
-          onClick={() => setConfirmPayerChange(true)}
-          data-testid="change-payer-submit"
-        >
-          {t('changePayerTitle')}
-        </Button>
-        <p className="text-xs text-muted-foreground">{t('changePayerHint')}</p>
-        <ConfirmDialog
-          open={confirmPayerChange}
-          onOpenChange={setConfirmPayerChange}
-          title={t('changePayerConfirm', { name: selectedPayer?.name ?? '' })}
-          description={t('changePayerHint')}
-          confirmLabel={t('changePayerTitle')}
-          destructive={false}
-          onConfirm={() =>
-            payerChoice &&
-            changePayer.mutate({ token, personId: payerChoice.personId, expectedRevision: payerChoice.revision })
-          }
-        />
-      </CardContent>
-    </Card>
-  );
+  const payerChangePanel = data.isCreator &&
+    data.status === 'CLAIMING' &&
+    !data.editingPreviousSettlement &&
+    currentPayer && (
+      <Card className="w-full min-w-0 max-w-full" data-testid="change-payer-panel">
+        <CardHeader className="pb-2">
+          <CardTitle className="text-base">{t('changePayerTitle')}</CardTitle>
+        </CardHeader>
+        <CardContent className="min-w-0 space-y-3">
+          <p className="min-w-0 text-sm [overflow-wrap:anywhere]" data-testid="current-payer-name">
+            {t('currentPayerName', { name: currentPayer.name })}
+          </p>
+          <label className="block text-sm font-medium" htmlFor="change-payer-person">
+            {t('selectPayer')}
+          </label>
+          <select
+            id="change-payer-person"
+            data-testid="change-payer-person"
+            className="min-h-11 w-full min-w-0 max-w-full rounded-md border bg-background px-2 text-base"
+            value={selectedPayer && selectedPayer.id !== currentPayer.id ? selectedPayer.id : ''}
+            onChange={(event) =>
+              setPayerChoice(event.target.value ? { personId: event.target.value, revision: data.payerRevision } : null)
+            }
+            disabled={changePayer.isPending}
+          >
+            <option value="">{t('selectPayer')}</option>
+            {data.people
+              .filter((person) => person.id !== currentPayer.id)
+              .map((person) => (
+                <option key={person.id} value={person.id}>
+                  {person.name}
+                </option>
+              ))}
+          </select>
+          <Button
+            type="button"
+            className="min-h-11 w-full whitespace-normal"
+            disabled={!selectedPayer || selectedPayer.id === currentPayer.id || changePayer.isPending}
+            onClick={() => setConfirmPayerChange(true)}
+            data-testid="change-payer-submit"
+          >
+            {t('changePayerTitle')}
+          </Button>
+          <p className="text-xs text-muted-foreground">{t('changePayerHint')}</p>
+          <ConfirmDialog
+            open={confirmPayerChange}
+            onOpenChange={setConfirmPayerChange}
+            title={t('changePayerConfirm', { name: selectedPayer?.name ?? '' })}
+            description={t('changePayerHint')}
+            confirmLabel={t('changePayerTitle')}
+            destructive={false}
+            onConfirm={() =>
+              payerChoice &&
+              changePayer.mutate({ token, personId: payerChoice.personId, expectedRevision: payerChoice.revision })
+            }
+          />
+        </CardContent>
+      </Card>
+    );
 
   if (data.status === 'FINALIZED') {
     const finalizedTab = receiptTab === 'links' ? 'links' : 'items';
@@ -1711,6 +1762,30 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
           />
           <h2 className="text-xl font-bold">{t('sessionFinalized')}</h2>
           <p className="text-muted-foreground">{t('sessionFinalizedDescription')}</p>
+          {data.isCreator && (
+            <>
+              <Button
+                variant="outline"
+                className="min-h-11 w-full"
+                data-testid="reopen-receipt"
+                disabled={reopenClaimReceipt.isPending}
+                onClick={() => setConfirmReopen(data.finalizationRevision)}
+              >
+                {t('reopenReceipt')}
+              </Button>
+              <ConfirmDialog
+                open={confirmReopen !== null}
+                onOpenChange={(open) => !open && setConfirmReopen(null)}
+                title={t('reopenReceipt')}
+                description={t('reopenReceiptHint')}
+                confirmLabel={t('reopenReceipt')}
+                destructive={false}
+                onConfirm={() => {
+                  if (confirmReopen) reopenClaimReceipt.mutate({ token, expectedRevision: confirmReopen });
+                }}
+              />
+            </>
+          )}
         </div>
 
         <ReceiptTabs
@@ -1867,6 +1942,8 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
               personToken={personToken}
               people={data.people}
               onActualTotals={onActualTotals}
+              expectedRevision={data.finalizationRevision}
+              revised={data.hasSettlementRevision}
             />
           )}
 
@@ -1919,24 +1996,28 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
                     type="button"
                     variant="outline"
                     className="min-h-11 w-full"
-                    onClick={() => copyReimbursementAmount(personalReimbursement.total)}
+                    disabled={!senderReceipt || senderReceipt.outstandingCents <= 0}
+                    onClick={() => senderReceipt && copyReimbursementAmount(senderReceipt.outstandingCents)}
                     data-testid="guest-copy-reimbursement-amount"
                   >
                     <Copy className="mr-2 size-4" aria-hidden="true" />
                     {t('copyReimbursementAmount')}
                   </Button>
                 )}
-                {canDeclareGroupPayment && myPersonId && personToken && (
-                  <GuestSbpReimbursementDetails
-                    key={`reimbursement-details:${personToken}`}
-                    token={token}
-                    personId={myPersonId}
-                    personToken={personToken}
-                    payerName={
-                      data.people[data.paidByIndex]?.name ?? t('personFallback', { index: data.paidByIndex + 1 })
-                    }
-                  />
-                )}
+                {canDeclareGroupPayment &&
+                  myPersonId &&
+                  personToken &&
+                  (!data.hasSettlementRevision || (senderReceipt?.outstandingCents ?? 0) > 0) && (
+                    <GuestSbpReimbursementDetails
+                      key={`reimbursement-details:${personToken}`}
+                      token={token}
+                      personId={myPersonId}
+                      personToken={personToken}
+                      payerName={
+                        data.people[data.paidByIndex]?.name ?? t('personFallback', { index: data.paidByIndex + 1 })
+                      }
+                    />
+                  )}
                 {myPersonId && personToken && (
                   <GuestPaymentDeclaration
                     key={`payment-declaration:${personToken}`}
@@ -1944,8 +2025,10 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
                     personId={myPersonId}
                     personToken={personToken}
                     canDeclare={canDeclareGroupPayment}
+                    canPay={!data.hasSettlementRevision || (senderReceipt?.outstandingCents ?? 0) > 0}
                     onActualReceipt={onActualReceipt}
                     amountLabel={formatCents(personalReimbursement.total, currency, locale)}
+                    expectedRevision={data.finalizationRevision}
                   />
                 )}
                 <p className="text-xs text-muted-foreground">{t('personalReimbursementNote')}</p>
@@ -2459,6 +2542,21 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
         <ReceiptLinkExpiry expiresAt={data.expiresAt} />
       </div>
 
+      {data.editingPreviousSettlement && (
+        <Card data-testid="editing-receipt-payment-summary">
+          <CardContent className="space-y-2 py-4">
+            <p className="text-sm">{t('reopenedReceiptNotice')}</p>
+            {editingPaymentIdentity && editingReceiptReceived?.identity === editingPaymentIdentity && (
+              <p className="flex flex-wrap justify-between gap-2 text-sm" data-testid="editing-previous-received">
+                <span>{t('senderActuallyTransferred')}</span>
+                <span className="font-semibold tabular-nums">
+                  {formatCents(editingReceiptReceived.cents, currency, locale)}
+                </span>
+              </p>
+            )}
+          </CardContent>
+        </Card>
+      )}
       {/* Total */}
       <Card className="bg-primary/5 border-primary/20">
         <CardContent className="py-4">
@@ -2803,6 +2901,114 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
         {/* Items to claim */}
         <div className="w-full min-w-0 max-w-full space-y-3">
           <h3 className="font-semibold text-base">{t('dishAllocationHeading')}</h3>
+          {data.isCreator && (
+            <>
+              <Button
+                variant="outline"
+                className="min-h-11 w-full"
+                data-testid="saved-receipt-add-item"
+                disabled={data.items.length >= 200}
+                onClick={() =>
+                  setNewReceiptItem({ name: '', quantity: '1', price: '', revision: data.finalizationRevision })
+                }
+              >
+                {t('savedReceiptAddItem')}
+              </Button>
+              {newReceiptItem && (
+                <Dialog
+                  open
+                  onOpenChange={(open) => !open && !addClaimReceiptItem.isPending && setNewReceiptItem(null)}
+                >
+                  <DialogContent className="min-w-0 max-w-[calc(100%-1rem)] sm:max-w-sm">
+                    <DialogTitle>{t('savedReceiptAddItem')}</DialogTitle>
+                    <DialogDescription>{t('savedReceiptAddHint')}</DialogDescription>
+                    <form
+                      className="min-w-0 space-y-3"
+                      data-testid="saved-receipt-add-form"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        const quantity = Number(newReceiptItem.quantity);
+                        const totalPrice = parseToCents(newReceiptItem.price);
+                        if (
+                          !newReceiptItem.name.trim() ||
+                          !Number.isSafeInteger(quantity) ||
+                          quantity < 1 ||
+                          quantity + data.items.length > 200 ||
+                          !isValidMoneyInput(newReceiptItem.price) ||
+                          totalPrice < quantity ||
+                          totalPrice > MAX_MONEY_CENTS ||
+                          addClaimReceiptItem.isPending
+                        )
+                          return;
+                        addClaimReceiptItem.mutate({
+                          token,
+                          name: newReceiptItem.name.trim(),
+                          quantity,
+                          totalPrice,
+                          expectedRevision: newReceiptItem.revision,
+                        });
+                      }}
+                    >
+                      <label className="block space-y-1 text-sm">
+                        {t('itemCorrectionName')}
+                        <Input
+                          maxLength={160}
+                          required
+                          value={newReceiptItem.name}
+                          data-testid="saved-receipt-new-name"
+                          onChange={(event) => setNewReceiptItem({ ...newReceiptItem, name: event.target.value })}
+                        />
+                      </label>
+                      <label className="block space-y-1 text-sm">
+                        {t('itemCorrectionQuantity')}
+                        <Input
+                          type="number"
+                          min={1}
+                          max={200 - data.items.length}
+                          required
+                          value={newReceiptItem.quantity}
+                          data-testid="saved-receipt-new-quantity"
+                          onChange={(event) => setNewReceiptItem({ ...newReceiptItem, quantity: event.target.value })}
+                        />
+                      </label>
+                      <label className="block space-y-1 text-sm">
+                        {t('savedReceiptLinePrice')}
+                        <Input
+                          inputMode="decimal"
+                          required
+                          value={newReceiptItem.price}
+                          data-testid="saved-receipt-new-price"
+                          onChange={(event) => setNewReceiptItem({ ...newReceiptItem, price: event.target.value })}
+                        />
+                      </label>
+                      {addClaimReceiptItem.error && (
+                        <p role="alert" className="text-sm text-destructive">
+                          {localizedTrpcError(addClaimReceiptItem.error, tc('errors.generic'))}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          type="submit"
+                          disabled={addClaimReceiptItem.isPending}
+                          data-testid="saved-receipt-new-save"
+                        >
+                          {t('itemCorrectionSave')}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          disabled={addClaimReceiptItem.isPending}
+                          onClick={() => setNewReceiptItem(null)}
+                        >
+                          {t('cancelButton')}
+                        </Button>
+                      </div>
+                    </form>
+                  </DialogContent>
+                </Dialog>
+              )}
+            </>
+          )}
           {sortedItemIndices.map((idx, sortPosition) => {
             const item = data.items[idx]!;
             const savedOriginal = data.receiptData.knownPartsByItem?.[String(idx)] ?? null;
@@ -2866,7 +3072,7 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
                               header while the parts panel is open. Putting the
                               trigger below the per-person inputs made its touch
                               target inaccessible under fixed mobile bars. */}
-                            {data.isCreator && data.status === 'CLAIMING' && allocationEditorIdx === idx && (
+                            {data.isCreator && data.status === 'CLAIMING' && (
                               <button
                                 type="button"
                                 className="flex size-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground"
@@ -2875,11 +3081,13 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
                                 title={t('itemCorrectionEdit')}
                                 onClick={(event) => {
                                   event.stopPropagation();
+                                  setAllocationEditorIdx(idx);
                                   setReceiptItemEdit({
                                     itemIndex: idx,
                                     name: item.name,
                                     quantity: String(item.quantity),
                                     price: centsToDecimal(item.unitPrice),
+                                    revision: data.finalizationRevision,
                                   });
                                 }}
                               >
@@ -2981,6 +3189,7 @@ export default function ClaimPage({ params }: { params: Promise<{ token: string 
                                           name: receiptItemEdit.name.trim(),
                                           quantity: qty,
                                           unitPrice: price,
+                                          expectedRevision: receiptItemEdit.revision,
                                         });
                                       }}
                                     >
