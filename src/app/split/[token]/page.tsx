@@ -49,6 +49,16 @@ export default function SharedSplitPage({ params }: { params: Promise<{ token: s
     );
   }
 
+  if (split.error?.data?.messageKey === 'splitNotFinalized') {
+    return (
+      <div className="space-y-4 py-8 text-center">
+        <p>{tl('reopenedReceiptNotice')}</p>
+        <Button nativeButton={false} render={<Link href={'/split/' + encodeURIComponent(token) + '/claim'} />}>
+          {tl('openEditedReceipt')}
+        </Button>
+      </div>
+    );
+  }
   if (split.error && (!split.data || split.error.data?.httpStatus === 404)) {
     return (
       <div className="text-center space-y-6 py-20">

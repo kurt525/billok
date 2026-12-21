@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "2.2.1",
-  "taskId": "TASK-BILLOK-025",
-  "taskTitle": "Ограничение хранения и идентификация ресурсов CI-runner",
-  "pullRequest": 72
+  "version": "2.3.0",
+  "taskId": "TASK-BILLOK-026",
+  "taskTitle": "Редактирование цен и добавление позиций в сохранённом чеке",
+  "pullRequest": 74
 }

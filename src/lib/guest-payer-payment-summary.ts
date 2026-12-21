@@ -14,7 +14,13 @@ export type GuestPayerPaymentSummary = {
 
 /** Return null instead of showing misleading figures if an invalid amount reaches the client. */
 export function summarizeGuestPayerPaymentGroups<
-  T extends { amount: number; receivedCents?: number; verifiedAt?: string | null; declaredPaidAt?: string | null },
+  T extends {
+    amount: number;
+    receivedCents?: number;
+    appliedToDebtCents?: number;
+    verifiedAt?: string | null;
+    declaredPaidAt?: string | null;
+  },
 >(groups: Record<GuestPayerPaymentGroup, readonly T[]>): GuestPayerPaymentSummary | null {
   let verified = 0;
   let awaiting = 0;
@@ -23,7 +29,8 @@ export function summarizeGuestPayerPaymentGroups<
     if (!Number.isSafeInteger(row.amount) || row.amount < 0) return null;
     const received = row.receivedCents ?? (row.verifiedAt ? row.amount : 0);
     if (!Number.isSafeInteger(received) || received < 0) return null;
-    const credited = Math.min(row.amount, received);
+    const credited = row.appliedToDebtCents ?? Math.min(row.amount, received);
+    if (!Number.isSafeInteger(credited) || credited < 0 || credited > Math.min(row.amount, received)) return null;
     const remaining = row.amount - credited;
     verified += credited;
     if (row.declaredPaidAt || received > 0) awaiting += remaining;

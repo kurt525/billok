@@ -594,6 +594,28 @@ test('TASK-BILLOK-002 20–22: new receipt keeps visible items, edits, deletions
     { name: longName, quantity: 1, totalPrice: 10_000 },
   ]);
   expect(saved.receiptData.total).toBe(130_000);
+
+  // TASK-BILLOK-026: reopen the same saved active receipt; the edit action is
+  // immediately accessible and adding positions never recreates the receipt.
+  await page.goto('/split/' + shareToken + '/claim');
+  await ensureReceiptTab(page, 'items');
+  await expect(page.getByTestId('receipt-item-edit-0')).toBeVisible();
+  await page.getByTestId('receipt-item-edit-0').click();
+  await page.getByTestId('receipt-item-price-0').fill('460,00');
+  await page.getByTestId('receipt-item-save-0').click();
+  await expect(page.getByTestId('claim-item-0')).toContainText('460,00');
+  await page.getByTestId('saved-receipt-add-item').click();
+  await page.getByTestId('saved-receipt-new-name').fill('Десерт');
+  await page.getByTestId('saved-receipt-new-quantity').fill('2');
+  await page.getByTestId('saved-receipt-new-price').fill('301,01');
+  await page.getByTestId('saved-receipt-new-save').click();
+  await expect(page.getByTestId('claim-item-4')).toContainText('150,51');
+  await expect(page.getByTestId('claim-item-5')).toContainText('150,50');
+  const updated = await trpcResult(await trpcQuery(page.request, 'guest.getSession', { token: shareToken }));
+  expect(updated.id).toBe(saved.id);
+  expect(updated.receiptData.total).toBe(161_101);
+  expect(updated.people).toEqual(saved.people);
+  expect(updated.assignments).toEqual(saved.assignments);
 });
 
 test('TASK-BILLOK-002 10–15: one public link auto-expands after two occupied slots and keeps prior people', async ({
@@ -2438,7 +2460,7 @@ test('mobile guest finalization reconciles personal tips for three dining partic
 });
 
 test('5.14: payer confirms an undeclared receipt without an invented sender payment', async ({ page, browser }) => {
-  test.setTimeout(100_000);
+  test.setTimeout(180_000);
   const owner = await authedContext(users.alice.email, users.alice.password);
   const payerDevice = await browser.newContext({
     viewport: { width: 320, height: 640 },
@@ -2551,6 +2573,53 @@ test('5.14: payer confirms an undeclared receipt without an invented sender paym
     await expect(payerPage.getByTestId('guest-payer-summary-verified')).toContainText('5,00', { timeout: 20_000 });
     await fitsPhone(page);
     await fitsPhone(payerPage);
+    // TASK-BILLOK-026: reopen the original, already paid receipt with the
+    // creator's existing identity. The same personal links remain valid.
+    const originalFinal = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+    await page.getByTestId('reopen-receipt').click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Вернуть в редактирование' }).click();
+    await expect(page.getByTestId('editing-previous-received')).toContainText('5,00', { timeout: 20_000 });
+    await expect(payerPage.getByTestId('editing-receipt-payment-summary')).toBeVisible({ timeout: 25_000 });
+    await expect(payerPage.getByTestId('guest-payer-payment-review')).toHaveCount(0);
+    await ensureReceiptTab(page, 'items');
+    await page.getByTestId('receipt-item-edit-0').click();
+    await page.getByTestId('receipt-item-price-0').fill('16,00');
+    await page.getByTestId('receipt-item-save-0').click();
+    await expect(page.getByTestId('claim-item-0')).toContainText('16,00');
+    const changed = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+    expect(changed.id).toBe(originalFinal.id);
+    expect(changed.assignments).toEqual(originalFinal.assignments);
+    expect(changed.people.map((person: { id: string }) => person.id)).toEqual(
+      originalFinal.people.map((person: { id: string }) => person.id),
+    );
+    const approve = await trpcMutation(owner, 'guest.confirmSessionParts', { token });
+    expect(approve.ok(), await approve.text()).toBe(true);
+    const ready = await trpcResult(await trpcQuery(owner, 'guest.getSession', { token }));
+    const finish = await trpcMutation(owner, 'guest.finalizeSession', {
+      token,
+      expectedRevision: ready.finalizationRevision,
+    });
+    expect(finish.ok(), await finish.text()).toBe(true);
+    await expect(page.getByTestId('guest-sender-received')).toContainText('5,00', { timeout: 25_000 });
+    await expect(page.getByTestId('guest-sender-outstanding')).toContainText('3,00');
+    await expect(page.getByTestId('guest-mark-paid')).toBeEnabled();
+    await expect(review.getByTestId('guest-payer-summary-outstanding')).toContainText('3,00', { timeout: 25_000 });
+    await expect(review.getByTestId('guest-payer-verify-' + anna.personId)).toBeDisabled();
+    await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+    await payerPage.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+    for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
+      await page.setViewportSize({ width, height: 640 });
+      await payerPage.setViewportSize({ width, height: 640 });
+      await fitsPhone(page);
+      await fitsPhone(payerPage);
+    }
+    await page.getByTestId('guest-mark-paid').click();
+    await expect(page.getByTestId('guest-payment-declared-amount')).toContainText('3,00');
+    await review.getByTestId('guest-payer-received-input-' + anna.personId).fill('3,00');
+    await review.getByTestId('guest-payer-verify-' + anna.personId).click();
+    await expect(page.getByTestId('guest-sender-received')).toContainText('8,00', { timeout: 25_000 });
+    await expect(page.getByTestId('guest-payment-verified')).toBeVisible();
+    await expect(page.getByTestId('guest-sender-outstanding')).toHaveCount(0);
   } finally {
     await payerDevice.close();
     await owner.dispose();

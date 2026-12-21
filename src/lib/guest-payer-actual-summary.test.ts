@@ -99,3 +99,26 @@ describe('Issue #19 12.1–12.3: combined waiter tips without touching original 
     expect(a.amount).toBe(96500);
   });
 });
+
+it('TASK-BILLOK-026: reconciles reserved tips and returned funds independently from new debt', () => {
+  const reservedExcess = { tipCents: 20000, refundCents: 10000 };
+  const transfers = [
+    { id: 'one', amountCents: 150000, confirmedAt: '2026-11-22T10:00:00Z', confirmedByPersonId: 'payer' },
+  ];
+  const refunds = [{ id: 'r', amountCents: 5000, confirmedAt: '2026-11-22T11:00:00Z', confirmedByPersonId: 'payer' }];
+  const row = {
+    personId: 'a',
+    amount: 180000,
+    overpaymentChoice: null,
+    reservedExcess,
+    ...reconcileActualReceiptTransfers(180000, 0, transfers, null, refunds, reservedExcess),
+  };
+  expect(totals([row])).toMatchObject({
+    credited: 120000,
+    remaining: 60000,
+    extraTips: 20000,
+    toRefund: 5000,
+    refunded: 5000,
+  });
+  expect(totals([{ ...row, reservedExcess: { tipCents: 0, refundCents: 0 } }])).toBeNull();
+});

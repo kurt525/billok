@@ -171,12 +171,35 @@ function guestFinalizationRevision(input: {
         people: input.people.map((p) => [p.id, p.name, p.tipCents ?? 0, p.paymentGroupRepresentativeId ?? null]),
         payer: input.paidByIndex,
         payerRevision: data.payerRevision ?? null,
+        settlementRevision: data.settlementRevision ?? null,
         total: [data.subtotal, data.tax, data.tip, data.total, data.currency, data.roundingBalanced ?? false],
         author: data.organizerPersonId ?? null,
         delegate: data.finalizationOrganizerUserId ?? null,
       }),
     )
     .digest('hex');
+}
+
+function assertCurrentPaymentRevision(
+  split: {
+    items: Prisma.JsonValue;
+    people: Prisma.JsonValue;
+    assignments: Prisma.JsonValue;
+    receiptData: Prisma.JsonValue;
+    paidByIndex: number;
+  },
+  expectedRevision?: string,
+) {
+  const receiptData = parseExtractedData(split.receiptData);
+  if (!receiptData.settlementRevision) return; // older unedited receipts retain their current API
+  const actual = guestFinalizationRevision({
+    items: parseGuestItems(split.items),
+    people: split.people as GuestSessionPerson[],
+    assignments: parseGuestAssignments(split.assignments),
+    receiptData,
+    paidByIndex: split.paidByIndex,
+  });
+  if (actual !== expectedRevision) throw new AppError('CONFLICT', 'receiptFinalizationChanged');
 }
 
 /** 3.4: a signed-in creator or a single creator-appointed registered organizer can
@@ -538,6 +561,7 @@ function requireGuestDebtor(
   },
   personId: string,
   actorId: string,
+  allowRevisedZeroRead = false,
 ) {
   if (split.status !== GuestSplitStatus.FINALIZED) {
     throw new AppError('BAD_REQUEST', 'sessionClosedToClaims');
@@ -565,7 +589,14 @@ function requireGuestDebtor(
   });
   const group = paymentGroups?.find((entry) => entry.memberIndices.includes(personIndex));
   const due = summary.find((entry) => entry.personIndex === personIndex);
-  if (group ? group.totalCents <= 0 : !due || due.total <= 0) {
+  const zeroRead = allowRevisedZeroRead && !!parseExtractedData(split.receiptData).settlementRevision;
+  if (
+    group
+      ? group.totalCents <= 0 &&
+        !zeroRead &&
+        !people.find((p) => p.id === group.representativeId)?.paymentSettlementHistory?.length
+      : !due || (due.total <= 0 && !zeroRead && !person.paymentSettlementHistory?.length)
+  ) {
     throw new AppError('FORBIDDEN', 'invalidPersonToken');
   }
   const paymentIndex =
@@ -631,6 +662,7 @@ function payerActualReceiptSnapshot(person: GuestSessionPerson, amountCents: num
     history,
     person.paymentOverpaymentChoice ?? null,
     person.paymentRefunds ?? [],
+    person.paymentReservedExcess,
   );
   // Receipts confirmed before 5.22 did not store a transfer ledger.
   if (history.length === 0 && person.paymentVerifiedAt) {
@@ -1920,6 +1952,7 @@ export const guestRouter = createTRPCRouter({
           throw new AppError('BAD_REQUEST', 'sessionFinalized');
         const targetIndex = targetIndexOrThrow(people, input.personId);
         const receipt = parseExtractedData(session.receiptData);
+        if (receipt.editingPreviousSettlement === true) throw new AppError('BAD_REQUEST', 'sessionFinalized');
         const revision = typeof receipt.payerRevision === 'string' ? receipt.payerRevision : null;
         if (targetIndex === session.paidByIndex) return { success: true, revision };
         if (revision !== input.expectedRevision) throw new AppError('CONFLICT', 'splitBusy');
@@ -1977,6 +2010,9 @@ export const guestRouter = createTRPCRouter({
         if (!session) throw new AppError('NOT_FOUND', 'sessionNotFound');
         if (session.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
         if (session.status !== GuestSplitStatus.CLAIMING) throw new AppError('BAD_REQUEST', 'sessionFinalized');
+        if (parseExtractedData(session.receiptData).editingPreviousSettlement === true) {
+          throw new AppError('BAD_REQUEST', 'sessionFinalized');
+        }
         // Fixed places cannot be deleted through the legacy token endpoint:
         // deleting the creator or any slot would silently change guestCount.
         if (parseExtractedData(session.receiptData).guestSlotsMode === true) {
@@ -2956,6 +2992,8 @@ export const guestRouter = createTRPCRouter({
         | null,
       paidByIndex: session.paidByIndex,
       payerRevision: typeof parsedData.payerRevision === 'string' ? parsedData.payerRevision : null,
+      editingPreviousSettlement: parsedData.editingPreviousSettlement === true,
+      hasSettlementRevision: typeof parsedData.settlementRevision === 'string',
       isCreator: !!session.userId && session.userId === ctx.session?.user?.id && !ctx.impersonating,
       canRename: await canRenameReceipt(ctx, session.userId),
       canFinalize: canFinalizeGuestSession(
@@ -3010,6 +3048,9 @@ export const guestRouter = createTRPCRouter({
         if (session.status !== GuestSplitStatus.CLAIMING) {
           throw new AppError('BAD_REQUEST', 'sessionFinalized');
         }
+        if (parseExtractedData(session.receiptData).editingPreviousSettlement === true) {
+          throw new AppError('BAD_REQUEST', 'sessionFinalized');
+        }
         const existing = assignPersonIds(session.people as GuestSessionPerson[]);
         if (input.expectedGroupRevision !== undefined) {
           let actualGroups: { representativeId: string; memberIds: string[] }[];
@@ -3053,6 +3094,10 @@ export const guestRouter = createTRPCRouter({
         name: z.string().trim().min(1).max(160),
         quantity: z.number().int().min(1).max(200),
         unitPrice: z.number().int().min(1).max(MAX_MONEY_CENTS),
+        expectedRevision: z
+          .string()
+          .regex(/^[a-f0-9]{64}$/)
+          .optional(),
       }),
     )
     .mutation(async ({ ctx, input }) =>
@@ -3064,6 +3109,19 @@ export const guestRouter = createTRPCRouter({
         if (session.userId !== ctx.user.id || ctx.impersonating) throw new AppError('FORBIDDEN');
 
         const items = parseGuestItems(session.items);
+        if (
+          (input.expectedRevision !== undefined || !!parseExtractedData(session.receiptData).settlementRevision) &&
+          input.expectedRevision !==
+            guestFinalizationRevision({
+              items,
+              people: session.people as GuestSessionPerson[],
+              assignments: parseGuestAssignments(session.assignments),
+              receiptData: parseExtractedData(session.receiptData),
+              paidByIndex: session.paidByIndex,
+            })
+        ) {
+          throw new AppError('CONFLICT', 'receiptFinalizationChanged');
+        }
         if (input.itemIndex >= items.length) throw new AppError('BAD_REQUEST', 'invalidItemIndex');
         const value = input.quantity * input.unitPrice;
         if (!Number.isSafeInteger(value) || value > MAX_MONEY_CENTS) {
@@ -3112,6 +3170,192 @@ export const guestRouter = createTRPCRouter({
           },
         });
         return { success: true, total, itemIndex: input.itemIndex };
+      }),
+    ),
+
+  // TASK-BILLOK-026: retain the verified payment ledger independently of
+  // the draft being edited. Payment writes remain closed until the new
+  // summary and settlement lock have been committed.
+  reopenClaimReceipt: protectedProcedure
+    .input(z.strictObject({ token: shareTokenSchema, expectedRevision: z.string().regex(/^[a-f0-9]{64}$/) }))
+    .mutation(async ({ ctx, input }) =>
+      guestTransaction(ctx.db, async (tx) => {
+        const session = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
+        if (!session) throw new AppError('NOT_FOUND', 'sessionNotFound');
+        if (session.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
+        if (session.userId !== ctx.user.id || ctx.impersonating) throw new AppError('FORBIDDEN');
+        if (session.status !== GuestSplitStatus.FINALIZED) throw new AppError('CONFLICT', 'receiptFinalizationChanged');
+        const people = session.people as GuestSessionPerson[];
+        const data = parseExtractedData(session.receiptData);
+        const items = parseGuestItems(session.items);
+        const assignments = parseGuestAssignments(session.assignments);
+        const revision = guestFinalizationRevision({
+          items,
+          people,
+          assignments,
+          receiptData: data,
+          paidByIndex: session.paidByIndex,
+        });
+        if (revision !== input.expectedRevision) throw new AppError('CONFLICT', 'receiptFinalizationChanged');
+        const { receiptTotal, summary } = requireFinalizedPaymentSummary(session, people);
+        assertGuestSettlementUnchanged({
+          receiptData: session.receiptData,
+          people,
+          paidByIndex: session.paidByIndex,
+          summary,
+          receiptTotalCents: receiptTotal,
+        });
+        const groups = finalizedPaymentGroups(people, session.paidByIndex, summary, receiptTotal);
+        assertGuestDeclaredAmountsUnchanged({ people, paidByIndex: session.paidByIndex, summary, groupDebts: groups });
+        const now = new Date().toISOString();
+        const nextPeople = people.map((person, index) => {
+          if (index === session.paidByIndex) return person;
+          const group = groups?.find((g) => g.representativeId === person.id);
+          const row = summary.find((s) => s.personIndex === index);
+          if (groups ? !group : !row) return person;
+          const amount = group?.totalCents ?? row!.total;
+          const tip = group?.tipCents ?? row!.tip;
+          // Older exact-amount confirmations persisted a payer-attested
+          // notification rather than a transfer row. Preserve that exact
+          // recorded amount and provenance; never infer it from today's debt.
+          let withHistory = person;
+          if (person.paymentVerifiedAt && !person.paymentReceivedTransfers?.length) {
+            const notice = person.paymentReceiptNotification;
+            if (
+              !notice ||
+              !z.string().uuid().safeParse(notice.id).success ||
+              notice.confirmedAt !== person.paymentVerifiedAt ||
+              person.paymentVerifiedByPersonId !== people[session.paidByIndex]?.id ||
+              !Number.isSafeInteger(notice.amountCents) ||
+              notice.amountCents <= 0 ||
+              notice.amountCents > MAX_MONEY_CENTS
+            ) {
+              throw new AppError('PRECONDITION_FAILED', 'legacyPaymentNeedsReconciliation');
+            }
+            withHistory = {
+              ...person,
+              paymentReceivedTransfers: [
+                {
+                  id: notice.id,
+                  amountCents: notice.amountCents,
+                  confirmedAt: notice.confirmedAt,
+                  confirmedByPersonId: person.paymentVerifiedByPersonId!,
+                  source: 'recorded-confirmation',
+                },
+              ],
+            };
+          }
+          const snapshot = payerActualReceiptSnapshot(withHistory, amount, tip);
+          const next = {
+            ...withHistory,
+            paymentSettlementHistory: [
+              ...(person.paymentSettlementHistory ?? []),
+              {
+                revision,
+                reopenedAt: now,
+                ...(data.paymentSettlementLock ? { previousSettlementLock: data.paymentSettlementLock } : {}),
+                expectedCents: amount,
+                receivedCents: snapshot.receivedCents,
+                ...(person.paymentDeclaredAt
+                  ? {
+                      declaredAt: person.paymentDeclaredAt,
+                      declaredAmountCents: person.paymentDeclaredAmountCents ?? amount,
+                    }
+                  : {}),
+                ...(person.paymentVerifiedAt ? { verifiedAt: person.paymentVerifiedAt } : {}),
+                ...(person.paymentReceiptNotification
+                  ? { receiptNotification: person.paymentReceiptNotification }
+                  : {}),
+                ...(person.paymentVerifiedByPersonId ? { verifiedByPersonId: person.paymentVerifiedByPersonId } : {}),
+                ...(person.paymentOverpaymentChoice ? { overpaymentChoice: person.paymentOverpaymentChoice } : {}),
+              },
+            ],
+          };
+          if (snapshot.extraTipCents || snapshot.refundDueCents || snapshot.refundedCents) {
+            next.paymentReservedExcess = {
+              tipCents: snapshot.extraTipCents,
+              refundCents: snapshot.refundDueCents + snapshot.refundedCents,
+            };
+          }
+          delete next.paymentOverpaymentChoice;
+          return next;
+        });
+        const nextData = { ...data, settlementRevision: randomUUID(), editingPreviousSettlement: true };
+        const {
+          partsApprovalHash: _approval,
+          paymentSettlementLock: _lock,
+          ...draftData
+        } = nextData as Record<string, unknown>;
+        void _approval;
+        void _lock;
+        await tx.guestSplit.update({
+          where: { id: session.id },
+          data: {
+            status: GuestSplitStatus.CLAIMING,
+            summary: Prisma.DbNull,
+            people: nextPeople as unknown as Prisma.InputJsonValue,
+            receiptData: draftData as Prisma.InputJsonValue,
+          },
+        });
+        return { success: true };
+      }),
+    ),
+
+  // Append only: existing indices are stable identifiers for the assignments.
+  // A stale/repeated submission must not append the same order twice.
+  addClaimReceiptItem: protectedProcedure
+    .input(
+      z.strictObject({
+        token: shareTokenSchema,
+        name: z.string().trim().min(1).max(160),
+        quantity: z.number().int().min(1).max(200),
+        totalPrice: z.number().int().min(1).max(MAX_MONEY_CENTS),
+        expectedRevision: z.string().regex(/^[a-f0-9]{64}$/),
+      }),
+    )
+    .mutation(async ({ ctx, input }) =>
+      guestTransaction(ctx.db, async (tx) => {
+        const session = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
+        if (!session) throw new AppError('NOT_FOUND', 'sessionNotFound');
+        if (session.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
+        if (session.userId !== ctx.user.id || ctx.impersonating) throw new AppError('FORBIDDEN');
+        if (session.status !== GuestSplitStatus.CLAIMING) throw new AppError('BAD_REQUEST', 'sessionAlreadyFinalized');
+        const items = parseGuestItems(session.items);
+        const people = session.people as GuestSessionPerson[];
+        const assignments = parseGuestAssignments(session.assignments);
+        const receiptData = parseExtractedData(session.receiptData);
+        if (
+          input.expectedRevision !==
+          guestFinalizationRevision({ items, people, assignments, receiptData, paidByIndex: session.paidByIndex })
+        ) {
+          throw new AppError('CONFLICT', 'receiptFinalizationChanged');
+        }
+        if (receiptData.tax !== 0 || receiptData.tip !== 0 || receiptData.currency !== 'RUB') {
+          throw new AppError('BAD_REQUEST', 'invalidData', { label: 'receipt correction' });
+        }
+        if (items.length + input.quantity > 200) {
+          throw new AppError('BAD_REQUEST', 'tooManyItems', { count: items.length + input.quantity, max: 200 });
+        }
+        const total = items.reduce((sum, item) => sum + item.totalPrice, 0) + input.totalPrice;
+        if (!Number.isSafeInteger(total) || total > MAX_MONEY_CENTS || input.totalPrice < input.quantity) {
+          throw new AppError('BAD_REQUEST', 'invalidData', { label: 'receipt total' });
+        }
+        const base = Math.floor(input.totalPrice / input.quantity);
+        const remainder = input.totalPrice % input.quantity;
+        const added = Array.from({ length: input.quantity }, (_, index) => {
+          const price = base + (index < remainder ? 1 : 0);
+          return { name: input.name, quantity: 1, unitPrice: price, totalPrice: price };
+        });
+        const nextData: Record<string, unknown> = { ...receiptData, subtotal: total, total };
+        delete nextData.partsApprovalHash;
+        await tx.guestSplit.update({
+          where: { id: session.id },
+          data: {
+            items: [...items, ...added] as unknown as Prisma.InputJsonValue,
+            receiptData: nextData as Prisma.InputJsonValue,
+          },
+        });
+        return { success: true, total, firstItemIndex: items.length };
       }),
     ),
 
@@ -3318,7 +3562,10 @@ export const guestRouter = createTRPCRouter({
           receiptData,
           paidByIndex: session.paidByIndex,
         });
-        if (input.expectedRevision !== undefined && input.expectedRevision !== revision) {
+        if (
+          (input.expectedRevision !== undefined || !!receiptData.settlementRevision) &&
+          input.expectedRevision !== revision
+        ) {
           throw new AppError('CONFLICT', 'receiptFinalizationChanged');
         }
 
@@ -3379,7 +3626,10 @@ export const guestRouter = createTRPCRouter({
         // one row per participant. Add only zero-kopeck entries in grouped
         // receipts; the original dish allocations and tips remain intact.
         if (
-          (session.people as GuestSessionPerson[]).some((person) => person.paymentGroupRepresentativeId !== undefined)
+          (session.people as GuestSessionPerson[]).some(
+            (person) => person.paymentGroupRepresentativeId !== undefined,
+          ) ||
+          receiptData.editingPreviousSettlement === true
         ) {
           const included = new Set(summary.map((person) => person.personIndex));
           people.forEach((person, personIndex) => {
@@ -3400,7 +3650,47 @@ export const guestRouter = createTRPCRouter({
         // Some legacy sessions were finalized without ever opening getSession;
         // assign IDs in this SAME transaction so a later read cannot change
         // the amount lock by lazily assigning IDs.
-        const finalizedPeople = assignPersonIds(session.people as GuestSessionPerson[]);
+        let finalizedPeople = assignPersonIds(session.people as GuestSessionPerson[]);
+        if (receiptData.editingPreviousSettlement === true) {
+          const groups = finalizedPaymentGroups(
+            finalizedPeople,
+            session.paidByIndex,
+            summaryWithNames,
+            receiptData.total,
+          );
+          finalizedPeople = finalizedPeople.map((person, index) => {
+            if (index === session.paidByIndex || !person.paymentSettlementHistory?.length) return person;
+            const group = groups?.find((g) => g.representativeId === person.id);
+            const row = summaryWithNames.find((s) => s.personIndex === index);
+            if (groups ? !group : !row) return person;
+            const amount = group?.totalCents ?? row!.total;
+            const tip = group?.tipCents ?? row!.tip;
+            const totals = payerActualReceiptSnapshot(person, amount, tip);
+            const next = { ...person };
+            if (totals.outstandingCents > 0) {
+              const wasVerified = !!next.paymentVerifiedAt;
+              delete next.paymentVerifiedAt;
+              delete next.paymentVerifiedByPersonId;
+              if (
+                wasVerified ||
+                (next.paymentDeclaredAt &&
+                  next.paymentReceivedTransfers?.some(
+                    (t) => !t.cancelledAt && t.confirmedAt >= next.paymentDeclaredAt!,
+                  ))
+              ) {
+                delete next.paymentDeclaredAt;
+                delete next.paymentDeclaredAmountCents;
+              }
+            } else if (totals.receivedCents > 0 && !next.paymentVerifiedAt) {
+              const latest = next.paymentReceivedTransfers?.filter((t) => !t.cancelledAt).at(-1);
+              if (latest) {
+                next.paymentVerifiedAt = latest.confirmedAt;
+                next.paymentVerifiedByPersonId = latest.confirmedByPersonId;
+              }
+            }
+            return next;
+          });
+        }
 
         // 5.20: commit the exact receipt shares, family-payment membership
         // and a separate immutable checksum in the SAME finalization write.
@@ -3431,6 +3721,7 @@ export const guestRouter = createTRPCRouter({
                 knownPartsByItem: receiptData.knownPartsByItem,
               }),
               paymentSettlementLock,
+              ...(receiptData.editingPreviousSettlement === true ? { editingPreviousSettlement: false } : {}),
             } as Prisma.InputJsonValue,
             assignments: assignments as unknown as Prisma.InputJsonValue,
           },
@@ -3445,6 +3736,40 @@ export const guestRouter = createTRPCRouter({
       // Log only once the transaction has committed; the callback may run more than once.
       if (finalizeLog) logger.info('guest.session.finalized');
       return { shareToken };
+    }),
+
+  getMyEditingReceiptReceived: publicProcedure
+    .input(
+      z.strictObject({ token: shareTokenSchema, personId: personIdSchema, personToken: guestSessionSelectorSchema }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (
+        !checkClaimWriteRateLimit(
+          'payment-declaration-read',
+          input.token,
+          guestRateActor(ctx.guest, input.personToken)!,
+        )
+      ) {
+        throw new AppError('TOO_MANY_REQUESTS', 'tooManyRequests');
+      }
+      return guestTransaction(ctx.db, async (tx) => {
+        const split = await tx.guestSplit.findUnique({ where: { shareToken: shareLookupHash(input.token) } });
+        if (!split || split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionNotFound');
+        const actor = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
+        if (actor !== input.personId) throw new AppError('FORBIDDEN', 'invalidPersonToken');
+        const people = split.people as GuestSessionPerson[];
+        const person = people.find((p) => p.id === actor);
+        if (!person || people[split.paidByIndex]?.id === actor) throw new AppError('FORBIDDEN', 'invalidPersonToken');
+        if (
+          split.status !== GuestSplitStatus.CLAIMING ||
+          parseExtractedData(split.receiptData).editingPreviousSettlement !== true
+        ) {
+          throw new AppError('BAD_REQUEST', 'sessionClosedToClaims');
+        }
+        const representative = people.find((p) => p.id === (person.paymentGroupRepresentativeId ?? person.id));
+        if (!representative) throw new AppError('FORBIDDEN', 'invalidPersonToken');
+        return { receivedCents: representative.paymentSettlementHistory?.at(-1)?.receivedCents ?? 0 };
+      });
     }),
 
   // The declaration is NOT a bank transaction and never means the payer has
@@ -3482,6 +3807,7 @@ export const guestRouter = createTRPCRouter({
           split,
           input.personId,
           actorId,
+          true, // A revised zero obligation may be read, not paid or subscribed.
         );
         // 5.14: the payer's verified incoming transfer is independent of whether
         // the sender remembered to declare "I paid" (including family groups).
@@ -3515,7 +3841,7 @@ export const guestRouter = createTRPCRouter({
             : null,
           verifiedAt,
           // 5.22: the actual sender sees only their own incoming bank reconciliation.
-          ...(personIndex === paymentIndex
+          ...(personIndex === paymentIndex || !!parseExtractedData(split.receiptData).settlementRevision
             ? {
                 actualReceipt: payerActualReceiptSnapshot(
                   paymentPerson,
@@ -3753,6 +4079,10 @@ export const guestRouter = createTRPCRouter({
         // One UUID per deliberate participant button press; optional for
         // existing clients with the same strictly verified personal token.
         requestId: z.string().uuid().optional(),
+        expectedRevision: z
+          .string()
+          .regex(/^[a-f0-9]{64}$/)
+          .optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -3775,6 +4105,7 @@ export const guestRouter = createTRPCRouter({
           input.personId,
           actorId,
         );
+        assertCurrentPaymentRevision(split, input.expectedRevision);
         // A group member's personal link can read the group status but can
         // never declare another transfer for the same shared debt.
         if (paymentIndex !== personIndex) throw new AppError('FORBIDDEN', 'notParticipant');
@@ -3829,16 +4160,26 @@ export const guestRouter = createTRPCRouter({
           };
         }
         const timestamp = new Date().toISOString();
+        const revised = !!parseExtractedData(split.receiptData).settlementRevision;
+        const declaredCents = revised
+          ? payerActualReceiptSnapshot(paymentPerson, amountCents, 0).outstandingCents
+          : amountCents;
+        if (declaredCents <= 0) throw new AppError('BAD_REQUEST', 'splitBusy');
         const updated = people.map((entry, index) =>
           index === paymentIndex
-            ? addHistory({ ...entry, paymentDeclaredAt: timestamp, paymentDeclaredAmountCents: amountCents })
+            ? addHistory({
+                ...entry,
+                paymentDeclaredAt: timestamp,
+                paymentDeclaredAmountCents: declaredCents,
+                ...(revised ? { paymentDeclaredAgainstCents: amountCents } : {}),
+              })
             : entry,
         );
         await tx.guestSplit.update({
           where: { id: split.id },
           data: { people: updated as unknown as Prisma.InputJsonValue },
         });
-        return { declaredPaidAt: timestamp, declaredAmountCents: amountCents };
+        return { declaredPaidAt: timestamp, declaredAmountCents: declaredCents };
       });
     }),
 
@@ -3850,6 +4191,10 @@ export const guestRouter = createTRPCRouter({
         token: shareTokenSchema,
         personId: personIdSchema,
         personToken: guestSessionSelectorSchema,
+        expectedRevision: z
+          .string()
+          .regex(/^[a-f0-9]{64}$/)
+          .optional(),
         requestId: z.string().uuid().optional(),
       }),
     )
@@ -3869,6 +4214,7 @@ export const guestRouter = createTRPCRouter({
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
         const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
         const { people, paymentPerson, paymentIndex, personIndex } = requireGuestDebtor(split, input.personId, actorId);
+        assertCurrentPaymentRevision(split, input.expectedRevision);
         if (paymentIndex !== personIndex) throw new AppError('FORBIDDEN', 'notParticipant');
         const previousRequest = paymentPerson.paymentDeclarationActionRequests?.find(
           (entry) => entry.id === input.requestId,
@@ -3971,7 +4317,13 @@ export const guestRouter = createTRPCRouter({
         return {
           payments: paymentGroups
             ? paymentGroups
-                .filter((group) => group.totalCents > 0)
+                .filter(
+                  (group) =>
+                    group.totalCents > 0 ||
+                    people
+                      .find((p) => p.id === group.representativeId)
+                      ?.paymentSettlementHistory?.some((h) => h.receivedCents > 0),
+                )
                 .map((group) => {
                   const representative = people.find((person) => person.id === group.representativeId)!;
                   return {
@@ -3979,7 +4331,22 @@ export const guestRouter = createTRPCRouter({
                     name: representative.name,
                     amount: group.totalCents,
                     ...payerActualReceiptSnapshot(representative, group.totalCents, group.tipCents),
+                    ...(representative.paymentReservedExcess
+                      ? {
+                          reservedExcess: representative.paymentReservedExcess,
+                          reservedExcessCents:
+                            representative.paymentReservedExcess.tipCents +
+                            representative.paymentReservedExcess.refundCents,
+                        }
+                      : {}),
                     declaredPaidAt: representative.paymentDeclaredAt ?? null,
+                    ...(parseExtractedData(split.receiptData).settlementRevision
+                      ? {
+                          declaredAmountCents: representative.paymentDeclaredAt
+                            ? (representative.paymentDeclaredAmountCents ?? null)
+                            : null,
+                        }
+                      : {}),
                     ...(representative.paymentUnmarkedAt ? { unmarkedAt: representative.paymentUnmarkedAt } : {}),
                     verifiedAt: representative.paymentVerifiedAt ?? null,
                     verifiedByPersonId: representative.paymentVerifiedAt
@@ -4012,7 +4379,12 @@ export const guestRouter = createTRPCRouter({
                   };
                 })
             : summary
-                .filter((entry) => entry.personIndex !== split.paidByIndex && entry.total > 0)
+                .filter(
+                  (entry) =>
+                    entry.personIndex !== split.paidByIndex &&
+                    (entry.total > 0 ||
+                      people[entry.personIndex]?.paymentSettlementHistory?.some((h) => h.receivedCents > 0)),
+                )
                 .map((entry) => {
                   const person = people[entry.personIndex]!;
                   return {
@@ -4020,7 +4392,21 @@ export const guestRouter = createTRPCRouter({
                     name: person.name,
                     amount: entry.total,
                     ...payerActualReceiptSnapshot(person, entry.total, entry.tip),
+                    ...(person.paymentReservedExcess
+                      ? {
+                          reservedExcess: person.paymentReservedExcess,
+                          reservedExcessCents:
+                            person.paymentReservedExcess.tipCents + person.paymentReservedExcess.refundCents,
+                        }
+                      : {}),
                     declaredPaidAt: person.paymentDeclaredAt ?? null,
+                    ...(parseExtractedData(split.receiptData).settlementRevision
+                      ? {
+                          declaredAmountCents: person.paymentDeclaredAt
+                            ? (person.paymentDeclaredAmountCents ?? null)
+                            : null,
+                        }
+                      : {}),
                     ...(person.paymentUnmarkedAt ? { unmarkedAt: person.paymentUnmarkedAt } : {}),
                     verifiedAt: person.paymentVerifiedAt ?? null,
                     verifiedByPersonId: person.paymentVerifiedAt ? (person.paymentVerifiedByPersonId ?? null) : null,
@@ -4062,6 +4448,10 @@ export const guestRouter = createTRPCRouter({
         token: shareTokenSchema,
         personId: personIdSchema,
         personToken: guestSessionSelectorSchema,
+        expectedRevision: z
+          .string()
+          .regex(/^[a-f0-9]{64}$/)
+          .optional(),
         debtorId: personIdSchema,
         requestId: z.string().uuid(),
         receivedAmountCents: z.number().int().min(1).max(MAX_MONEY_CENTS),
@@ -4080,11 +4470,18 @@ export const guestRouter = createTRPCRouter({
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
         const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
         const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, actorId);
+        assertCurrentPaymentRevision(split, input.expectedRevision);
         const debtorIndex = people.findIndex((person) => person.id === input.debtorId);
         const validGroup = paymentGroups?.find(
-          (group) => group.representativeId === input.debtorId && group.totalCents > 0,
+          (group) =>
+            group.representativeId === input.debtorId &&
+            (group.totalCents > 0 || !!people[debtorIndex]?.paymentSettlementHistory?.length),
         );
-        const entry = summary.find((row) => row.personIndex === debtorIndex && row.total > 0);
+        const entry = summary.find(
+          (row) =>
+            row.personIndex === debtorIndex &&
+            (row.total > 0 || !!people[debtorIndex]?.paymentSettlementHistory?.length),
+        );
         if (debtorIndex < 0 || debtorIndex === split.paidByIndex || (paymentGroups ? !validGroup : !entry)) {
           throw new AppError('FORBIDDEN', 'invalidPersonToken');
         }
@@ -4129,6 +4526,7 @@ export const guestRouter = createTRPCRouter({
             transfers,
             choice,
             debtor.paymentRefunds ?? [],
+            debtor.paymentReservedExcess,
           );
         } catch {
           throw new AppError('CONFLICT', 'splitBusy');
@@ -4145,22 +4543,37 @@ export const guestRouter = createTRPCRouter({
             ? {
                 id: randomUUID(),
                 payerName: people[split.paidByIndex]!.name,
-                amountCents: expectedCents,
+                amountCents: parseExtractedData(split.receiptData).settlementRevision
+                  ? input.receivedAmountCents
+                  : expectedCents,
                 receiptName: typeof receiptName === 'string' && receiptName.trim() ? receiptName.trim() : 'Чек',
                 confirmedAt: verifiedAt!,
               }
             : null;
-        const updated = people.map((person, index) =>
-          index === debtorIndex
-            ? {
-                ...person,
-                paymentReceivedTransfers: transfers,
-                ...(choice ? { paymentOverpaymentChoice: choice } : {}),
-                ...(verifiedAt ? { paymentVerifiedAt: verifiedAt, paymentVerifiedByPersonId: input.personId } : {}),
-                ...(receiptNotification ? { paymentReceiptNotification: receiptNotification } : {}),
-              }
-            : person,
-        );
+        const updated = people.map((person, index) => {
+          if (index !== debtorIndex) return person;
+          const next = {
+            ...person,
+            paymentReceivedTransfers: transfers,
+            ...(choice ? { paymentOverpaymentChoice: choice } : {}),
+            ...(verifiedAt ? { paymentVerifiedAt: verifiedAt, paymentVerifiedByPersonId: input.personId } : {}),
+            ...(receiptNotification ? { paymentReceiptNotification: receiptNotification } : {}),
+          };
+          if (parseExtractedData(split.receiptData).settlementRevision && next.paymentDeclaredAt && !fullyCovered) {
+            next.paymentProcessedDeclarations = [
+              ...(next.paymentProcessedDeclarations ?? []),
+              {
+                declaredAt: next.paymentDeclaredAt,
+                amountCents: next.paymentDeclaredAmountCents ?? expectedCents,
+                processedAt: confirmedAt,
+                transferId: input.requestId,
+              },
+            ];
+            delete next.paymentDeclaredAt;
+            delete next.paymentDeclaredAmountCents;
+          }
+          return next;
+        });
         await tx.guestSplit.update({
           where: { id: split.id },
           data: { people: updated as unknown as Prisma.InputJsonValue },
@@ -4198,6 +4611,10 @@ export const guestRouter = createTRPCRouter({
         token: shareTokenSchema,
         personId: personIdSchema,
         personToken: guestSessionSelectorSchema,
+        expectedRevision: z
+          .string()
+          .regex(/^[a-f0-9]{64}$/)
+          .optional(),
         debtorId: personIdSchema,
         transferId: z.string().uuid(),
       }),
@@ -4214,11 +4631,18 @@ export const guestRouter = createTRPCRouter({
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
         const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
         const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, actorId);
+        assertCurrentPaymentRevision(split, input.expectedRevision);
         const debtorIndex = people.findIndex((person) => person.id === input.debtorId);
         const validGroup = paymentGroups?.find(
-          (group) => group.representativeId === input.debtorId && group.totalCents > 0,
+          (group) =>
+            group.representativeId === input.debtorId &&
+            (group.totalCents > 0 || !!people[debtorIndex]?.paymentSettlementHistory?.length),
         );
-        const entry = summary.find((row) => row.personIndex === debtorIndex && row.total > 0);
+        const entry = summary.find(
+          (row) =>
+            row.personIndex === debtorIndex &&
+            (row.total > 0 || !!people[debtorIndex]?.paymentSettlementHistory?.length),
+        );
         if (debtorIndex < 0 || debtorIndex === split.paidByIndex || (paymentGroups ? !validGroup : !entry)) {
           throw new AppError('FORBIDDEN', 'invalidPersonToken');
         }
@@ -4251,6 +4675,7 @@ export const guestRouter = createTRPCRouter({
             corrected,
             debtor.paymentOverpaymentChoice ?? null,
             debtor.paymentRefunds ?? [],
+            debtor.paymentReservedExcess,
           );
         } catch {
           // A refund already returned to the sender cannot be erased by
@@ -4333,6 +4758,10 @@ export const guestRouter = createTRPCRouter({
         token: shareTokenSchema,
         personId: personIdSchema,
         personToken: guestSessionSelectorSchema,
+        expectedRevision: z
+          .string()
+          .regex(/^[a-f0-9]{64}$/)
+          .optional(),
         debtorId: personIdSchema,
         transferId: z.string().uuid(),
         requestId: z.string().uuid(),
@@ -4352,9 +4781,18 @@ export const guestRouter = createTRPCRouter({
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
         const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
         const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, actorId);
+        assertCurrentPaymentRevision(split, input.expectedRevision);
         const debtorIndex = people.findIndex((person) => person.id === input.debtorId);
-        const group = paymentGroups?.find((row) => row.representativeId === input.debtorId && row.totalCents > 0);
-        const entry = summary.find((row) => row.personIndex === debtorIndex && row.total > 0);
+        const group = paymentGroups?.find(
+          (row) =>
+            row.representativeId === input.debtorId &&
+            (row.totalCents > 0 || !!people[debtorIndex]?.paymentSettlementHistory?.length),
+        );
+        const entry = summary.find(
+          (row) =>
+            row.personIndex === debtorIndex &&
+            (row.total > 0 || !!people[debtorIndex]?.paymentSettlementHistory?.length),
+        );
         if (debtorIndex < 0 || debtorIndex === split.paidByIndex || (paymentGroups ? !group : !entry)) {
           throw new AppError('FORBIDDEN', 'invalidPersonToken');
         }
@@ -4406,6 +4844,7 @@ export const guestRouter = createTRPCRouter({
             updatedHistory,
             choice,
             debtor.paymentRefunds ?? [],
+            debtor.paymentReservedExcess,
           );
         } catch {
           throw new AppError('CONFLICT', 'splitBusy');
@@ -4507,6 +4946,10 @@ export const guestRouter = createTRPCRouter({
         token: shareTokenSchema,
         personId: personIdSchema,
         personToken: guestSessionSelectorSchema,
+        expectedRevision: z
+          .string()
+          .regex(/^[a-f0-9]{64}$/)
+          .optional(),
         debtorId: personIdSchema,
         requestId: z.string().uuid(),
         choice: z.enum(['tip', 'refund']),
@@ -4524,9 +4967,18 @@ export const guestRouter = createTRPCRouter({
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
         const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
         const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, actorId);
+        assertCurrentPaymentRevision(split, input.expectedRevision);
         const debtorIndex = people.findIndex((person) => person.id === input.debtorId);
-        const group = paymentGroups?.find((row) => row.representativeId === input.debtorId && row.totalCents > 0);
-        const entry = summary.find((row) => row.personIndex === debtorIndex && row.total > 0);
+        const group = paymentGroups?.find(
+          (row) =>
+            row.representativeId === input.debtorId &&
+            (row.totalCents > 0 || !!people[debtorIndex]?.paymentSettlementHistory?.length),
+        );
+        const entry = summary.find(
+          (row) =>
+            row.personIndex === debtorIndex &&
+            (row.total > 0 || !!people[debtorIndex]?.paymentSettlementHistory?.length),
+        );
         if (debtorIndex < 0 || debtorIndex === split.paidByIndex || (paymentGroups ? !group : !entry)) {
           throw new AppError('FORBIDDEN', 'invalidPersonToken');
         }
@@ -4550,11 +5002,16 @@ export const guestRouter = createTRPCRouter({
             debtor.paymentReceivedTransfers ?? [],
             input.choice,
             debtor.paymentRefunds ?? [],
+            debtor.paymentReservedExcess,
           );
         } catch {
           throw new AppError('CONFLICT', 'splitBusy');
         }
-        if (totals.excessCents <= 0) throw new AppError('BAD_REQUEST', 'splitBusy');
+        if (
+          totals.excessCents <=
+          (debtor.paymentReservedExcess?.tipCents ?? 0) + (debtor.paymentReservedExcess?.refundCents ?? 0)
+        )
+          throw new AppError('BAD_REQUEST', 'splitBusy');
         const at = new Date().toISOString();
         const next = people.map((person, index) =>
           index === debtorIndex
@@ -4584,6 +5041,10 @@ export const guestRouter = createTRPCRouter({
         token: shareTokenSchema,
         personId: personIdSchema,
         personToken: guestSessionSelectorSchema,
+        expectedRevision: z
+          .string()
+          .regex(/^[a-f0-9]{64}$/)
+          .optional(),
         debtorId: personIdSchema,
         requestId: z.string().uuid(),
         amountCents: z.number().int().min(1).max(MAX_MONEY_CENTS),
@@ -4601,9 +5062,18 @@ export const guestRouter = createTRPCRouter({
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
         const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
         const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, actorId);
+        assertCurrentPaymentRevision(split, input.expectedRevision);
         const debtorIndex = people.findIndex((person) => person.id === input.debtorId);
-        const group = paymentGroups?.find((row) => row.representativeId === input.debtorId && row.totalCents > 0);
-        const entry = summary.find((row) => row.personIndex === debtorIndex && row.total > 0);
+        const group = paymentGroups?.find(
+          (row) =>
+            row.representativeId === input.debtorId &&
+            (row.totalCents > 0 || !!people[debtorIndex]?.paymentSettlementHistory?.length),
+        );
+        const entry = summary.find(
+          (row) =>
+            row.personIndex === debtorIndex &&
+            (row.total > 0 || !!people[debtorIndex]?.paymentSettlementHistory?.length),
+        );
         if (debtorIndex < 0 || debtorIndex === split.paidByIndex || (paymentGroups ? !group : !entry)) {
           throw new AppError('FORBIDDEN', 'invalidPersonToken');
         }
@@ -4617,11 +5087,7 @@ export const guestRouter = createTRPCRouter({
           return payerActualReceiptSnapshot(debtor, expectedCents, declaredTipCents);
         }
         const current = payerActualReceiptSnapshot(debtor, expectedCents, declaredTipCents);
-        if (
-          debtor.paymentOverpaymentChoice !== 'refund' ||
-          input.amountCents > current.refundDueCents ||
-          current.refundDueCents <= 0
-        ) {
+        if (input.amountCents > current.refundDueCents || current.refundDueCents <= 0) {
           throw new AppError('BAD_REQUEST', 'splitBusy');
         }
         const confirmedAt = new Date().toISOString();
@@ -4638,8 +5104,9 @@ export const guestRouter = createTRPCRouter({
           expectedCents,
           declaredTipCents,
           debtor.paymentReceivedTransfers ?? [],
-          'refund',
+          debtor.paymentOverpaymentChoice ?? null,
           refunds,
+          debtor.paymentReservedExcess,
         );
         const next = people.map((person, index) =>
           index === debtorIndex ? { ...person, paymentRefunds: refunds } : person,
@@ -4661,6 +5128,10 @@ export const guestRouter = createTRPCRouter({
         token: shareTokenSchema,
         personId: personIdSchema,
         personToken: guestSessionSelectorSchema,
+        expectedRevision: z
+          .string()
+          .regex(/^[a-f0-9]{64}$/)
+          .optional(),
         debtorId: personIdSchema,
         // New UI sends one UUID per intentional button press. Older API
         // clients can omit it; private server authorization is unchanged.
@@ -4679,9 +5150,13 @@ export const guestRouter = createTRPCRouter({
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
         const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
         const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, actorId);
+        assertCurrentPaymentRevision(split, input.expectedRevision);
+        if (parseExtractedData(split.receiptData).settlementRevision) throw new AppError('BAD_REQUEST', 'splitBusy');
         const debtorIndex = people.findIndex((person) => person.id === input.debtorId);
         const validGroup = paymentGroups?.find(
-          (group) => group.representativeId === input.debtorId && group.totalCents > 0,
+          (group) =>
+            group.representativeId === input.debtorId &&
+            (group.totalCents > 0 || !!people[debtorIndex]?.paymentSettlementHistory?.length),
         );
         if (
           debtorIndex < 0 ||
@@ -4771,6 +5246,10 @@ export const guestRouter = createTRPCRouter({
         token: shareTokenSchema,
         personId: personIdSchema,
         personToken: guestSessionSelectorSchema,
+        expectedRevision: z
+          .string()
+          .regex(/^[a-f0-9]{64}$/)
+          .optional(),
         debtorId: personIdSchema,
         // New UI sends one UUID per intentional button press. Older API
         // clients can omit it; private server authorization is unchanged.
@@ -4789,9 +5268,12 @@ export const guestRouter = createTRPCRouter({
         if (split.expiresAt < new Date()) throw new AppError('NOT_FOUND', 'sessionExpired');
         const actorId = await guestActorId(tx, ctx.guest, input.token, input.personToken, split.id);
         const { people, summary, paymentGroups } = requireGuestPayerReview(split, input.personId, actorId);
+        assertCurrentPaymentRevision(split, input.expectedRevision);
         const debtorIndex = people.findIndex((person) => person.id === input.debtorId);
         const validGroup = paymentGroups?.find(
-          (group) => group.representativeId === input.debtorId && group.totalCents > 0,
+          (group) =>
+            group.representativeId === input.debtorId &&
+            (group.totalCents > 0 || !!people[debtorIndex]?.paymentSettlementHistory?.length),
         );
         if (
           debtorIndex < 0 ||
@@ -4813,7 +5295,12 @@ export const guestRouter = createTRPCRouter({
           if (!last) throw new AppError('BAD_REQUEST', 'paymentNotDeclared');
           return { cancelledAt: last.cancelledAt, delivery: null };
         }
-        if (debtor.paymentRefunds?.length) {
+        if (
+          debtor.paymentRefunds?.length ||
+          debtor.paymentReservedExcess?.tipCents ||
+          debtor.paymentReservedExcess?.refundCents ||
+          debtor.paymentSettlementHistory?.length
+        ) {
           throw new AppError('CONFLICT', 'splitBusy');
         }
         if (debtor.paymentVerifiedByPersonId !== input.personId) {

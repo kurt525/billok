@@ -147,3 +147,12 @@ describe('Issue #1 5.7: exact private payer receipt summary in kopecks', () => {
     }
   });
 });
+
+it('TASK-BILLOK-026: no double credit of previously classified tips or refunds', () => {
+  const row = { ...anna, amount: 300, receivedCents: 220, appliedToDebtCents: 180 };
+  expect(summarizeGuestPayerPaymentGroups(groupGuestPayerPayments([row], 'payer'))).toMatchObject({
+    total: 300,
+    verified: 180,
+    outstanding: 120,
+  });
+});

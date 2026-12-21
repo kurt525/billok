@@ -125,3 +125,54 @@ describe('5.22: immutable dish debt, separate additional tips and refunds', () =
     expect([group.foodCents, group.declaredTipCents, group.extraTipCents]).toEqual([19000, 1000, 1000]);
   });
 });
+
+describe('TASK-BILLOK-026: settlement after receipt edits', () => {
+  it('credits earlier bank receipts, including partial transfers, against the new debt', () => {
+    expect(reconcileActualReceiptTransfers(180000, 0, [transfer(80000)])).toMatchObject({
+      receivedCents: 80000,
+      outstandingCents: 100000,
+    });
+    expect(reconcileActualReceiptTransfers(180000, 0, [transfer(80000), transfer(100000, 't2')])).toMatchObject({
+      receivedCents: 180000,
+      outstandingCents: 0,
+    });
+  });
+  it('does not spend previously designated tips on newly ordered dishes', () => {
+    expect(
+      reconcileActualReceiptTransfers(180000, 0, [transfer(150000)], null, [], { tipCents: 20000, refundCents: 0 }),
+    ).toMatchObject({
+      receivedCents: 150000,
+      appliedToDebtCents: 130000,
+      outstandingCents: 50000,
+      extraTipCents: 20000,
+      pendingExcessCents: 0,
+    });
+  });
+  it('keeps already returned funds and pending refunds out of the new debt', () => {
+    const refund = {
+      id: 'r1',
+      amountCents: 10000,
+      confirmedAt: '2026-11-18T10:15:00Z',
+      confirmedByPersonId: 'payer-id',
+    };
+    expect(
+      reconcileActualReceiptTransfers(180000, 0, [transfer(150000)], null, [refund], {
+        tipCents: 0,
+        refundCents: 20000,
+      }),
+    ).toMatchObject({
+      outstandingCents: 50000,
+      refundedCents: 10000,
+      refundDueCents: 10000,
+    });
+  });
+  it('exposes new excess after a price decrease without declaring it a tip', () => {
+    expect(
+      reconcileActualReceiptTransfers(100000, 0, [transfer(150000)], null, [], { tipCents: 20000, refundCents: 0 }),
+    ).toMatchObject({
+      outstandingCents: 0,
+      extraTipCents: 20000,
+      pendingExcessCents: 30000,
+    });
+  });
+});

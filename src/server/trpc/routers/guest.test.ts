@@ -84,6 +84,7 @@ type Session = { user: { id: string } } | null;
 const migratedActorProcedures = new Set([
   'getOwnGuestPersonalLink',
   'getMyPaymentDeclaration',
+  'getMyEditingReceiptReceived',
   'getMyGuestPushStatus',
   'subscribeMyGuestPush',
   'unsubscribeMyGuestPush',
@@ -8370,6 +8371,7 @@ describe('Issue 3.15: creator may correct receipt lines without adding outside e
       id: 'split-315',
       userId: 'user-1',
       shareToken: 'share-315',
+      paidByIndex: 0,
       status: 'CLAIMING',
       expiresAt: new Date(Date.now() + 86400000),
       people: [p1, p2],
@@ -8459,6 +8461,183 @@ describe('Issue 3.15: creator may correct receipt lines without adding outside e
       }),
     );
     await expect(api.updateClaimReceiptItem(edit)).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
+  });
+
+  test('TASK-BILLOK-026: append unassigned positions preserving original indices and cents; stale retry cannot duplicate', async () => {
+    const original = record();
+    mockDb.guestSplit.findUnique.mockResolvedValue(original);
+    mockDb.guestSplit.update.mockResolvedValue({});
+    const api = await caller(signedIn);
+    const revision = (await api.getSession({ token: 'share-315' })).finalizationRevision;
+    const input = { token: 'share-315', name: 'Чай', quantity: 2, totalPrice: 301, expectedRevision: revision };
+    expect(await api.addClaimReceiptItem(input)).toEqual({ success: true, total: 601, firstItemIndex: 1 });
+    const data = mockDb.guestSplit.update.mock.calls.at(-1)![0].data;
+    expect(data.items).toEqual([
+      line,
+      { name: 'Чай', quantity: 1, unitPrice: 151, totalPrice: 151 },
+      { name: 'Чай', quantity: 1, unitPrice: 150, totalPrice: 150 },
+    ]);
+    expect(data.assignments).toBeUndefined();
+    expect(data.people).toBeUndefined();
+    expect(data.receiptData).toMatchObject({ subtotal: 601, total: 601, knownPartsByItem: { '0': 10 } });
+    expect(data.receiptData.partsApprovalHash).toBeUndefined();
+    mockDb.guestSplit.findUnique.mockResolvedValue({ ...original, ...data });
+    await expect(api.addClaimReceiptItem(input)).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(mockDb.guestSplit.update).toHaveBeenCalledTimes(1);
+  });
+
+  test('TASK-BILLOK-026: only the creator may append to the active receipt with a valid revision', async () => {
+    mockDb.guestSplit.findUnique.mockResolvedValue(record());
+    const api = await caller(signedIn);
+    const revision = (await api.getSession({ token: 'share-315' })).finalizationRevision;
+    const input = { token: 'share-315', name: 'Чай', quantity: 1, totalPrice: 100, expectedRevision: revision };
+    await expect((await caller()).addClaimReceiptItem(input)).rejects.toMatchObject({ code: 'UNAUTHORIZED' });
+    await expect((await caller({ user: { id: 'user-2' } })).addClaimReceiptItem(input)).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    await expect(api.addClaimReceiptItem({ ...input, quantity: 200 })).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    await expect(api.updateClaimReceiptItem({ ...edit, expectedRevision: '0'.repeat(64) })).rejects.toMatchObject({
+      code: 'CONFLICT',
+    });
+    mockDb.guestSplit.findUnique.mockResolvedValue(record({ status: 'FINALIZED' }));
+    await expect(api.addClaimReceiptItem(input)).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
+  });
+
+  test('TASK-BILLOK-026: reopening preserves actual transfers, classified tips, declarations and links; rejects stale and foreign calls', async () => {
+    const confirmedAt = '2026-11-18T10:00:00.000Z';
+    const transfers = [
+      { id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', amountCents: 220, confirmedAt, confirmedByPersonId: p1.id },
+    ];
+    const original = record({
+      status: 'FINALIZED',
+      assignments: [{ itemIndex: 0, personIndices: [0, 1], partsByPersonId: { [p1.id]: 2, [p2.id]: 3 } }],
+      receiptData: { ...record().receiptData, knownPartsByItem: { '0': 5 } },
+      people: [
+        p1,
+        {
+          ...p2,
+          paymentDeclaredAt: confirmedAt,
+          paymentDeclaredAmountCents: 180,
+          paymentVerifiedAt: confirmedAt,
+          paymentVerifiedByPersonId: p1.id,
+          paymentReceivedTransfers: transfers,
+          paymentOverpaymentChoice: 'tip',
+        },
+      ],
+      summary: [
+        { personIndex: 0, total: 120, tip: 0 },
+        { personIndex: 1, total: 180, tip: 0 },
+      ],
+    });
+    mockDb.guestSplit.findUnique.mockResolvedValue(original);
+    mockDb.guestSplit.update.mockResolvedValue({});
+    const api = await caller(signedIn);
+    const expectedRevision = (await api.getSession({ token: 'share-315' })).finalizationRevision;
+    const input = { token: 'share-315', expectedRevision };
+    await expect((await caller({ user: { id: 'user-2' } })).reopenClaimReceipt(input)).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    await expect(api.reopenClaimReceipt({ ...input, expectedRevision: '0'.repeat(64) })).rejects.toMatchObject({
+      code: 'CONFLICT',
+    });
+    await api.reopenClaimReceipt(input);
+    const patch = mockDb.guestSplit.update.mock.calls.at(-1)![0].data;
+    expect(patch).toMatchObject({
+      status: 'CLAIMING',
+      receiptData: { editingPreviousSettlement: true },
+      people: [
+        p1,
+        {
+          ...p2,
+          paymentReceivedTransfers: transfers,
+          paymentReservedExcess: { tipCents: 40, refundCents: 0 },
+          paymentSettlementHistory: [{ receivedCents: 220, expectedCents: 180, declaredAmountCents: 180 }],
+        },
+      ],
+    });
+    expect(patch.assignments).toBeUndefined();
+    expect(patch.items).toBeUndefined();
+    expect(patch.shareToken).toBeUndefined();
+    expect(patch.paidByIndex).toBeUndefined();
+    mockDb.guestSplit.findUnique.mockResolvedValue({ ...original, ...patch, summary: null });
+    await expect(api.reopenClaimReceipt(input)).rejects.toMatchObject({ code: 'CONFLICT' });
+    let saved = { ...original, ...patch, summary: null };
+    const apply = () => {
+      saved = { ...saved, ...mockDb.guestSplit.update.mock.calls.at(-1)![0].data };
+      mockDb.guestSplit.findUnique.mockResolvedValue(saved);
+    };
+    const newRevision = (await api.getSession({ token: 'share-315' })).finalizationRevision;
+    await api.updateClaimReceiptItem({
+      token: 'share-315',
+      itemIndex: 0,
+      name: 'Салат',
+      quantity: 1,
+      unitPrice: 500,
+      expectedRevision: newRevision,
+    });
+    apply();
+    await api.confirmSessionParts({ token: 'share-315' });
+    apply();
+    const ready = (await api.getSession({ token: 'share-315' })).finalizationRevision;
+    await api.finalizeSession({ token: 'share-315', expectedRevision: ready });
+    apply();
+    expect(saved).toMatchObject({
+      status: 'FINALIZED',
+      receiptData: { editingPreviousSettlement: false },
+      summary: [
+        { personIndex: 0, total: 200 },
+        { personIndex: 1, total: 300 },
+      ],
+    });
+    expect(saved.people[1]).toMatchObject({
+      paymentReceivedTransfers: transfers,
+      paymentReservedExcess: { tipCents: 40, refundCents: 0 },
+    });
+    expect(saved.people[1]).not.toHaveProperty('paymentVerifiedAt');
+    const guest = await caller();
+    const auth = { token: 'share-315', personId: p2.id, personToken: p2.personToken };
+    expect((await guest.getMyPaymentDeclaration(auth)).actualReceipt).toMatchObject({
+      receivedCents: 220,
+      appliedToDebtCents: 180,
+      extraTipCents: 40,
+      outstandingCents: 120,
+    });
+    await expect(guest.markMyPayment({ ...auth, expectedRevision })).rejects.toMatchObject({ code: 'CONFLICT' });
+    const revisionAfter = (await api.getSession({ token: 'share-315' })).finalizationRevision;
+    expect(await guest.markMyPayment({ ...auth, expectedRevision: revisionAfter })).toMatchObject({
+      declaredAmountCents: 120,
+    });
+    apply();
+    expect(await guest.getMyPaymentDeclaration(auth)).toMatchObject({ declaredAmountCents: 120 });
+  });
+
+  test('TASK-BILLOK-026: revised zero obligation is readable by its holder without enabling payment', async () => {
+    const saved = record({
+      status: 'FINALIZED',
+      receiptData: { ...record().receiptData, settlementRevision: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd' },
+      summary: [
+        { personIndex: 0, total: 300, tip: 0 },
+        { personIndex: 1, total: 0, tip: 0 },
+      ],
+      assignments: [{ itemIndex: 0, personIndices: [0] }],
+    });
+    mockDb.guestSplit.findUnique.mockResolvedValue(saved);
+    const api = await caller();
+    const auth = { token: 'share-315', personId: p2.id, personToken: p2.personToken };
+    expect((await api.getMyPaymentDeclaration(auth)).actualReceipt).toMatchObject({
+      receivedCents: 0,
+      outstandingCents: 0,
+      expectedCents: 0,
+    });
+    await expect(api.getMyPaymentDeclaration({ ...auth, personId: p1.id })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    const revision = (await (await caller(signedIn)).getSession({ token: 'share-315' })).finalizationRevision;
+    await expect(api.markMyPayment({ ...auth, expectedRevision: revision })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
     expect(mockDb.guestSplit.update).not.toHaveBeenCalled();
   });
 
