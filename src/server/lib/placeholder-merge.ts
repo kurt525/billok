@@ -1,5 +1,8 @@
 import { AppError } from './app-error';
 import { isAllowedRegistrationEmailDomain } from './registration-email-domain';
+import { lockGroupMembers } from './group-balances';
+import { parseExtractedData } from './json-schemas';
+import { planGroupReceiptIdentityMerge } from '@/lib/group-receipt-identity-merge';
 import type { Prisma, SplitMode } from '@/generated/prisma/client';
 
 type ShareFields = { amount: number; shares: number; percentage: number | null };
@@ -54,10 +57,14 @@ export async function mergePlaceholderIntoUser(
     select: { userId: true },
   });
   if (billokOwner?.userId === placeholderUserId) throw new AppError('FORBIDDEN');
+  await lockGroupMembers(tx, groupId);
   // Hard guard: this reassigns financial history and may delete the user row,
   // so it must never run against a real (non-placeholder) account.
   const [placeholder, target, group] = await Promise.all([
-    tx.user.findUnique({ where: { id: placeholderUserId }, select: { isPlaceholder: true, suspendedAt: true } }),
+    tx.user.findUnique({
+      where: { id: placeholderUserId },
+      select: { isPlaceholder: true, suspendedAt: true, name: true, placeholderName: true },
+    }),
     tx.user.findUnique({
       where: { id: realUserId },
       select: { isPlaceholder: true, suspendedAt: true, emailVerified: true, email: true },
@@ -95,6 +102,65 @@ export async function mergePlaceholderIntoUser(
     throw new AppError('BAD_REQUEST', 'mergeArchivedGroup');
   }
 
+  // The target may already have a pending notification for the same pair.
+  // Never collapse or silently acknowledge either transfer. Require resolution
+  // before merging an ambiguous pair or a pending transfer between identities.
+  const pending = await tx.groupPaymentDeclaration.findMany({
+    where: {
+      groupId,
+      settlementId: null,
+      OR: [{ fromId: { in: [placeholderUserId, realUserId] } }, { toId: { in: [placeholderUserId, realUserId] } }],
+    },
+    select: { fromId: true, toId: true },
+  });
+  const mappedPairs = new Set<string>();
+  for (const payment of pending) {
+    const from = payment.fromId === placeholderUserId ? realUserId : payment.fromId;
+    const to = payment.toId === placeholderUserId ? realUserId : payment.toId;
+    const key = JSON.stringify([from, to]);
+    if (from === to || mappedPairs.has(key)) throw new AppError('PRECONDITION_FAILED', 'mergePendingPayments');
+    mappedPairs.add(key);
+  }
+  // Inspect the entire receipt before changing any financial identity. Merely
+  // moving expense shares is insufficient when the guest is represented by
+  // another participant and has no separate expense share.
+  const receipts = await tx.receipt.findMany({
+    where: { OR: [{ groupId }, { expense: { groupId } }] },
+    include: {
+      items: { orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }], include: { assignments: true } },
+      expense: { include: { shares: true } },
+    },
+  });
+  const plans = [];
+  for (const receipt of receipts) {
+    const data = parseExtractedData(receipt.extractedData);
+    const tips = data.personalTips as Record<string, number> | undefined;
+    if (
+      !receipt.items.some((item) => item.assignments.some((a) => a.userId === placeholderUserId)) &&
+      !data.paymentGroups?.some((g) => g.memberIds.includes(placeholderUserId)) &&
+      !data.participantIds?.includes(placeholderUserId) &&
+      !Object.hasOwn(tips ?? {}, placeholderUserId) &&
+      receipt.paidById !== placeholderUserId &&
+      receipt.expense?.paidById !== placeholderUserId
+    )
+      continue;
+    try {
+      const plan = planGroupReceiptIdentityMerge({
+        data: { ...data, ...(tips !== undefined ? { personalTips: tips } : {}) },
+        creatorId: receipt.uploadedById,
+        payerId: receipt.expense?.paidById ?? receipt.paidById,
+        items: receipt.items,
+        expense: receipt.expense,
+        sourceId: placeholderUserId,
+        targetId: realUserId,
+      });
+      plans.push({ id: receipt.id, data: plan.data });
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      throw new AppError('PRECONDITION_FAILED', 'mergeReceiptConflict');
+    }
+  }
+
   // Removing the membership first locks it: a second merge of the same
   // placeholder waits here, then finds nothing to remove and stops.
   const removed = await tx.groupMember.deleteMany({
@@ -104,16 +170,21 @@ export async function mergePlaceholderIntoUser(
     return false;
   }
 
-  // A payment between the two would become a payment to themselves, which
-  // changes no balance.
-  await tx.settlement.deleteMany({
-    where: {
-      groupId,
-      OR: [
-        { fromId: placeholderUserId, toId: realUserId },
-        { fromId: realUserId, toId: placeholderUserId },
-      ],
-    },
+  for (const plan of plans) {
+    await tx.receipt.update({ where: { id: plan.id }, data: { extractedData: plan.data as Prisma.InputJsonValue } });
+  }
+
+  // Preserve every historical transfer, even a transfer becoming internal
+  // to the merged identity. It has zero effect on the net group balance.
+  // Snapshot the original guest, not their replacement's display name.
+  const originalName = placeholder.name ?? placeholder.placeholderName ?? null;
+  await tx.settlement.updateMany({
+    where: { groupId, fromId: placeholderUserId, originalFromId: null },
+    data: { originalFromId: placeholderUserId, originalFromName: originalName },
+  });
+  await tx.settlement.updateMany({
+    where: { groupId, toId: placeholderUserId, originalToId: null },
+    data: { originalToId: placeholderUserId, originalToName: originalName },
   });
 
   const shares = await tx.expenseShare.findMany({
@@ -155,6 +226,10 @@ export async function mergePlaceholderIntoUser(
         where: { receiptItemId: assignment.receiptItemId, userId: realUserId },
       });
       if (existing) {
+        await tx.receiptItemAssignment.update({
+          where: { id: existing.id },
+          data: { shareOfItem: existing.shareOfItem + assignment.shareOfItem },
+        });
         await tx.receiptItemAssignment.delete({ where: { id: assignment.id } });
       } else {
         await tx.receiptItemAssignment.update({
@@ -185,6 +260,25 @@ export async function mergePlaceholderIntoUser(
     data: { fromId: realUserId },
   });
   await tx.settlement.updateMany({
+    where: { toId: placeholderUserId, groupId },
+    data: { toId: realUserId },
+  });
+
+  await tx.groupPaymentDeclaration.updateMany({
+    where: { groupId, fromId: placeholderUserId, originalFromId: null },
+    data: { originalFromId: placeholderUserId, originalFromName: originalName },
+  });
+  await tx.groupPaymentDeclaration.updateMany({
+    where: { groupId, toId: placeholderUserId, originalToId: null },
+    data: { originalToId: placeholderUserId, originalToName: originalName },
+  });
+  // Confirmed declarations remain attached to the same immutable ledger row;
+  // pending pairs were validated above while holding the same group lock.
+  await tx.groupPaymentDeclaration.updateMany({
+    where: { fromId: placeholderUserId, groupId },
+    data: { fromId: realUserId },
+  });
+  await tx.groupPaymentDeclaration.updateMany({
     where: { toId: placeholderUserId, groupId },
     data: { toId: realUserId },
   });

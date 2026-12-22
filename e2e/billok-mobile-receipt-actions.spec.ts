@@ -450,7 +450,7 @@ test('two registered group members independently save voluntary RUB tips on a mo
   browser,
 }) => {
   test.skip(!groupId, 'Requires disposable RUB group fixture');
-  test.setTimeout(225_000);
+  test.setTimeout(285_000);
 
   await loginWithPasskey(page, 'bob@qa.billok.ru');
   await page.goto('/groups/' + groupId + '/expenses/new', { waitUntil: 'networkidle' });
@@ -540,7 +540,17 @@ test('two registered group members independently save voluntary RUB tips on a mo
     await add.getByRole('button', { name: 'Добавить', exact: true }).click();
     const dessert = item(page, longItemName);
     await expect(dessert).toBeVisible();
-    await dessert.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Alice' }).click();
+    // Alice claims her own part, without any permission to change Bob's part or prices.
+    const aliceDessert = item(alicePage, longItemName);
+    await expect(aliceDessert).toBeVisible({ timeout: 15_000 });
+    await expect(alicePage.getByTestId('add-item-btn')).toHaveCount(0);
+    await expect(aliceDessert.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' })).toBeDisabled();
+    await aliceDessert.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Alice' }).click();
+    await alicePage.getByRole('button', { name: 'Сохранить мои части' }).click();
+    await expect(alicePage).toHaveURL(new RegExp('/groups/' + groupId + '$'), { timeout: 20_000 });
+    // Bob's untouched form observes Alice's saved claim automatically, without
+    // requesting a reload or overwriting her claim when he adds his own.
+    await expect(dessert.getByLabel('Частей: Alice')).toHaveValue('1', { timeout: 15_000 });
     await dessert.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }).click();
     await page.locator('#title').fill(longReceiptTitle);
     // The creator Bob consumed this dish. A 1001-kopeck split 1:1 gives
@@ -623,6 +633,48 @@ test('two registered group members independently save voluntary RUB tips on a mo
       await expect(page).toHaveURL(new RegExp('/groups/' + groupId + '$'));
       await expect(page.locator('a[href="/groups/' + groupId + '/expenses/' + finalized.id + '"]')).toBeVisible();
     }
+
+    // Reopen the same finalized group receipt instead of replacing its expense or its claims.
+    const beforeRevision = await trpcResult(
+      await browserAccountQuery(page, 'receipts.getReceiptItems', { receiptId: newReceiptId }),
+    );
+    const savedItem = beforeRevision.items[0];
+    const expenseUrl = '/groups/' + groupId + '/expenses/' + finalized.id;
+    await page.goto(expenseUrl + '/edit', { waitUntil: 'networkidle' });
+    await expect(page.getByTestId('group-revision-editor')).toBeVisible();
+    for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
+      await page.setViewportSize({ width, height: 600 });
+      await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+      await noDocumentOverflow(page);
+      await touchTarget(page.getByRole('button', { name: 'Добавить позицию' }));
+    }
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.getByTestId('group-revision-existing-0').getByLabel('Стоимость позиции, ₽').fill('12,01');
+    await page.getByRole('button', { name: 'Добавить позицию' }).click();
+    const added = page.getByTestId('group-revision-new-0');
+    await added.getByLabel('Название позиции').fill('Дозаказ — кофе');
+    await added.getByLabel('Стоимость позиции, ₽').fill('3,50');
+    await added.getByLabel('Частей: Bob').fill('1');
+    await expect(page.getByTestId('group-revision-total')).toContainText('17,01');
+    await noDocumentOverflow(page);
+    await page.getByTestId('group-revision-save').click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Сохранить изменения' }).click();
+    await expect(page).toHaveURL(new RegExp('/expenses/' + finalized.id + '$'), { timeout: 20_000 });
+    await expect(page.getByTestId('group-finalized-grand-total')).toContainText('17,01');
+    await expect(page.getByText('Дозаказ — кофе', { exact: true })).toBeVisible();
+    const afterRevision = await trpcResult(
+      await browserAccountQuery(page, 'receipts.getReceiptItems', { receiptId: newReceiptId }),
+    );
+    expect(afterRevision.items).toHaveLength(2);
+    expect(afterRevision.items[0].id).toBe(savedItem.id);
+    expect(afterRevision.items[0].assignments).toEqual(expect.arrayContaining(savedItem.assignments));
+    expect(afterRevision.items[0].assignments).toHaveLength(savedItem.assignments.length);
+    expect(afterRevision.receipt.extractedData.personalTips).toEqual(beforeRevision.receipt.extractedData.personalTips);
+    const afterExpenses = await trpcResult(await browserAccountQuery(page, 'expenses.list', { groupId, limit: 100 }));
+    const revised = afterExpenses.expenses.filter((e: { receiptId?: string }) => e.receiptId === newReceiptId);
+    expect(revised).toHaveLength(1);
+    expect(revised[0].id).toBe(finalized.id);
+    expect(revised[0].amount).toBe(1701);
   } finally {
     await aliceContext.close();
   }

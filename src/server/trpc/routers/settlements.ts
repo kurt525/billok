@@ -2,9 +2,71 @@ import { z } from 'zod';
 import { AppError } from '@/server/lib/app-error';
 import { createTRPCRouter, groupMemberProcedure } from '../init';
 import { MAX_MONEY_CENTS } from '@/lib/money';
-import { loadGroupBalances, lockActiveGroup } from '../../lib/group-balances';
+import {
+  declareGroupPayment,
+  confirmGroupPayment,
+  correctGroupPayment,
+  groupPaymentContact,
+} from '../../lib/group-payment-confirmation';
+import { lockActiveGroup } from '../../lib/group-balances';
 
 export const settlementsRouter = createTRPCRouter({
+  recipientContact: groupMemberProcedure
+    .input(z.strictObject({ groupId: z.string(), toId: z.string() }))
+    .mutation(({ ctx, input }) => {
+      if (ctx.impersonating) throw new AppError('FORBIDDEN');
+      return ctx.db.$transaction((tx) => groupPaymentContact(tx, input, ctx.user.id));
+    }),
+  declarations: groupMemberProcedure.input(z.object({ groupId: z.string() })).query(async ({ ctx, input }) => {
+    if (ctx.impersonating) throw new AppError('FORBIDDEN');
+    return ctx.db.groupPaymentDeclaration.findMany({
+      where: { groupId: input.groupId, OR: [{ fromId: ctx.user.id }, { toId: ctx.user.id }] },
+      include: { settlement: { select: { id: true, amount: true, settledAt: true, confirmationRevision: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+  }),
+  declare: groupMemberProcedure
+    .input(z.strictObject({ groupId: z.string(), toId: z.string(), id: z.string().uuid() }))
+    .mutation(({ ctx, input }) => {
+      if (ctx.impersonating) throw new AppError('FORBIDDEN');
+      return ctx.db.$transaction((tx) => declareGroupPayment(tx, { ...input, fromId: ctx.user.id }, ctx.user.id));
+    }),
+  confirm: groupMemberProcedure
+    .input(
+      z.strictObject({
+        groupId: z.string(),
+        fromId: z.string(),
+        id: z.string().uuid(),
+        amount: z.number().int().positive().max(MAX_MONEY_CENTS),
+        declarationId: z.string().uuid().optional(),
+      }),
+    )
+    .mutation(({ ctx, input }) => {
+      if (ctx.impersonating) throw new AppError('FORBIDDEN');
+      const { declarationId, ...other } = input;
+      return ctx.db.$transaction((tx) =>
+        confirmGroupPayment(
+          tx,
+          { ...other, toId: ctx.user.id, ...(declarationId ? { declarationId } : {}) },
+          ctx.user.id,
+        ),
+      );
+    }),
+  correct: groupMemberProcedure
+    .input(
+      z.strictObject({
+        groupId: z.string(),
+        settlementId: z.string(),
+        expectedRevision: z.number().int().nonnegative(),
+        amount: z.number().int().nonnegative().max(MAX_MONEY_CENTS),
+        reason: z.string().trim().min(1).max(500),
+      }),
+    )
+    .mutation(({ ctx, input }) => {
+      if (ctx.impersonating) throw new AppError('FORBIDDEN');
+      return ctx.db.$transaction((tx) => correctGroupPayment(tx, input, ctx.user.id));
+    }),
+
   list: groupMemberProcedure
     .input(
       z.object({
@@ -52,104 +114,10 @@ export const settlementsRouter = createTRPCRouter({
         note: z.string().max(500).optional(),
       }),
     )
-    .mutation(async ({ ctx, input }) => {
-      const effectiveFromId = input.fromId ?? ctx.user.id;
-
-      // Refuse an archived group before checking participants;
-      // lockActiveGroup in the transaction is the check that holds (#289)
-      const group = await ctx.db.group.findUnique({
-        where: { id: input.groupId },
-        select: { archivedAt: true, currency: true },
-      });
-      if (group?.archivedAt) {
-        throw new AppError('BAD_REQUEST', 'archivedCreateSettlement');
-      }
-      if (group && group.currency.toUpperCase() !== 'RUB') {
-        throw new AppError('BAD_REQUEST', 'rubOnlySettlement');
-      }
-
-      // Cannot settle with yourself
-      if (effectiveFromId === input.toId) {
-        throw new AppError('BAD_REQUEST', 'settleWithYourself');
-      }
-
-      // Security: non-admin members can only create settlements from themselves
-      if (ctx.membership.role === 'MEMBER' && input.fromId && input.fromId !== ctx.user.id) {
-        throw new AppError('FORBIDDEN', 'paymentsFromYourselfOnly');
-      }
-
-      const settlement = await ctx.db.$transaction(async (tx) => {
-        await lockActiveGroup(tx, input.groupId, 'archivedCreateSettlement');
-
-        // Currency must still be RUB after acquiring the group row lock.
-        const lockedGroup = await tx.group.findUnique({
-          where: { id: input.groupId },
-          select: { currency: true },
-        });
-        if (!lockedGroup || lockedGroup.currency.toUpperCase() !== 'RUB') {
-          throw new AppError('BAD_REQUEST', 'rubOnlySettlement');
-        }
-
-        // Validate both fromId and toId are members of the group (after the lock,
-        // so someone leaving meanwhile is either gone or waits for this, #279)
-        const memberCount = await tx.groupMember.count({
-          where: {
-            groupId: input.groupId,
-            userId: { in: [effectiveFromId, input.toId] },
-          },
-        });
-        if (memberCount < 2) {
-          throw new AppError('BAD_REQUEST', 'settlementPartiesNotMembers');
-        }
-
-        // A placeholder removed from the group (#284) is still counted above, so a
-        // balance that comes back to them can be settled. But the payment may only
-        // settle it, not make a new one: they're no longer in the group. Two such
-        // payments at once can each pass (the lock above is shared); what they
-        // overpay can still be settled the same way.
-        const removed = await tx.groupMember.findMany({
-          where: { groupId: input.groupId, userId: { in: [effectiveFromId, input.toId] }, removedAt: { not: null } },
-          select: { userId: true },
-        });
-        if (removed.length > 0) {
-          const balances = await loadGroupBalances(tx, input.groupId);
-          const net = (userId: string) => balances.find((b) => b.userId === userId)?.net ?? 0;
-          // Balances are in the group's currency
-          const paid = input.amount;
-          // A positive net is owed to them: paying them settles it, and they pay what they owe
-          const settles = removed.every(({ userId }) =>
-            userId === input.toId ? paid <= net(userId) : paid <= -net(userId),
-          );
-          if (!settles) {
-            throw new AppError('BAD_REQUEST', 'settlementRemovedMemberOverpaid');
-          }
-        }
-
-        const created = await tx.settlement.create({
-          data: {
-            groupId: input.groupId,
-            fromId: effectiveFromId,
-            toId: input.toId,
-            amount: input.amount,
-            currency: 'RUB',
-            ...(input.note !== undefined ? { note: input.note } : {}),
-          },
-        });
-
-        await tx.activityLog.create({
-          data: {
-            groupId: input.groupId,
-            userId: ctx.user.id,
-            type: 'SETTLEMENT_CREATED',
-            entityId: created.id,
-            metadata: { toId: input.toId, amount: input.amount },
-          },
-        });
-
-        return created;
-      });
-
-      return settlement;
+    .mutation(() => {
+      // Old clients may still call this route, but may never write a payment
+      // on behalf of the recipient. Use declare/confirm instead.
+      throw new AppError('FORBIDDEN', 'groupPaymentRecipientOnly');
     }),
 
   delete: groupMemberProcedure
@@ -170,6 +138,9 @@ export const settlementsRouter = createTRPCRouter({
         throw new AppError('NOT_FOUND');
       }
 
+      if (settlement.recipientConfirmed || settlement.fromId === settlement.toId)
+        throw new AppError('FORBIDDEN', 'groupPaymentCorrectionOnly');
+
       // A member can only record a payment from themselves, so the payer is
       // whoever recorded it unless an owner/admin recorded it for them. The
       // recipient can't delete it: that would let them deny being paid.
@@ -182,7 +153,13 @@ export const settlementsRouter = createTRPCRouter({
         await lockActiveGroup(tx, input.groupId, 'archivedDeletePayment');
         // deleteMany so a payment someone else deleted in the meantime is NOT_FOUND, not a Prisma error
         const { count } = await tx.settlement.deleteMany({
-          where: { id: input.settlementId, groupId: input.groupId },
+          where: {
+            id: input.settlementId,
+            groupId: input.groupId,
+            recipientConfirmed: false,
+            fromId: settlement.fromId,
+            toId: settlement.toId,
+          },
         });
         if (count === 0) {
           throw new AppError('NOT_FOUND');

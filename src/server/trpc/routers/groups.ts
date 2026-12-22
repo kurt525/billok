@@ -1,3 +1,4 @@
+import { parseExtractedData } from '../../lib/json-schemas';
 import { z } from 'zod';
 import type { Prisma } from '@/generated/prisma/client';
 import { AppError } from '@/server/lib/app-error';
@@ -5,6 +6,7 @@ import { createTRPCRouter, protectedProcedure, groupMemberProcedure } from '../i
 import { stripUndefined } from '../../lib/strip-undefined';
 import { loadGroupBalances, lockGroupMembers } from '../../lib/group-balances';
 import { deleteGroupWithData } from '../../lib/group-delete';
+import { issueGroupGuestLink, revokeGroupGuestLink } from '../../lib/group-guest-access';
 import { mergePlaceholderIntoUser } from '../../lib/placeholder-merge';
 import { checkRateLimit } from '../../lib/rate-limit';
 import { normalizeGuestName } from '@/lib/guest-session';
@@ -44,6 +46,19 @@ async function findNameHolder(tx: Prisma.TransactionClient, groupId: string, nam
 }
 
 export const groupsRouter = createTRPCRouter({
+  issueGuestLink: groupMemberProcedure
+    .input(z.strictObject({ groupId: z.string(), userId: z.string() }))
+    .mutation(({ ctx, input }) => {
+      if (ctx.impersonating) throw new AppError('FORBIDDEN');
+      return ctx.db.$transaction((tx) => issueGroupGuestLink(tx, input, ctx.user.id));
+    }),
+  revokeGuestLink: groupMemberProcedure
+    .input(z.strictObject({ groupId: z.string(), userId: z.string() }))
+    .mutation(({ ctx, input }) => {
+      if (ctx.impersonating) throw new AppError('FORBIDDEN');
+      return ctx.db.$transaction((tx) => revokeGroupGuestLink(tx, input, ctx.user.id));
+    }),
+
   list: protectedProcedure.query(async ({ ctx }) => {
     const groups = await ctx.db.group.findMany({
       where: {
@@ -238,6 +253,8 @@ export const groupsRouter = createTRPCRouter({
           unsettled.some((b) => !memberIds.has(b.userId)) ? 'archiveFormerMemberUnsettled' : 'archiveUnsettled',
         );
       }
+      if (await tx.groupPaymentDeclaration.count({ where: { groupId: input.groupId, settlementId: null } }))
+        throw new AppError('PRECONDITION_FAILED', 'groupPaymentPending');
       await tx.activityLog.create({
         data: {
           groupId: input.groupId,
@@ -518,6 +535,48 @@ export const groupsRouter = createTRPCRouter({
           }
         }
 
+        // A saved payment group must be explicitly reorganized by its author
+        // before a member leaves. Finalized receipts retain even those diners
+        // who have no separate share in the group ledger.
+        if (
+          await tx.groupPaymentDeclaration.count({
+            where: {
+              groupId: input.groupId,
+              settlementId: null,
+              OR: [{ fromId: input.userId }, { toId: input.userId }],
+            },
+          })
+        )
+          throw new AppError('PRECONDITION_FAILED', 'groupPaymentPending');
+        const receipts = await tx.receipt.findMany({
+          where: { OR: [{ groupId: input.groupId }, { expense: { groupId: input.groupId } }] },
+          select: {
+            id: true,
+            extractedData: true,
+            expense: { select: { id: true } },
+            items: { select: { assignments: { where: { userId: input.userId }, select: { id: true } } } },
+          },
+        });
+        let receiptHistory = false;
+        for (const receipt of receipts) {
+          const data = parseExtractedData(receipt.extractedData);
+          const grouped = data.paymentGroups?.some((g) => g.memberIds.includes(input.userId));
+          if (!receipt.expense && data.participantIds?.includes(input.userId)) {
+            await tx.receipt.update({
+              where: { id: receipt.id },
+              data: {
+                extractedData: {
+                  ...data,
+                  participantIds: data.participantIds.filter((id) => id !== input.userId),
+                } as Prisma.InputJsonValue,
+              },
+            });
+          }
+          if (grouped && !receipt.expense) throw new AppError('PRECONDITION_FAILED', 'leaveReceiptPaymentGroup');
+          if (receipt.expense && (grouped || receipt.items.some((item) => item.assignments.length)))
+            receiptHistory = true;
+        }
+
         if (targetUser?.isPlaceholder) {
           // A corrupted/forged isPlaceholder flag must never allow any group
           // administrator to delete the ONE BillOK owner via removeMember.
@@ -537,7 +596,7 @@ export const groupsRouter = createTRPCRouter({
             tx.expense.count({ where: { OR: [{ paidById: input.userId }, { addedById: input.userId }] } }),
             tx.settlement.count({ where: { OR: [{ fromId: input.userId }, { toId: input.userId }] } }),
           ]);
-          const inHistory = shares + expenses + settlements > 0;
+          const inHistory = receiptHistory || shares + expenses + settlements > 0;
           if (inHistory) {
             const balance = (await loadGroupBalances(tx, input.groupId)).find((b) => b.userId === input.userId);
             if (balance && balance.net !== 0) {
@@ -548,6 +607,9 @@ export const groupsRouter = createTRPCRouter({
             }
           }
 
+          // A removed guest must never regain their old link on later restoration.
+          // Cascades also invalidate all browser selectors, without touching the ledger.
+          await tx.groupGuestLink.deleteMany({ where: { membershipId: targetMember.id } });
           if (inHistory) {
             // A receipt saved for later can't become an expense with them in it. The
             // ones already made into expenses keep who had which item, which a merge

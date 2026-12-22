@@ -1,9 +1,12 @@
+import { groupReceiptPaymentGroupsSchema } from '@/lib/group-receipt-payment-groups';
 import { z } from 'zod';
 import { AppError } from './app-error';
 import { MAX_MONEY_CENTS } from '@/lib/money';
 
 export const extractedDataSchema = z
   .object({
+    paymentGroups: groupReceiptPaymentGroupsSchema.optional(),
+    participantIds: z.array(z.string().min(1).max(64)).max(500).optional(),
     merchantName: z.string().optional(),
     date: z.string().optional(),
     subtotal: z.number().int().min(0).default(0),

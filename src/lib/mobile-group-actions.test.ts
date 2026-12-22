@@ -73,7 +73,13 @@ describe('BillOK receipt-bound payments (mobile presentation only)', () => {
     expect(page).not.toContain('<SettleDialog');
     expect(page).not.toContain('group-debt-settlement-button');
     expect(page).not.toContain('group-settle-all-button');
-    expect(page).toContain('data-testid="group-debt-row"');
+    const mutual = source('src/components/groups/group-settlements.tsx');
+    expect(page).toContain('<GroupSettlements');
+    expect(mutual).toContain('data-testid="group-debt-row"');
+    expect(mutual).not.toContain('settlements.create.useMutation');
+    expect(mutual).toContain('settlements.declare.useMutation');
+    expect(mutual).toContain('settlements.confirm.useMutation');
+    expect(mutual).toContain('settlements.recipientContact.useMutation');
   });
 
   it('uses the calculated receipt debt rather than an editable transfer amount', () => {

@@ -459,3 +459,54 @@ describe('RUB-only expense editing API', () => {
     expect(mockDb.activityLog.create).toHaveBeenCalledOnce();
   });
 });
+
+describe('TASK-BILLOK-027: preserve financial consistency of itemized receipts', () => {
+  beforeEach(() => {
+    mockDb.group.findUnique.mockResolvedValue({ archivedAt: null, currency: 'RUB' });
+    mockDb.expense.findUnique.mockResolvedValue({
+      id: 'e1',
+      groupId: 'g1',
+      paidById: 'u1',
+      addedById: 'u1',
+      amount: 1000,
+      currency: 'RUB',
+      receiptId: 'r1',
+      splitMode: 'ITEM',
+    });
+    mockDb.$queryRaw.mockImplementation(async (strings: string[]) =>
+      strings.join('?').includes('FROM "Expense"')
+        ? [{ paidById: 'u1', currency: 'RUB', receiptId: 'r1', splitMode: 'ITEM' }]
+        : [{ archivedAt: null }],
+    );
+    mockDb.$transaction.mockImplementation(async (fn: (tx: typeof mockDb) => unknown) => fn(mockDb));
+  });
+  test('refuses generic financial edits of a linked itemized receipt', async () => {
+    const api = await caller();
+    for (const change of [
+      { amount: 2000, shares: [{ userId: 'u1', amount: 2000 }] },
+      { splitMode: 'EQUAL' as const },
+      { paidById: 'u2' },
+    ]) {
+      await expect(api.update({ groupId: 'g1', expenseId: 'e1', ...change })).rejects.toMatchObject({
+        code: 'BAD_REQUEST',
+        message: ruErrors.receiptAlreadyHasExpense,
+      });
+    }
+    expect(mockDb.expense.update).not.toHaveBeenCalled();
+    expect(mockDb.expenseShare.deleteMany).not.toHaveBeenCalled();
+  });
+  test('refuses attaching arbitrary receipts directly to a generic expense', async () => {
+    await expect(
+      (await caller()).create({
+        groupId: 'g1',
+        title: 'Receipt',
+        receiptId: 'foreign',
+        amount: 1000,
+        paidById: 'u1',
+        splitMode: 'ITEM',
+        shares: [{ userId: 'u1', amount: 1000 }],
+      }),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST', message: ruErrors.receiptNotReady });
+    expect(mockDb.expense.create).not.toHaveBeenCalled();
+  });
+});

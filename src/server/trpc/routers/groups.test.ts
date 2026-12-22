@@ -39,8 +39,10 @@ const mockDb = {
     create: vi.fn(),
     delete: vi.fn(),
   },
+  groupGuestLink: { deleteMany: vi.fn() },
+  groupPaymentDeclaration: { count: vi.fn(), findMany: vi.fn(), updateMany: vi.fn() },
   settlement: { count: vi.fn(), findMany: vi.fn(), updateMany: vi.fn(), deleteMany: vi.fn() },
-  receipt: { updateMany: vi.fn(), findMany: vi.fn(), deleteMany: vi.fn() },
+  receipt: { update: vi.fn(), updateMany: vi.fn(), findMany: vi.fn(), deleteMany: vi.fn() },
   guestSplit: { findMany: vi.fn() },
   receiptItem: { findMany: vi.fn() },
   receiptItemAssignment: {
@@ -76,6 +78,9 @@ beforeEach(() => {
   // The merge locks the target's membership row; it's there unless a test says otherwise
   mockDb.$queryRaw.mockResolvedValue([{ id: 'gm-target' }]);
   mockDb.groupMember.findMany.mockResolvedValue([]);
+  mockDb.receipt.findMany.mockResolvedValue([]);
+  mockDb.groupPaymentDeclaration.count.mockResolvedValue(0);
+  mockDb.groupPaymentDeclaration.findMany.mockResolvedValue([]);
 });
 
 type Membership = { id: string; role: 'OWNER' | 'ADMIN' | 'MEMBER'; userId: string; groupId: string };
@@ -657,7 +662,9 @@ describe('invites', () => {
     await expect(api.joinByInvite({ token: 't1' })).rejects.toMatchObject({ code: 'BAD_REQUEST' });
     expect(mockDb.expense.updateMany).not.toHaveBeenCalled();
     // A share lock, so a removal waits for the merge instead of slipping in after the check
-    const [sql, ...values] = mockDb.$queryRaw.mock.calls[0]! as [TemplateStringsArray, ...unknown[]];
+    const [sql, ...values] = mockDb.$queryRaw.mock.calls.find(([strings]) =>
+      (strings as string[]).join('?').includes('FROM "GroupMember"'),
+    )! as [TemplateStringsArray, ...unknown[]];
     expect(sql.join('?')).toMatch(
       /FROM "GroupMember" WHERE "userId" = \? AND "groupId" = \? AND "removedAt" IS NULL FOR SHARE/,
     );
@@ -900,6 +907,35 @@ describe('removing a placeholder', () => {
     setUp({ shares: 1, target: member('p1', 'MEMBER', { removedAt: new Date() }) });
     const api = await caller();
     await expect(api.removeMember({ groupId: 'g1', userId: 'p1' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expectNothingChanged();
+  });
+
+  test('keeps a finalized diner whose responsibility belongs to another member', async () => {
+    setUp();
+    mockDb.receipt.findMany.mockResolvedValue([
+      {
+        extractedData: { currency: 'RUB', paymentGroups: [{ representativeId: 'owner', memberIds: ['owner', 'p1'] }] },
+        expense: { id: 'e1' },
+        items: [{ assignments: [{ id: 'a1' }] }],
+      },
+    ]);
+    await expect((await caller()).removeMember({ groupId: 'g1', userId: 'p1' })).resolves.toEqual({ success: true });
+    expect(mockDb.user.delete).not.toHaveBeenCalled();
+    expect(mockDb.groupMember.updateMany).toHaveBeenCalled();
+  });
+
+  test('refuses removal from a saved calculation group until the author changes it', async () => {
+    setUp();
+    mockDb.receipt.findMany.mockResolvedValue([
+      {
+        extractedData: { currency: 'RUB', paymentGroups: [{ representativeId: 'owner', memberIds: ['owner', 'p1'] }] },
+        expense: null,
+        items: [],
+      },
+    ]);
+    await expect((await caller()).removeMember({ groupId: 'g1', userId: 'p1' })).rejects.toMatchObject({
+      code: 'PRECONDITION_FAILED',
+    });
     expectNothingChanged();
   });
 
@@ -1331,7 +1367,7 @@ describe('deleting a group', () => {
 describe('merging a placeholder into a member', () => {
   const users: Record<
     string,
-    { suspendedAt: Date | null; isPlaceholder: boolean; emailVerified: Date | null; email: string }
+    { suspendedAt: Date | null; isPlaceholder: boolean; emailVerified: Date | null; email: string; name?: string }
   > = {
     owner: {
       suspendedAt: null,
@@ -1340,7 +1376,7 @@ describe('merging a placeholder into a member', () => {
       email: 'owner@qa.billok.ru',
     },
     bob: { suspendedAt: null, isPlaceholder: false, emailVerified: new Date('2026-11-01'), email: 'bob@qa.billok.ru' },
-    p1: { suspendedAt: null, isPlaceholder: true, emailVerified: null, email: 'p1@qa.billok.ru' },
+    p1: { suspendedAt: null, isPlaceholder: true, emailVerified: null, email: 'p1@qa.billok.ru', name: 'Гость' },
     p2: { suspendedAt: null, isPlaceholder: true, emailVerified: null, email: 'p2@qa.billok.ru' },
   };
   // admin.deleteUser turns an account into a suspended placeholder that keeps its history in other groups
@@ -1405,7 +1441,7 @@ describe('merging a placeholder into a member', () => {
   });
 
   test('6.13.2: a known UUID outside the current check cannot receive guest debt', async () => {
-    mockDb.$queryRaw.mockResolvedValueOnce([]);
+    mockDb.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
     const api = await caller('owner');
     await expect(
       api.mergePlaceholder({
@@ -1414,7 +1450,7 @@ describe('merging a placeholder into a member', () => {
         realUserId: 'bob',
       }),
     ).rejects.toMatchObject({ code: 'BAD_REQUEST', message: ruErrors.mergeTargetNotMember });
-    expect(mockDb.$queryRaw).toHaveBeenCalledOnce();
+    expect(mockDb.$queryRaw).toHaveBeenCalledTimes(2);
     expect(mockDb.groupMember.deleteMany).not.toHaveBeenCalled();
     expectNothingMoved();
   });
@@ -1424,7 +1460,7 @@ describe('merging a placeholder into a member', () => {
     const code = readFileSync('src/server/lib/placeholder-merge.ts', 'utf8');
     expect(code).toContain('AND "removedAt" IS NULL FOR SHARE');
     const api = await caller('owner');
-    mockDb.$queryRaw.mockResolvedValueOnce([]);
+    mockDb.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
     await expect(
       api.mergePlaceholder({
         groupId: 'g1',
@@ -1580,26 +1616,51 @@ describe('merging a placeholder into a member', () => {
     expect(mockDb.expense.update).toHaveBeenCalledWith({ where: { id: 'e1' }, data: { splitMode: 'EXACT' } });
   });
 
-  test('drops payments between the placeholder and the member, which would become payments to themselves', async () => {
+  test('preserves payments including internal transfers, original guest identity and linked declarations', async () => {
     const api = await caller();
     await api.mergePlaceholder({ groupId: 'g1', placeholderUserId: 'p1', realUserId: 'bob' });
-    expect(mockDb.settlement.deleteMany).toHaveBeenCalledWith({
-      where: {
-        groupId: 'g1',
-        OR: [
-          { fromId: 'p1', toId: 'bob' },
-          { fromId: 'bob', toId: 'p1' },
-        ],
-      },
+    expect(mockDb.settlement.deleteMany).not.toHaveBeenCalled();
+    expect(mockDb.settlement.updateMany).toHaveBeenCalledWith({
+      where: { groupId: 'g1', fromId: 'p1', originalFromId: null },
+      data: { originalFromId: 'p1', originalFromName: 'Гость' },
     });
-    // Before the placeholder's other payments move over
-    expect(mockDb.settlement.deleteMany.mock.invocationCallOrder[0]).toBeLessThan(
-      mockDb.settlement.updateMany.mock.invocationCallOrder[0]!,
-    );
     expect(mockDb.settlement.updateMany).toHaveBeenCalledWith({
       where: { fromId: 'p1', groupId: 'g1' },
       data: { fromId: 'bob' },
     });
+    expect(mockDb.groupPaymentDeclaration.updateMany).toHaveBeenCalledWith({
+      where: { fromId: 'p1', groupId: 'g1' },
+      data: { fromId: 'bob' },
+    });
+    expect(mockDb.groupPaymentDeclaration.updateMany).toHaveBeenCalledWith({
+      where: { toId: 'p1', groupId: 'g1' },
+      data: { toId: 'bob' },
+    });
+  });
+
+  test('moves a pending payment when no pair conflict exists', async () => {
+    mockDb.groupPaymentDeclaration.findMany.mockResolvedValue([{ fromId: 'p1', toId: 'alice' }]);
+    const api = await caller();
+    await api.mergePlaceholder({ groupId: 'g1', placeholderUserId: 'p1', realUserId: 'bob' });
+    expect(mockDb.groupPaymentDeclaration.updateMany).toHaveBeenCalledTimes(4);
+  });
+
+  test('rejects a merge with an ambiguous or internal pending payment without touching the ledger', async () => {
+    const api = await caller();
+    for (const pending of [
+      [
+        { fromId: 'p1', toId: 'alice' },
+        { fromId: 'bob', toId: 'alice' },
+      ],
+      [{ fromId: 'p1', toId: 'bob' }],
+    ]) {
+      mockDb.groupPaymentDeclaration.findMany.mockResolvedValue(pending);
+      await expect(
+        api.mergePlaceholder({ groupId: 'g1', placeholderUserId: 'p1', realUserId: 'bob' }),
+      ).rejects.toMatchObject({ code: 'PRECONDITION_FAILED', message: ruErrors.mergePendingPayments });
+      expectNothingMoved();
+      expect(mockDb.groupPaymentDeclaration.updateMany).not.toHaveBeenCalled();
+    }
   });
 });
 

@@ -315,6 +315,8 @@ model User {
   expenseShares   ExpenseShare[]
   settlementsPaid Settlement[]       @relation("SettledBy")
   settlementsFor  Settlement[]       @relation("SettledFor")
+  groupPaymentDeclarationsSent GroupPaymentDeclaration[] @relation("GroupPaymentSender")
+  groupPaymentDeclarationsReceived GroupPaymentDeclaration[] @relation("GroupPaymentRecipient")
   activityLogs    ActivityLog[]
   adminAuditLogs  AdminAuditLog[] @relation("AdminAuditLogs")
   systemInvitesUsed SystemInvite[] @relation("SystemInviteUsedBy")
@@ -338,6 +340,7 @@ model Group {
   members      GroupMember[]
   expenses     Expense[]
   settlements  Settlement[]
+  paymentDeclarations GroupPaymentDeclaration[]
   invites      GroupInvite[]
   activityLogs ActivityLog[]
   receipts     Receipt[]
@@ -362,9 +365,35 @@ model GroupMember {
   // settled with them. Only a placeholder's membership is ever marked; a real
   // user who leaves loses the row.
   removedAt DateTime?
+  guestLink GroupGuestLink?
 
   @@unique([userId, groupId])
   @@index([groupId])
+}
+
+// Permanent group guest access is independent of account authentication and
+// receipt-specific GuestSplit sessions. Deleting the link revokes every device.
+model GroupGuestLink {
+  id String @id @default(uuid()) @db.Uuid
+  membershipId String @unique
+  secretDigest String @unique @db.VarChar(64)
+  secretSealed String
+  createdAt DateTime @default(now())
+  membership GroupMember @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  sessions GroupGuestBrowserSession[]
+}
+
+model GroupGuestBrowserSession {
+  id String @id @default(uuid()) @db.Uuid
+  linkId String @db.Uuid
+  keyThumbprint String @db.VarChar(64)
+  keyX String @db.VarChar(43)
+  keyY String @db.VarChar(43)
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+  link GroupGuestLink @relation(fields: [linkId], references: [id], onDelete: Cascade)
+  @@unique([linkId, keyThumbprint])
+  @@index([expiresAt])
 }
 
 model GroupInvite {
@@ -512,6 +541,14 @@ model Settlement {
   amount   Int     // total in kopecks (RUB)
   currency String  @default("RUB")
   note     String?
+  recipientConfirmed Boolean @default(false)
+  confirmationRevision Int @default(0)
+  // Preserve the actual historical guest when a financial identity is merged.
+  originalFromId String?
+  originalFromName String?
+  originalToId String?
+  originalToName String?
+  declaration GroupPaymentDeclaration?
 
   group Group @relation(fields: [groupId], references: [id], onDelete: Cascade)
   from  User  @relation("SettledBy", fields: [fromId], references: [id])
@@ -523,6 +560,27 @@ model Settlement {
   @@index([groupId, settledAt(sort: Desc)])
   @@index([fromId])
   @@index([toId])
+}
+
+// A declaration is a notification, NOT a financial ledger entry.
+model GroupPaymentDeclaration {
+  id String @id @db.Uuid
+  groupId String
+  fromId String
+  toId String
+  createdAt DateTime @default(now())
+  settlementId String? @unique
+  originalFromId String?
+  originalFromName String?
+  originalToId String?
+  originalToName String?
+  group Group @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  from User @relation("GroupPaymentSender", fields: [fromId], references: [id])
+  to User @relation("GroupPaymentRecipient", fields: [toId], references: [id])
+  settlement Settlement? @relation(fields: [settlementId], references: [id], onDelete: NoAction)
+
+  @@index([groupId, fromId, toId])
+  @@index([groupId, toId, settlementId])
 }
 
 // ─── ACTIVITY LOG ──────────────────────────────────────────
@@ -553,6 +611,7 @@ enum ActivityType {
   EXPENSE_DELETED
   SETTLEMENT_CREATED
   SETTLEMENT_DELETED
+  SETTLEMENT_CORRECTED
   MEMBER_JOINED
   MEMBER_LEFT
   GROUP_UPDATED

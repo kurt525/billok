@@ -25,6 +25,7 @@ const enrollmentPaths = new Set([
   '/api/webauthn/authentication/finish',
   '/api/auth/callback/passkey',
   '/api/guest/session/exchange',
+  '/api/guest/group/exchange',
   ...guestJoinPaths,
 ]);
 const deny = () => new AppError('FORBIDDEN');

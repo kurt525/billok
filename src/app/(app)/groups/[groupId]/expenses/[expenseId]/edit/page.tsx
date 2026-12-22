@@ -21,6 +21,7 @@ import { SharesSplit } from '@/components/expenses/shares-split';
 import { ArchivedGroupNotice } from '@/components/groups/archived-group-notice';
 import { splitEditorSeed, type EditableSplitMode as SplitMode } from '@/lib/split-editor-seed';
 import { localizedTrpcError } from '@/lib/localized-trpc-error';
+import { GroupReceiptRevisionEditor } from '@/components/receipts/group-receipt-revision-editor';
 
 type RouterOutputs = inferRouterOutputs<AppRouter>;
 type ExpenseData = RouterOutputs['expenses']['get'];
@@ -60,6 +61,26 @@ export default function EditExpensePage({ params }: { params: Promise<{ groupId:
     );
   }
   if (group.data.archivedAt) return <ArchivedGroupNotice groupId={groupId} />;
+  if (expense.data.receiptId && expense.data.splitMode === 'ITEM') {
+    const toMemberInfo = (m: GroupData['members'][number]) => ({
+      id: m.user.id,
+      name: m.user.placeholderName ?? m.user.name ?? m.user.email ?? t('detail.unknown'),
+    });
+    const members = group.data.members.map(toMemberInfo);
+    const names = Object.fromEntries(
+      [...members, ...group.data.removedMembers.map(toMemberInfo)].map((m) => [m.id, m.name]),
+    );
+    return (
+      <GroupReceiptRevisionEditor
+        groupId={groupId}
+        expenseId={expenseId}
+        receiptId={expense.data.receiptId}
+        members={members}
+        names={names}
+        title={expense.data.title}
+      />
+    );
+  }
 
   return <EditExpenseForm groupId={groupId} expenseId={expenseId} expense={expense.data} group={group.data} />;
 }

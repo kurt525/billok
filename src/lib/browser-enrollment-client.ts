@@ -18,6 +18,7 @@ const enrollmentPaths = new Set([
   '/api/webauthn/authentication/finish',
   '/api/auth/callback/passkey',
   '/api/guest/session/exchange',
+  '/api/guest/group/exchange',
 ]);
 
 const deny = () => new Error('BROWSER_KEY_UNAVAILABLE');
@@ -287,4 +288,36 @@ export async function resumeGuestBrowserSession(token: string, sessionId: string
   });
   if (!response.ok) throw deny();
   return checkedGuestIdentity(await response.json());
+}
+
+// Group guests have independent selectors; receipt guest and account sessions
+// are never accepted as authorization for this endpoint.
+export async function exchangeGroupGuestBrowserLink(linkId: string, secret: string) {
+  const result = await postBrowserEnrollmentJson<{ sessionId: string }>('/api/guest/group/exchange', {
+    linkId,
+    secret,
+  });
+  if (!BROWSER_PROOF_UUID.test(result.sessionId)) throw deny();
+  return result.sessionId;
+}
+export async function groupGuestRequest<T>(sessionId: string, payload: unknown): Promise<T> {
+  if (!BROWSER_PROOF_UUID.test(sessionId)) throw deny();
+  const path = '/api/guest/group/action';
+  const body = JSON.stringify(payload);
+  const signed = await signedHeaders(path, body, 'POST', { kind: 'GUEST', id: sessionId });
+  const result = await fetch(path, {
+    method: 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    redirect: 'error',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Billok-Group-Guest-Session': sessionId,
+      'X-Billok-Group-Guest-Proof': signed['X-Billok-Browser-Proof']!,
+    },
+    body,
+  });
+  const data = await result.json();
+  if (!result.ok) throw new GuestLinkRequestError(result.status);
+  return data as T;
 }

@@ -110,6 +110,8 @@ export const expensesRouter = createTRPCRouter({
         throw new AppError('BAD_REQUEST', 'rubOnlyGroup');
       }
 
+      if (input.receiptId !== undefined) throw new AppError('BAD_REQUEST', 'receiptNotReady');
+
       // Validate shares sum equals total in kopecks.
       const sharesSum = input.shares.reduce((sum, s) => sum + s.amount, 0);
       if (sharesSum !== input.amount) {
@@ -264,10 +266,24 @@ export const expensesRouter = createTRPCRouter({
         // someone else, but isn't put in a part they didn't have (#284). Who has
         // which part is read under the expense's row lock, so two edits at once
         // can't each check against what the other is replacing.
-        const [stored] = await tx.$queryRaw<{ paidById: string; currency: string }[]>`
-          SELECT "paidById", "currency" FROM "Expense" WHERE "id" = ${expenseId} FOR NO KEY UPDATE`;
+        const [stored] = await tx.$queryRaw<
+          { paidById: string; currency: string; receiptId: string | null; splitMode: SplitMode }[]
+        >`
+          SELECT "paidById", "currency", "receiptId", "splitMode" FROM "Expense" WHERE "id" = ${expenseId} FOR NO KEY UPDATE`;
         if (!stored || stored.currency?.toUpperCase() !== 'RUB') {
           throw new AppError('BAD_REQUEST', 'rubOnlyExpense');
+        }
+        // A linked itemized receipt and its expense have a single financial revision.
+        // Do not let the generic editor overwrite its amount or portions independently.
+        if (
+          stored.receiptId &&
+          stored.splitMode === SplitMode.ITEM &&
+          (shares !== undefined ||
+            data.amount !== undefined ||
+            data.paidById !== undefined ||
+            data.splitMode !== undefined)
+        ) {
+          throw new AppError('BAD_REQUEST', 'receiptAlreadyHasExpense');
         }
         const storedShareIds = (await tx.expenseShare.findMany({ where: { expenseId }, select: { userId: true } })).map(
           (s) => s.userId,

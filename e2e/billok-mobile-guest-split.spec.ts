@@ -5645,11 +5645,18 @@ test('Issue 3.22: registered groups retain exact debts, payments and history', a
       (await trpcResult(await trpcQuery(bob, 'balances.getSimplifiedDebts', { groupId }))).debts;
     expect(await debts()).toEqual([{ from: bobId, to: aliceId, amount: 600 }]);
 
-    const payment = await trpcMutation(bob, 'settlements.create', {
+    const declarationId = randomUUID();
+    const declared = await trpcMutation(bob, 'settlements.declare', { groupId, toId: aliceId, id: declarationId });
+    expect(declared.ok(), await declared.text()).toBe(true);
+    expect(await debts()).toEqual([{ from: bobId, to: aliceId, amount: 600 }]);
+    const bypass = await trpcMutation(bob, 'settlements.create', { groupId, toId: aliceId, amount: 250 });
+    expect((await trpcError(bypass))?.data?.code).toBe('FORBIDDEN');
+    const payment = await trpcMutation(alice, 'settlements.confirm', {
       groupId,
-      toId: aliceId,
+      fromId: bobId,
+      id: randomUUID(),
+      declarationId,
       amount: 250,
-      currency: 'RUB',
     });
     expect(payment.ok(), await payment.text()).toBe(true);
     const paymentId = (await payment.json()).result.data.json.id as string;
@@ -5682,11 +5689,11 @@ test('Issue 3.22: registered groups retain exact debts, payments and history', a
     expect(premature.ok()).toBe(false);
     expect((await trpcError(premature))?.data?.code).toBe('PRECONDITION_FAILED');
 
-    const final = await trpcMutation(bob, 'settlements.create', {
+    const final = await trpcMutation(alice, 'settlements.confirm', {
       groupId,
-      toId: aliceId,
+      fromId: bobId,
+      id: randomUUID(),
       amount: 350,
-      currency: 'RUB',
     });
     expect(final.ok(), await final.text()).toBe(true);
     const finalId = (await final.json()).result.data.json.id as string;

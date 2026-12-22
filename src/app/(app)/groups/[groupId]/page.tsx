@@ -5,14 +5,15 @@ import { useLocale, useTranslations } from 'use-intl';
 import { trpc } from '@/lib/trpc';
 import { formatCents } from '@/lib/money';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import { LoadingSpinner } from '@/components/ui/loading-spinner';
-import { Plus, Settings, UserPlus, ArrowRight, Receipt, Tag, Archive, Trash2 } from 'lucide-react';
+import { Plus, Settings, UserPlus, Receipt, Tag, Archive, Trash2 } from 'lucide-react';
 import Link from 'next/link';
 import { InviteDialog } from '@/components/groups/invite-dialog';
+import { GroupSettlements } from '@/components/groups/group-settlements';
 import { PaymentsList } from '@/components/groups/payments-list';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { getInitials, avatarColor } from '@/lib/avatar';
@@ -31,7 +32,7 @@ export default function GroupDetailPage({ params }: { params: Promise<{ groupId:
   const myId = profile.data?.id;
   const group = trpc.groups.get.useQuery({ groupId });
   const expenses = trpc.expenses.list.useQuery({ groupId, limit: 10 });
-  const debts = trpc.balances.getSimplifiedDebts.useQuery({ groupId });
+  const debts = trpc.balances.getSimplifiedDebts.useQuery({ groupId }, { refetchInterval: 5000 });
   const pendingReceipts = trpc.receipts.listPending.useQuery({ groupId });
   const deletePending = trpc.receipts.deletePending.useMutation({
     onSuccess: () => pendingReceipts.refetch(),
@@ -161,54 +162,15 @@ export default function GroupDetailPage({ params }: { params: Promise<{ groupId:
 
       <Separator />
 
-      {/* Simplified Debts */}
-      {debts.data && debts.data.debts.length > 0 && (
-        <Card>
-          <CardHeader className="pb-3">
-            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-              <CardTitle className="min-w-0 text-base [overflow-wrap:anywhere]" data-testid="balances-title">
-                {t('detail.balances')}
-              </CardTitle>
-            </div>
-          </CardHeader>
-          <CardContent className="space-y-1">
-            {debts.data.debts.map((debt, i) => {
-              const from = memberMap.get(debt.from);
-              const to = memberMap.get(debt.to);
-              const toName = to?.name ?? to?.email ?? t('detail.unknown');
-              return (
-                <div key={i} className="flex min-w-0 flex-wrap items-center gap-2">
-                  <div
-                    data-testid="group-debt-row"
-                    className="flex min-h-11 w-full min-w-0 flex-wrap items-center gap-2 rounded-lg p-2.5 text-sm"
-                  >
-                    <span className="min-w-0 text-xs font-medium text-red-600 [overflow-wrap:anywhere] sm:text-sm dark:text-red-400">
-                      {from?.name ?? from?.email ?? t('detail.unknown')}
-                    </span>
-                    <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                    <span className="min-w-0 text-xs font-medium text-emerald-600 [overflow-wrap:anywhere] sm:text-sm dark:text-emerald-400">
-                      {toName}
-                    </span>
-                    <span
-                      data-testid="group-debt-amount"
-                      className="ml-auto min-w-0 max-w-full basis-full text-right font-semibold tabular-nums text-red-600 [overflow-wrap:anywhere] sm:basis-auto dark:text-red-400"
-                    >
-                      {formatCents(debt.amount, g.currency, locale)}
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-          </CardContent>
-        </Card>
-      )}
-
-      {debts.data && debts.data.debts.length === 0 && (
-        <Card>
-          <CardContent className="py-4 text-center text-sm text-muted-foreground">
-            {t('detail.allSettledUp')}
-          </CardContent>
-        </Card>
+      {debts.data && myId && (
+        <GroupSettlements
+          groupId={groupId}
+          debtRows={debts.data.debts}
+          members={[...memberMap.values()]}
+          activeIds={g.members.map((m) => m.user.id)}
+          myId={myId}
+          archived={!!g.archivedAt}
+        />
       )}
 
       {/* Pending Receipts */}

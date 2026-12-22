@@ -29,6 +29,19 @@ describe('manual group receipt: final waiter tip reconciliation', () => {
   };
   test('one payer sees original dish bill, total waiter tips and reconciled expense', () => {
     expect(manualExpenseBreakdown(fixture)).toEqual({
+      personalTotals: new Map([
+        ['alice', 650],
+        ['bob', 501],
+      ]),
+      itemShares: new Map([
+        [
+          'pizza',
+          new Map([
+            ['alice', 500],
+            ['bob', 500],
+          ]),
+        ],
+      ]),
       foodTotal: 1001,
       tipTotal: 150,
       total: 1151,
@@ -54,6 +67,19 @@ describe('manual group receipt: final waiter tip reconciliation', () => {
         },
       }),
     ).toEqual({
+      personalTotals: new Map([
+        ['alice', 500],
+        ['bob', 501],
+      ]),
+      itemShares: new Map([
+        [
+          'pizza',
+          new Map([
+            ['alice', 500],
+            ['bob', 500],
+          ]),
+        ],
+      ]),
       foodTotal: 1001,
       tipTotal: 0,
       total: 1001,

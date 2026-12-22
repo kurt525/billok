@@ -33,6 +33,7 @@ export default function ExpenseDetailPage({ params }: { params: Promise<{ groupI
     { enabled: !!expense.data?.receiptId },
   );
   const group = trpc.groups.get.useQuery({ groupId });
+  const profile = trpc.auth.getProfile.useQuery();
   const deleteExpense = trpc.expenses.delete.useMutation({
     onSuccess: () => router.push(`/groups/${groupId}`),
     onError: (err) => toast.error(localizedTrpcError(err, tc('errors.generic'))),
@@ -69,6 +70,17 @@ export default function ExpenseDetailPage({ params }: { params: Promise<{ groupI
         })
       : null;
 
+  const myId = profile.data?.id;
+  const mine = myId ? manualSummary?.personalTotals.get(myId) : undefined;
+  const myTip = myId ? (receiptItems.data?.receipt.extractedData?.personalTips?.[myId] ?? 0) : 0;
+  const myCorrection =
+    manualSummary?.organizerCorrection?.userId === myId ? (manualSummary?.organizerCorrection?.amount ?? 0) : 0;
+  const myPaymentGroup = receiptItems.data?.receipt.extractedData?.paymentGroups?.find(
+    (g) => !!myId && g.memberIds.includes(myId),
+  );
+  const personName = (id: string) =>
+    [...(group.data?.members ?? []), ...(group.data?.removedMembers ?? [])].find((m) => m.user.id === id)?.user.name ??
+    t('detail.unknown');
   return (
     <div className="mx-auto w-full min-w-0 max-w-lg space-y-6">
       <div className="flex min-w-0 items-start gap-2">
@@ -86,6 +98,55 @@ export default function ExpenseDetailPage({ params }: { params: Promise<{ groupI
         <h1 className="min-w-0 flex-1 text-2xl font-bold [overflow-wrap:anywhere]">{e.title}</h1>
       </div>
 
+      {manualSummary && myId && (mine !== undefined || myPaymentGroup) && (
+        <Card data-testid="group-personal-receipt">
+          <CardHeader>
+            <CardTitle>{t('detail.personalReceipt')}</CardTitle>
+          </CardHeader>
+          <CardContent className="min-w-0 space-y-3 text-sm [overflow-wrap:anywhere]">
+            {(receiptItems.data?.items ?? [])
+              .filter((item) => item.assignments.some((a) => a.userId === myId))
+              .sort((a, b) => a.name.localeCompare(b.name, 'ru'))
+              .map((item) => (
+                <div key={item.id} className="flex min-w-0 flex-wrap justify-between gap-2">
+                  <div className="min-w-0 flex-1 basis-32">
+                    <p className="font-medium">{item.name}</p>
+                    <p className="text-muted-foreground">
+                      {t('detail.personalParts', {
+                        mine: item.assignments.find((a) => a.userId === myId)!.shareOfItem,
+                        total: item.assignments.reduce((sum, a) => sum + a.shareOfItem, 0),
+                      })}
+                    </p>
+                  </div>
+                  <span className="ml-auto tabular-nums">
+                    {formatCents(manualSummary.itemShares.get(item.id)?.get(myId) ?? 0, 'RUB', locale)}
+                  </span>
+                </div>
+              ))}
+            <Separator />
+            {[
+              [t('detail.personalFood'), (mine ?? 0) - myTip - myCorrection],
+              [t('detail.personalTip'), myTip],
+              ...(myCorrection ? ([[t('detail.personalRounding'), myCorrection]] as const) : []),
+              [t('detail.personalTotal'), mine ?? 0],
+              ...(myPaymentGroup?.representativeId === myId
+                ? ([
+                    [t('detail.personalResponsibility'), e.shares.find((s) => s.userId === myId)?.amount ?? 0],
+                  ] as const)
+                : []),
+            ].map(([label, amount]) => (
+              <div key={label} className="flex min-w-0 flex-wrap justify-between gap-2">
+                <span className="min-w-0 flex-1 basis-24">{label}</span>
+                <span className="ml-auto font-medium tabular-nums">{formatCents(Number(amount), 'RUB', locale)}</span>
+              </div>
+            ))}
+            {myPaymentGroup && (
+              <p>{t('detail.personalResponsible', { name: personName(myPaymentGroup.representativeId) })}</p>
+            )}
+            <p className="text-muted-foreground">{t('detail.personalBalanceHint')}</p>
+          </CardContent>
+        </Card>
+      )}
       <Card>
         <CardHeader>
           <CardTitle className="flex min-w-0 flex-wrap items-start justify-between gap-2">
@@ -284,16 +345,20 @@ export default function ExpenseDetailPage({ params }: { params: Promise<{ groupI
       {group.data?.archivedAt && <p className="text-center text-sm text-muted-foreground">{t('detail.archived')}</p>}
       {group.data && !group.data.archivedAt && (
         <div className="flex min-w-0 flex-wrap gap-2">
-          <Button
-            variant="outline"
-            data-testid="expense-detail-edit"
-            className="min-h-11 min-w-0 flex-1 basis-32 whitespace-normal text-center [overflow-wrap:anywhere]"
-            nativeButton={false}
-            render={<Link href={`/groups/${groupId}/expenses/${expenseId}/edit`} />}
-          >
-            <Pencil className="mr-2 h-4 w-4" />
-            {t('detail.edit')}
-          </Button>
+          {(!e.receiptId ||
+            e.splitMode !== 'ITEM' ||
+            (!!profile.data && profile.data.id === receiptItems.data?.receipt.creatorId)) && (
+            <Button
+              variant="outline"
+              data-testid="expense-detail-edit"
+              className="min-h-11 min-w-0 flex-1 basis-32 whitespace-normal text-center [overflow-wrap:anywhere]"
+              nativeButton={false}
+              render={<Link href={`/groups/${groupId}/expenses/${expenseId}/edit`} />}
+            >
+              <Pencil className="mr-2 h-4 w-4" />
+              {e.receiptId && e.splitMode === 'ITEM' ? t('revision.title') : t('detail.edit')}
+            </Button>
+          )}
           <Button
             variant="destructive"
             data-testid="expense-detail-delete"

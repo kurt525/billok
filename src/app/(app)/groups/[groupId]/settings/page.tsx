@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { LoadingSpinner } from '@/components/ui/loading-spinner';
 import { InviteDialog } from '@/components/groups/invite-dialog';
+import { GroupGuestLinkControls } from '@/components/groups/group-guest-link-controls';
 import { MergePlaceholderDialog } from '@/components/groups/merge-placeholder-dialog';
 import { TransferOwnershipDialog } from '@/components/groups/transfer-ownership-dialog';
 import { ConfirmDialog } from '@/components/confirm-dialog';
@@ -431,6 +432,9 @@ export default function GroupSettingsPage({ params }: { params: Promise<{ groupI
                           </button>
                         </div>
                       </>
+                    )}
+                    {myRole === 'OWNER' && editingPlaceholder !== m.user.id && (
+                      <GroupGuestLinkControls groupId={groupId} userId={m.user.id} archived={!!group.data.archivedAt} />
                     )}
                   </div>
                 ))}

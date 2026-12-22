@@ -100,6 +100,8 @@ export function computeBalances(expenses: Expense[], settlements: Settlement[]):
   }
 
   for (const settlement of settlements) {
+    // Historical transfers between merged identities remain in history, not in current totals.
+    if (settlement.fromId === settlement.toId) continue;
     const from = getOrCreate(settlement.fromId);
     const to = getOrCreate(settlement.toId);
     from.paid += settlement.amount;

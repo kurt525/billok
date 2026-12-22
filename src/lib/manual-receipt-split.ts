@@ -61,6 +61,7 @@ function splitCents(amount: number, people: { userId: string; parts: number }[],
 
 export type ManualReceiptAllocation = {
   totals: Map<string, number>;
+  itemShares?: Map<string, Map<string, number>>;
   /** Non-consumption rounding assigned to the specific receipt creator, never to a fictitious dish. */
   organizerCorrectionCents: number;
 };
@@ -74,8 +75,10 @@ export function calculateManualReceiptAllocation(params: {
   items: { id: string; totalPrice: number }[];
   assignments: ManualAssignment[];
   creatorId: string;
+  includeItemShares?: boolean;
 }): ManualReceiptAllocation {
   const totals = new Map<string, number>();
+  const itemShares = params.includeItemShares ? new Map<string, Map<string, number>>() : undefined;
   let organizerCorrectionCents = 0;
   const itemMap = new Map(params.items.map((item) => [item.id, item.totalPrice]));
   // A single dish still follows the existing creator-rounding rule. The
@@ -91,8 +94,16 @@ export function calculateManualReceiptAllocation(params: {
         totals.set(userId, (totals.get(userId) ?? 0) + share);
       }
       organizerCorrectionCents += allocation.organizerCorrectionCents;
+      if (itemShares) {
+        const personal = new Map(
+          assignment.people.map((person) => [person.userId, allocation.totals.get(person.userId) ?? 0]),
+        );
+        if (personal.has(params.creatorId))
+          personal.set(params.creatorId, personal.get(params.creatorId)! - allocation.organizerCorrectionCents);
+        itemShares.set(assignment.receiptItemId, personal);
+      }
     }
-    return { totals, organizerCorrectionCents };
+    return { totals, organizerCorrectionCents, ...(itemShares ? { itemShares } : {}) };
   }
 
   // Exact per-item floors are computed using integers. Each outstanding
@@ -117,6 +128,8 @@ export function calculateManualReceiptAllocation(params: {
     const parts = assignment.people.reduce((sum, p) => sum + p.parts, 0);
     if (!Number.isSafeInteger(parts) || parts <= 0) throw new RangeError('Invalid total parts');
     const seen = new Set<string>();
+    const personal = itemShares ? new Map<string, number>() : undefined;
+    if (personal) itemShares!.set(assignment.receiptItemId, personal);
     let used = 0;
     const candidates = assignment.people.map((person) => {
       if (
@@ -132,6 +145,7 @@ export function calculateManualReceiptAllocation(params: {
       const numerator = BigInt(amount) * BigInt(person.parts);
       const floor = Number(numerator / BigInt(parts));
       const fractional = Number(numerator % BigInt(parts)) / parts;
+      personal?.set(person.userId, floor);
       totals.set(person.userId, (totals.get(person.userId) ?? 0) + floor);
       exactTotals.set(person.userId, (exactTotals.get(person.userId) ?? 0) + floor + fractional);
       fractionalDeficit.set(person.userId, (fractionalDeficit.get(person.userId) ?? 0) + fractional);
@@ -234,7 +248,13 @@ export function calculateManualReceiptAllocation(params: {
 
   // Keep the creator in the settlement even when they did not eat.
   if (!totals.has(params.creatorId)) totals.set(params.creatorId, 0);
-  return { totals, organizerCorrectionCents };
+  if (itemShares)
+    for (const award of kopeckAwards) {
+      if (award.userId === null) continue;
+      const personal = itemShares.get(award.itemId)!;
+      personal.set(award.userId, (personal.get(award.userId) ?? 0) + 1);
+    }
+  return { totals, organizerCorrectionCents, ...(itemShares ? { itemShares } : {}) };
 }
 
 /** Stable existing API for preview, finalization and personal-tip accounting. */

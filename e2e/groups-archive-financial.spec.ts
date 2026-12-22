@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { expect, test, type APIRequestContext } from '@playwright/test';
 import { authedPasskeyContext } from './passkey-auth';
 import { trpcError, trpcMutation, trpcQuery, trpcResult } from './helpers';
@@ -59,20 +60,20 @@ test('9.3: group with unpaid RUB debt cannot archive; settlement unlocks archive
     const before = await trpcResult(await trpcQuery(owner, 'groups.get', { groupId }));
     expect(before.archivedAt).toBeNull();
 
-    const paid = await trpcMutation(member, 'settlements.create', {
+    const paid = await trpcMutation(owner, 'settlements.confirm', {
       groupId,
-      toId: ownerId,
+      fromId: memberId,
+      id: randomUUID(),
       amount: 500,
-      currency: 'RUB',
     });
     expect(paid.ok(), await paid.text()).toBe(true);
     const archived = await trpcMutation(owner, 'groups.archive', { groupId });
     expect(archived.ok(), await archived.text()).toBe(true);
-    const blocked = await trpcMutation(member, 'settlements.create', {
+    const blocked = await trpcMutation(owner, 'settlements.confirm', {
       groupId,
-      toId: ownerId,
+      fromId: memberId,
+      id: randomUUID(),
       amount: 1,
-      currency: 'RUB',
     });
     expect(blocked.ok()).toBe(false);
     expect((await trpcError(blocked))?.data?.code).toBe('BAD_REQUEST');
