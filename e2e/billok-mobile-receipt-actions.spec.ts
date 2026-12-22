@@ -21,6 +21,13 @@ async function openParts(card: Locator) {
   await expect(button).toHaveAttribute('aria-expanded', 'true');
 }
 
+async function saveParts(card: Locator) {
+  const button = card.locator('[data-testid^="group-parts-save-"]');
+  await expect(button).toBeEnabled();
+  await button.click();
+  await expect(card.locator('[data-testid^="group-parts-open-"]')).toHaveAttribute('aria-expanded', 'false');
+}
+
 async function finishGroupReceipt(page: Page) {
   const submit = page.getByTestId('create-expense-btn');
   await expect(submit).toBeEnabled();
@@ -120,7 +127,6 @@ test('group receipt: add, edit, cancel, split, assign, save, delete and finalize
   await bobChip.click();
   await expect(bobChip).toHaveAttribute('aria-pressed', 'true');
   await expect(bobChip).toHaveCSS('background-color', bobColor);
-  await expect(bobChip.getByTestId('group-draft-selected')).toBeVisible();
   await expect(bobChip.getByTestId('group-draft-allocation-parts')).toHaveText('1');
 
   // Persist and reload: the item and member assignment must survive.
@@ -133,7 +139,6 @@ test('group receipt: add, edit, cancel, split, assign, save, delete and finalize
     item(page, 'Булочка большая').locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }),
   ).toHaveAttribute('aria-pressed', 'true');
   await expect(bobChip).toHaveCSS('background-color', bobColor);
-  await expect(bobChip.getByTestId('group-draft-selected')).toBeVisible();
   await expect(bobChip.getByTestId('group-draft-allocation-parts')).toHaveText('1');
   await noDocumentOverflow(page);
 
@@ -200,25 +205,31 @@ test('Issue 2.20.3: group known original portions, creator reapproval, exact RUB
   await expect(initialProgress).toContainText('Осталось нераспределённых частей: 10');
   await pizza.locator('[data-testid^="item-total-parts-clear-"]').click();
   await expect(initialProgress).toContainText('Исходное количество частей не указано');
-  await pizza.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }).click();
-  await pizza.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Alice' }).click();
-  await pizza.getByLabel('Частей: Bob').fill('3');
-  await pizza.getByLabel('Частей: Alice').fill('5');
+  await pizza.getByLabel('Количество частей для Bob').fill('3');
+  await pizza.getByLabel('Количество частей для Alice').fill('5');
   const bob = pizza.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' });
+  await expect(bob).toHaveAttribute('aria-pressed', 'false');
+  await saveParts(pizza);
   await expect(bob.getByTestId('group-draft-allocation-parts')).toHaveText('3');
   await expect(bob).toBeDisabled();
   await expect(pizza.getByTestId('group-draft-allocation-amount').first()).toBeVisible();
-  await pizza.getByRole('button', { name: 'Закрыть', exact: true }).click();
   await expect(partsButton).toHaveAttribute('aria-expanded', 'false');
   await expect(pizza.locator('[data-testid^="item-parts-"]')).toHaveCount(0);
   await expect(pizza.locator('[data-testid^="item-total-parts-input-"]')).toHaveCount(0);
+  await openParts(pizza);
+  await expect(pizza.getByLabel('Количество частей для Bob')).toHaveValue('3');
+  await pizza.getByLabel('Количество частей для Bob').fill('0');
+  await pizza.locator('[data-testid^="group-parts-cancel-"]').click();
   await expect(bob.getByTestId('group-draft-allocation-parts')).toHaveText('3');
   await openParts(pizza);
-  await expect(pizza.getByLabel('Частей: Bob')).toHaveValue('3');
-  await pizza.getByLabel('Частей: Bob').fill('0');
+  await pizza.getByLabel('Количество частей для Bob').fill('0');
+  await saveParts(pizza);
   await expect(bob).toHaveAttribute('aria-pressed', 'false');
-  await pizza.getByLabel('Частей: Bob').fill('3');
+  await openParts(pizza);
+  await pizza.getByLabel('Количество частей для Bob').fill('3');
+  await saveParts(pizza);
   await expect(bob.getByTestId('group-draft-allocation-parts')).toHaveText('3');
+  await openParts(pizza);
 
   const original = pizza.locator(
     '[data-testid^="item-total-parts-"]:not([data-testid*="-input-"]):not([data-testid*="-save-"]):not([data-testid*="-clear-"]):not([data-testid*="-progress-"])',
@@ -245,12 +256,13 @@ test('Issue 2.20.3: group known original portions, creator reapproval, exact RUB
   await expect(page.getByTestId('create-expense-btn')).toBeDisabled();
   await expect(page.getByTestId('known-parts-must-reconcile')).toContainText('Есть нераспределённые части');
   // A manual over-limit draft must not be saved or finalized.
-  await pizza.getByLabel('Частей: Bob').fill('6');
-  await expect(originalProgress).toContainText('Превышение исходного количества на 1 частей');
-  await expect(page.getByTestId('known-parts-must-reconcile')).toContainText('больше частей');
+  await pizza.getByLabel('Количество частей для Bob').fill('6');
+  await expect(pizza.getByRole('alert')).toContainText('Превышение исходного количества на 1 частей');
+  await expect(pizza.locator('[data-testid^="group-parts-save-"]')).toBeDisabled();
+  await expect(bob.getByTestId('group-draft-allocation-parts')).toHaveText('3');
   await expect(page.getByTestId('save-for-later-btn')).toBeDisabled();
   await expect(approve).toBeDisabled();
-  await pizza.getByLabel('Частей: Bob').fill('3');
+  await pizza.getByLabel('Количество частей для Bob').fill('3');
   await expect(originalProgress).toContainText('Осталось нераспределённых частей: 2');
   await expect(page.getByTestId('save-for-later-btn')).toBeEnabled();
 
@@ -259,8 +271,8 @@ test('Issue 2.20.3: group known original portions, creator reapproval, exact RUB
     await page.setViewportSize({ width, height: 520 });
     for (const control of [
       originalInput,
-      pizza.getByLabel('Частей: Bob'),
-      pizza.getByLabel('Частей: Alice'),
+      pizza.getByLabel('Количество частей для Bob'),
+      pizza.getByLabel('Количество частей для Alice'),
       partsButton,
     ]) {
       await control.scrollIntoViewIfNeeded();
@@ -272,7 +284,9 @@ test('Issue 2.20.3: group known original portions, creator reapproval, exact RUB
     }
     await noDocumentOverflow(page);
   }
-  await largeFont.evaluate((element) => element.remove());
+  await largeFont.evaluate((element) => {
+    if (element instanceof Element) element.remove();
+  });
 
   // The existing Save for Later flow persists actual consumed parts. The
   // original total is independently saved in the receipt JSON.
@@ -311,8 +325,8 @@ test('Issue 2.20.3: group known original portions, creator reapproval, exact RUB
     const alicePizza = item(alicePage, 'Пицца 8 частей');
     await openParts(alicePizza);
     await expect(alicePage.locator('[data-testid^="item-total-parts-input-"]')).toHaveCount(0);
-    await expect(alicePizza.getByLabel('Частей: Bob')).toBeDisabled();
-    await expect(alicePizza.getByLabel('Частей: Alice')).toBeEnabled();
+    await expect(alicePizza.getByLabel('Количество частей для Bob')).toBeDisabled();
+    await expect(alicePizza.getByLabel('Количество частей для Alice')).toBeEnabled();
     const memberProgress = alicePage.locator('[data-testid^="item-consumed-parts-progress-"]');
     await expect(memberProgress).toContainText('Участниками учтено частей: 8');
     await expect(memberProgress).toContainText('Осталось нераспределённых частей: 2');
@@ -393,14 +407,15 @@ test('Issue 2.16.3: manual group receipt balances two dishes and persists exact 
       ['Bob', '1'],
       ['Alice', '2'],
     ] as const) {
-      await card.locator('[data-testid^="member-toggle-"]').filter({ hasText: member }).click();
-      await card.getByLabel('Частей: ' + member).fill(parts);
+      await card.getByLabel('Количество частей для ' + member).fill(parts);
     }
+    await saveParts(card);
   }
 
   const totals = page.getByTestId('per-person-totals');
   await expect(page.getByTestId('group-parts-preliminary')).toContainText('Предварительный расчёт');
   for (const name of ['Блюдо А', 'Блюдо Б']) {
+    await openParts(item(page, name));
     const progress = item(page, name).locator('[data-testid^="item-total-parts-progress-"]');
     await expect(progress).toContainText('Участниками учтено частей: 3');
     await expect(progress).toContainText('Исходное количество частей не указано');
@@ -610,7 +625,7 @@ test('two registered group members independently save voluntary RUB tips on a mo
     // Bob's untouched form observes Alice's saved claim automatically, without
     // requesting a reload or overwriting her claim when he adds his own.
     await openParts(dessert);
-    await expect(dessert.getByLabel('Частей: Alice')).toHaveValue('1', { timeout: 15_000 });
+    await expect(dessert.getByLabel('Количество частей для Alice')).toHaveValue('1', { timeout: 15_000 });
     await dessert.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }).click();
     for (const name of ['Alice', 'Bob']) {
       const row = dessert.getByTestId('group-draft-allocation').filter({ hasText: name });
@@ -630,9 +645,12 @@ test('two registered group members independently save voluntary RUB tips on a mo
     await expect(submit).toBeEnabled();
     await submit.click();
     await page.getByRole('alertdialog').getByRole('button', { name: 'Отмена' }).click();
-    const bobParts = dessert.getByLabel('Частей: Bob');
-    await bobParts.fill('2');
-    await bobParts.fill('1');
+    await openParts(dessert);
+    await dessert.getByLabel('Количество частей для Bob').fill('2');
+    await saveParts(dessert);
+    await openParts(dessert);
+    await dessert.getByLabel('Количество частей для Bob').fill('1');
+    await saveParts(dessert);
     await finishGroupReceipt(page);
     await expect(page).toHaveURL(new RegExp('/groups/' + groupId + '$'), { timeout: 20_000 });
 
@@ -820,6 +838,7 @@ test('manual group bill starts without upload and keeps its positions', async ({
   await expect(portions).toHaveCount(2);
   await portions.nth(0).fill('3');
   await portions.nth(1).fill('5');
+  await saveParts(pizza);
   await page.getByTestId('save-for-later-btn').scrollIntoViewIfNeeded();
   await page.getByTestId('save-for-later-btn').click();
   await expect(page).toHaveURL(new RegExp('/groups/' + groupId + '$'));
@@ -871,17 +890,21 @@ test('Issue 2.19.3: original portions unknown, organizer re-approves current cla
   await expect(page.getByTestId('group-parts-preliminary')).toContainText('Предварительный расчёт');
   await expect(submit).toBeDisabled();
 
-  await pizza.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }).click();
-  await pizza.getByLabel('Частей: Bob').fill('3');
+  await openParts(pizza);
+  await pizza.getByLabel('Количество частей для Bob').fill('3');
+  await saveParts(pizza);
+  await openParts(pizza);
   await expect(pizzaProgress).toContainText('Участниками учтено частей: 3');
-  await expect(submit).toBeDisabled(); // the drink is still unassigned
-  await pizza.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Alice' }).click();
-  await pizza.getByLabel('Частей: Alice').fill('5');
+  await expect(submit).toBeDisabled();
+  await pizza.getByLabel('Количество частей для Alice').fill('5');
+  await saveParts(pizza);
+  await openParts(pizza);
   await expect(pizzaProgress).toContainText('Участниками учтено частей: 8');
   await expect(pizzaProgress).not.toContainText('Осталось нераспределённых');
   await expect(submit).toBeDisabled();
 
   await drink.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }).click();
+  await openParts(drink);
   await expect(drink.locator('[data-testid^="item-total-parts-progress-"]')).toContainText(
     'Участниками учтено частей: 1',
   );
@@ -889,8 +912,13 @@ test('Issue 2.19.3: original portions unknown, organizer re-approves current cla
   await expect(submit).toBeEnabled();
   await submit.click();
   await page.getByRole('alertdialog').getByRole('button', { name: 'Отмена' }).click();
-  await pizza.getByLabel('Частей: Bob').fill('4');
-  await pizza.getByLabel('Частей: Bob').fill('3');
+  await openParts(pizza);
+  await pizza.getByLabel('Количество частей для Bob').fill('4');
+  await saveParts(pizza);
+  await openParts(pizza);
+  await pizza.getByLabel('Количество частей для Bob').fill('3');
+  await saveParts(pizza);
+  await openParts(pizza);
   await expect(pizzaProgress).toContainText('Участниками учтено частей: 8');
 
   // Check the exact progress and confirmation controls, not only document

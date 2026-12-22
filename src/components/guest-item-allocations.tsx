@@ -9,9 +9,16 @@ import { trpc } from '@/lib/trpc';
 import { localizedTrpcError } from '@/lib/localized-trpc-error';
 import { newRequestKey } from '@/lib/guest-session';
 import { guestVisualColorStyle } from '@/lib/guest-visual-color';
+import { receiptParticipantChipClass, ReceiptPartsBadge } from '@/components/receipts/participant-chip';
 import { canEditReceiptPerson } from '@/lib/guest-receipt-presentation';
 
 type Person = { id: string; name: string; visualColorId?: number; paymentGroupRepresentativeId?: string };
+type DisplayPerson = Person & {
+  chipLabel?: string;
+  roleIcons?: ReactNode;
+  amount?: ReactNode;
+};
+type PartsChange = { personId: string; parts: number };
 type Allocation = { itemIndex: number; personIndices: number[]; partsByPersonId?: Record<string, number> | undefined };
 
 export function GuestItemAllocations({
@@ -41,26 +48,11 @@ export function GuestItemAllocations({
   onOpenChange: (open: boolean) => void;
   children?: ReactNode;
 }) {
-  const t = useTranslations('split.claim');
   const tc = useTranslations('common');
   const utils = trpc.useUtils();
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const currentCount = (person: Person, index: number) =>
-    assignment?.personIndices.includes(index) ? (assignment.partsByPersonId?.[person.id] ?? 1) : 0;
-  const canEdit = (person: Person) => canEditReceiptPerson(people, actorId, isCreator, person.id);
-  // Reset on an actual open/close transition, not on server updates.
-  // React retries this render before committing children, so a reopened
-  // editor never displays a previous draft even for one frame.
-  const [previousOpen, setPreviousOpen] = useState(open);
-  if (previousOpen !== open) {
-    setPreviousOpen(open);
-    setDrafts({});
-  }
-
   const update = trpc.guest.setReceiptItemParts.useMutation({
     onSuccess: async () => {
       await utils.guest.getSession.invalidate({ token });
-      setDrafts({});
       onOpenChange(false);
     },
     onError: (error) => {
@@ -68,7 +60,74 @@ export function GuestItemAllocations({
       toast.error(localizedTrpcError(error, tc('errors.generic')));
     },
   });
-  const blocked = disabled || update.isPending;
+  return (
+    <ReceiptItemAllocations
+      itemIndex={itemIndex}
+      people={people}
+      currentCount={(person, index) =>
+        assignment?.personIndices.includes(index) ? (assignment.partsByPersonId?.[person.id] ?? 1) : 0
+      }
+      canEdit={(person) => canEditReceiptPerson(people, actorId, isCreator, person.id)}
+      knownParts={knownParts ?? null}
+      blocked={disabled || update.isPending}
+      saving={update.isPending}
+      open={open}
+      onOpenChange={onOpenChange}
+      onSave={(changes) =>
+        update.mutate({
+          token,
+          ...(personToken ? { personToken } : {}),
+          itemIndex,
+          changes,
+          requestKey: newRequestKey(),
+        })
+      }
+    >
+      {children}
+    </ReceiptItemAllocations>
+  );
+}
+
+// Both receipts use the same presentation and draft interaction. Neither the
+// guest transport nor the group settlement logic belongs to this component.
+export function ReceiptItemAllocations({
+  itemIndex,
+  people,
+  currentCount,
+  canEdit,
+  knownParts,
+  blocked,
+  saving,
+  open,
+  onOpenChange,
+  onSave,
+  onDraftChange,
+  children,
+  group = false,
+}: {
+  itemIndex: string | number;
+  people: DisplayPerson[];
+  currentCount: (person: DisplayPerson, index: number) => number;
+  canEdit: (person: DisplayPerson) => boolean;
+  knownParts: number | null;
+  blocked: boolean;
+  saving: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSave: (changes: PartsChange[]) => void;
+  onDraftChange?: (dirty: boolean) => void;
+  children?: ReactNode;
+  group?: boolean;
+}) {
+  const t = useTranslations('split.claim');
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  // Reset only on opening/closing, not on server polling.
+  const [previousOpen, setPreviousOpen] = useState(open);
+  if (previousOpen !== open) {
+    setPreviousOpen(open);
+    setDrafts({});
+  }
+
   const countDraft = people.map((person, index) => ({
     person,
     index,
@@ -89,15 +148,9 @@ export function GuestItemAllocations({
     0,
   );
   const overOriginal = knownParts != null && projectedTotal > knownParts;
-  const save = (next: { personId: string; parts: number }[]) => {
+  const save = (next: PartsChange[]) => {
     if (blocked || next.length === 0) return;
-    update.mutate({
-      token,
-      ...(personToken ? { personToken } : {}),
-      itemIndex,
-      changes: next,
-      requestKey: newRequestKey(),
-    });
+    onSave(next);
   };
 
   return (
@@ -106,41 +159,65 @@ export function GuestItemAllocations({
         {people.map((person, index) => {
           const parts = currentCount(person, index);
           const editable = canEdit(person);
-          return (
+          const chip = (
             <button
               type="button"
               key={person.id}
-              data-testid={'dish-person-' + itemIndex + '-' + index}
+              data-testid={group ? 'member-toggle-' + person.id : 'dish-person-' + itemIndex + '-' + index}
               aria-label={person.name + ', ' + parts + ' ' + t('allocatedPartsUnit')}
               aria-pressed={parts > 0}
-              style={editable ? guestVisualColorStyle(person, index) : undefined}
+              style={editable || group ? guestVisualColorStyle(person, index) : undefined}
               disabled={blocked || !editable || parts > 1}
               onClick={() => save([{ personId: person.id, parts: parts === 0 ? 1 : 0 }])}
               className={
-                'relative inline-flex min-h-11 min-w-0 max-w-full items-center rounded-xl border px-3 py-2 text-sm font-medium ' +
-                'text-foreground shadow-sm [overflow-wrap:anywhere] disabled:cursor-default ' +
-                'border-border bg-background' +
+                receiptParticipantChipClass +
+                ' text-foreground shadow-sm [overflow-wrap:anywhere] disabled:cursor-default border-border bg-background' +
                 (!editable ? ' opacity-65' : '')
               }
             >
-              <span className="min-w-0 [overflow-wrap:anywhere]">{person.name}</span>
+              <span
+                className="min-w-0 [overflow-wrap:anywhere]"
+                data-testid={group ? 'chip-label' : undefined}
+                title={group ? person.name : undefined}
+              >
+                {person.chipLabel ?? person.name}
+              </span>
+              {person.roleIcons}
               {parts > 0 && (
-                <sup
-                  className="relative -top-1 ml-1 inline-flex min-h-5 min-w-5 shrink-0 items-center justify-center rounded-md border border-slate-500 bg-white px-1 text-[12px] font-bold leading-none text-slate-950 dark:border-slate-300 dark:bg-slate-950 dark:text-white"
-                  data-testid={'dish-parts-count-' + itemIndex + '-' + index}
-                  aria-hidden="true"
-                >
-                  {parts}
-                </sup>
+                <ReceiptPartsBadge
+                  parts={parts}
+                  testId={group ? 'group-draft-allocation-parts' : 'dish-parts-count-' + itemIndex + '-' + index}
+                  decorative
+                />
               )}
             </button>
+          );
+          return group ? (
+            <div
+              key={person.id}
+              className="flex min-w-0 max-w-full flex-col items-center gap-1"
+              data-testid="group-draft-allocation"
+            >
+              {chip}
+              {parts > 0 && person.amount !== undefined && (
+                <span
+                  className="min-w-0 max-w-full text-center text-xs tabular-nums [overflow-wrap:anywhere]"
+                  data-testid="group-draft-allocation-amount"
+                >
+                  {person.amount}
+                </span>
+              )}
+            </div>
+          ) : (
+            chip
           );
         })}
       </div>
       {open && (
         <div
           className="min-w-0 space-y-3 rounded-lg border bg-background p-3"
-          data-testid={'dish-parts-editor-' + itemIndex}
+          id={group ? 'group-parts-editor-' + itemIndex : undefined}
+          data-testid={group ? 'portions-for-' + itemIndex : 'dish-parts-editor-' + itemIndex}
         >
           <p className="text-sm font-semibold">{t('partsForPeople')}</p>
           <div className="space-y-2">
@@ -155,10 +232,20 @@ export function GuestItemAllocations({
                   max={10000}
                   className="h-11 w-24 min-w-0 shrink-0 text-base"
                   aria-label={t('partsForPerson', { name: person.name })}
-                  data-testid={'dish-parts-input-' + itemIndex + '-' + index}
+                  data-testid={
+                    group ? 'item-parts-' + itemIndex + '-' + person.id : 'dish-parts-input-' + itemIndex + '-' + index
+                  }
                   value={value}
                   disabled={blocked || !canEdit(person)}
-                  onChange={(event) => setDrafts((prev) => ({ ...prev, [person.id]: event.target.value }))}
+                  onChange={(event) => {
+                    const next = { ...drafts, [person.id]: event.target.value };
+                    setDrafts(next);
+                    onDraftChange?.(
+                      people.some(
+                        (p, i) => canEdit(p) && Object.hasOwn(next, p.id) && next[p.id] !== String(currentCount(p, i)),
+                      ),
+                    );
+                  }}
                 />
               </label>
             ))}
@@ -171,18 +258,18 @@ export function GuestItemAllocations({
           <div className="flex flex-wrap gap-2">
             <Button
               type="button"
-              data-testid={'dish-parts-save-' + itemIndex}
+              data-testid={group ? 'group-parts-save-' + itemIndex : 'dish-parts-save-' + itemIndex}
               disabled={blocked || invalid || overOriginal || changes.length === 0}
               onClick={() => save(changes)}
               className="min-h-11"
             >
-              {update.isPending ? t('saving') : t('partsSave')}
+              {saving ? t('saving') : t('partsSave')}
             </Button>
             <Button
               type="button"
               variant="outline"
               className="min-h-11"
-              data-testid={'dish-parts-cancel-' + itemIndex}
+              data-testid={group ? 'group-parts-cancel-' + itemIndex : 'dish-parts-cancel-' + itemIndex}
               onClick={() => {
                 setDrafts({});
                 onOpenChange(false);

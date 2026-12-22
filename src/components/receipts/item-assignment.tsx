@@ -23,9 +23,9 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import { guestVisualColorStyle } from '@/lib/guest-visual-color';
-import { receiptParticipantChipClass, ReceiptPartsBadge } from './participant-chip';
+import { ReceiptItemAllocations } from '@/components/guest-item-allocations';
 import { chipLabels } from '@/lib/avatar';
-import { Check, Users, Pencil, Trash2, Plus, Scissors, Bookmark, Crown, Banknote, ListChecks } from 'lucide-react';
+import { Users, Pencil, Receipt, Trash2, Plus, Scissors, Bookmark, Crown, Banknote } from 'lucide-react';
 import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { localizedTrpcError } from '@/lib/localized-trpc-error';
@@ -87,7 +87,8 @@ export function ItemAssignment({
   // This field is tied to the authenticated member, never the selected payer.
   const [personalTipDraft, setPersonalTipDraft] = useState<string | null>(null);
   const [editingItem, setEditingItem] = useState<string | null>(null);
-  const [openPartsEditors, setOpenPartsEditors] = useState<Set<string>>(() => new Set());
+  const [allocationEditorId, setAllocationEditorId] = useState<string | null>(null);
+  const [partsDraftDirty, setPartsDraftDirty] = useState(false);
   const [editValues, setEditValues] = useState<{ name: string; quantity: string; totalPrice: string }>({
     name: '',
     quantity: '',
@@ -331,20 +332,9 @@ export function ItemAssignment({
     });
   }
 
-  function toggleAssignment(itemId: string, userId: string) {
-    const current = assignments[itemId]?.has(userId) ? (partsByItem[itemId]?.[userId] ?? 1) : 0;
-    // Like a standalone receipt, multiple parts are edited explicitly, not erased by a tap.
-    if (current > 1) return;
-    setItemPart(itemId, userId, current === 0 ? 1 : 0);
-  }
-
-  function togglePartsEditor(itemId: string) {
-    setOpenPartsEditors((previous) => {
-      const next = new Set(previous);
-      if (next.has(itemId)) next.delete(itemId);
-      else next.add(itemId);
-      return next;
-    });
+  function openAllocationEditor(id: string | null) {
+    setAllocationEditorId(id);
+    setPartsDraftDirty(false);
   }
 
   function assignAllToEveryone() {
@@ -494,7 +484,7 @@ export function ItemAssignment({
       return { progressByItem: {}, overclaimed: true, hasRemaining: true };
     }
   }, [items, extracted, assignments, partsByItem]);
-  const canConfirmParts = allAssigned && !knownParts.overclaimed && !knownParts.hasRemaining;
+  const canConfirmParts = !partsDraftDirty && allAssigned && !knownParts.overclaimed && !knownParts.hasRemaining;
   const currentPartsSnapshot = useMemo(
     () =>
       manualPartsConfirmationSnapshot({
@@ -602,6 +592,7 @@ export function ItemAssignment({
   }
 
   function handleSaveForLater() {
+    if (partsDraftDirty) return;
     if (isParticipant) {
       const changes = Object.entries(ownDraft)
         .map(([itemId, draft]) => ({
@@ -889,7 +880,7 @@ export function ItemAssignment({
         <Label>{t('assignItems', { assigned: assignedItemCount, total: items.length })}</Label>
         {items.map((item) => {
           const assigned = assignments[item.id] ?? new Set();
-          const partsOpen = openPartsEditors.has(item.id);
+          const partsOpen = allocationEditorId === item.id;
           const isEditing = editingItem === item.id;
           const consumedParts = [...assigned].map((userId) => partsByItem[item.id]?.[userId] ?? 1);
           const validConsumedParts = consumedParts.every(
@@ -981,7 +972,7 @@ export function ItemAssignment({
                             aria-label={t('editItem', { name: item.name })}
                             title={t('editItem', { name: item.name })}
                           >
-                            <Pencil className="h-3 w-3" />
+                            <Receipt className="size-4" aria-hidden="true" />
                           </button>
                           <button
                             type="button"
@@ -1017,9 +1008,9 @@ export function ItemAssignment({
                           aria-expanded={partsOpen}
                           aria-controls={`group-parts-editor-${item.id}`}
                           data-testid={`group-parts-open-${item.id}`}
-                          onClick={() => togglePartsEditor(item.id)}
+                          onClick={() => openAllocationEditor(partsOpen ? null : item.id)}
                         >
-                          <ListChecks className="size-4" aria-hidden="true" />
+                          <Pencil className="size-4" aria-hidden="true" />
                         </button>
                       )}
                     </div>
@@ -1075,185 +1066,146 @@ export function ItemAssignment({
                       </div>
                     );
                   })()}
-                <div className="flex flex-wrap gap-1.5">
-                  {members.map((m) => {
-                    const isAssigned = assigned.has(m.id);
-                    const parts = isAssigned ? (partsByItem[item.id]?.[m.id] ?? 1) : 0;
+                <ReceiptItemAllocations
+                  group
+                  itemIndex={item.id}
+                  people={members.map((m) => {
                     const share = perPersonAllocation.itemShares?.get(item.id)?.get(m.id);
-                    return (
-                      <div
-                        key={m.id}
-                        className="flex min-w-0 max-w-full flex-col items-center gap-1"
-                        data-testid="group-draft-allocation"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => toggleAssignment(item.id, m.id)}
-                          disabled={(!isManualCreator && m.id !== currentUserId) || parts > 1}
-                          aria-pressed={isAssigned}
-                          data-testid={`member-toggle-${m.id}`}
-                          style={guestVisualColorStyle({ id: m.id })}
-                          className={`${receiptParticipantChipClass} focus-visible:outline-2 focus-visible:outline-offset-2 ${isAssigned ? 'ring-2 ring-current ring-offset-1' : ''}`}
-                        >
-                          <span
-                            data-testid="chip-label"
-                            className="min-w-0 text-left [overflow-wrap:anywhere]"
-                            title={m.name ?? undefined}
-                          >
-                            {memberLabels.get(m.id) ?? '?'}
-                          </span>
+                    return {
+                      id: m.id,
+                      name: m.name ?? t('unnamed'),
+                      chipLabel: memberLabels.get(m.id) ?? '?',
+                      roleIcons: (
+                        <>
                           {m.id === safeReceipt.creatorId && (
                             <Crown className="size-4 shrink-0" role="img" aria-label={t('authorRole')} />
                           )}
                           {m.id === effectivePaidById && (
                             <Banknote className="size-4 shrink-0" role="img" aria-label={t('payerRole')} />
                           )}
-                          {isAssigned && (
-                            <>
-                              <ReceiptPartsBadge parts={parts} testId="group-draft-allocation-parts" />
-                              <Check
-                                className="size-4 shrink-0"
-                                aria-hidden="true"
-                                data-testid="group-draft-selected"
-                              />
-                            </>
-                          )}
-                        </button>
-                        {isAssigned && share !== undefined && (
-                          <span
-                            className="min-w-0 max-w-full text-center text-xs tabular-nums [overflow-wrap:anywhere]"
-                            data-testid="group-draft-allocation-amount"
-                          >
-                            {formatCents(share, safeExtracted.currency, locale)}
-                          </span>
-                        )}
-                      </div>
-                    );
+                        </>
+                      ),
+                      ...(share !== undefined ? { amount: formatCents(share, safeExtracted.currency, locale) } : {}),
+                    };
                   })}
-                </div>
-                {receipt?.isManual && (partsOpen || savedTotalParts !== null || !validConsumedParts) && (
-                  <div
-                    data-testid={
-                      (canSetTotalParts ? 'item-total-parts-progress-' : 'item-consumed-parts-progress-') + item.id
+                  currentCount={(person) => (assigned.has(person.id) ? (partsByItem[item.id]?.[person.id] ?? 1) : 0)}
+                  canEdit={(person) => isManualCreator || person.id === currentUserId}
+                  knownParts={savedTotalParts}
+                  blocked={false}
+                  saving={false}
+                  open={partsOpen}
+                  onOpenChange={(open) => openAllocationEditor(open ? item.id : null)}
+                  onDraftChange={setPartsDraftDirty}
+                  onSave={(changes) => {
+                    // Validate the entire edit before committing any local parts.
+                    const allowed = changes.every(
+                      ({ personId, parts }) =>
+                        (isManualCreator || personId === currentUserId) &&
+                        Number.isSafeInteger(parts) &&
+                        parts >= 0 &&
+                        parts <= 10000,
+                    );
+                    if (!allowed) return;
+                    const next = new Map([...assigned].map((id) => [id, partsByItem[item.id]?.[id] ?? 1]));
+                    for (const { personId, parts } of changes) next.set(personId, parts);
+                    const total = [...next.values()].reduce((sum, n) => sum + n, 0);
+                    if (savedTotalParts !== null && total > savedTotalParts) {
+                      toast.error(t('totalPartsOverclaimed', { count: total - savedTotalParts }));
+                      return;
                     }
-                    className="space-y-1 text-xs"
-                  >
-                    <p>
-                      {consumedCount === null
-                        ? t('totalPartsInvalidConsumed')
-                        : t('totalPartsCounted', { count: consumedCount })}
-                    </p>
-                    <p
-                      className={
-                        remainingParts !== null && remainingParts < 0 ? 'text-destructive' : 'text-muted-foreground'
+                    for (const { personId, parts } of changes) setItemPart(item.id, personId, parts);
+                    openAllocationEditor(null);
+                  }}
+                >
+                  {receipt?.isManual && (
+                    <div
+                      data-testid={
+                        (canSetTotalParts ? 'item-total-parts-progress-' : 'item-consumed-parts-progress-') + item.id
                       }
+                      className="space-y-1 text-xs"
                     >
-                      {remainingParts === null
-                        ? t('totalPartsUnknown')
-                        : remainingParts < 0
-                          ? t('totalPartsOverclaimed', { count: -remainingParts })
-                          : t('totalPartsRemaining', { count: remainingParts })}
-                    </p>
-                  </div>
-                )}
-                {receipt?.isManual && partsOpen && (
-                  <div
-                    id={`group-parts-editor-${item.id}`}
-                    className="mt-3 min-w-0 space-y-3 rounded-lg border p-3"
-                    data-testid={`portions-for-${item.id}`}
-                  >
-                    <p className="text-sm font-semibold">{tp('partsForPeople')}</p>
-                    <div className="space-y-2">
-                      {members.map((m) => (
-                        <div key={m.id} className="flex min-w-0 items-center gap-2">
-                          <Label
-                            htmlFor={'parts-' + item.id + '-' + m.id}
-                            className="min-w-0 flex-1 text-sm [overflow-wrap:anywhere]"
-                          >
-                            {t('partsFor', { name: m.name ?? t('unnamed') })}
-                          </Label>
-                          <Input
-                            id={'parts-' + item.id + '-' + m.id}
-                            data-testid={'item-parts-' + item.id + '-' + m.id}
-                            type="number"
-                            inputMode="numeric"
-                            min={0}
-                            max={10000}
-                            step={1}
-                            className="h-11 w-24 min-w-0 shrink-0 text-base"
-                            value={assigned.has(m.id) ? (partsByItem[item.id]?.[m.id] ?? 1) : 0}
-                            disabled={!isManualCreator && m.id !== currentUserId}
-                            onChange={(e) => setItemPart(item.id, m.id, Number(e.target.value))}
-                          />
-                        </div>
-                      ))}
+                      <p>
+                        {consumedCount === null
+                          ? t('totalPartsInvalidConsumed')
+                          : t('totalPartsCounted', { count: consumedCount })}
+                      </p>
+                      <p
+                        className={
+                          remainingParts !== null && remainingParts < 0 ? 'text-destructive' : 'text-muted-foreground'
+                        }
+                      >
+                        {remainingParts === null
+                          ? t('totalPartsUnknown')
+                          : remainingParts < 0
+                            ? t('totalPartsOverclaimed', { count: -remainingParts })
+                            : t('totalPartsRemaining', { count: remainingParts })}
+                      </p>
                     </div>
-                    {canSetTotalParts && (
-                      <div className="min-w-0 space-y-2 border-t pt-3" data-testid={'item-total-parts-' + item.id}>
-                        <Label htmlFor={'total-parts-' + item.id} className="text-sm">
-                          {t('totalPartsLabel')}
-                        </Label>
-                        <p className="text-xs text-muted-foreground">{t('totalPartsHint')}</p>
-                        <div className="flex min-w-0 flex-wrap items-center gap-2">
-                          <Input
-                            id={'total-parts-' + item.id}
-                            data-testid={'item-total-parts-input-' + item.id}
-                            type="number"
-                            inputMode="numeric"
-                            min={1}
-                            max={10000}
-                            step={1}
-                            value={enteredTotalParts}
-                            onChange={(event) =>
-                              setTotalPartsDrafts((drafts) => ({ ...drafts, [item.id]: event.target.value }))
-                            }
-                            disabled={setTotalParts.isPending}
-                            className="h-11 w-24 min-w-0 text-base"
-                            placeholder={t('totalPartsOptional')}
-                          />
-                          <Button
-                            type="button"
-                            size="sm"
-                            className="min-h-11 min-w-11"
-                            data-testid={'item-total-parts-save-' + item.id}
-                            disabled={
-                              setTotalParts.isPending || !totalPartsValid || parsedTotalParts === savedTotalParts
-                            }
-                            onClick={() => persistTotalParts(item.id, parsedTotalParts)}
-                          >
-                            {t('save')}
-                          </Button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            className="min-h-11 min-w-11"
-                            data-testid={'item-total-parts-clear-' + item.id}
-                            disabled={setTotalParts.isPending || (savedTotalParts === null && enteredTotalParts === '')}
-                            onClick={() =>
-                              savedTotalParts === null
-                                ? setTotalPartsDrafts((drafts) => {
-                                    const next = { ...drafts };
-                                    delete next[item.id];
-                                    return next;
-                                  })
-                                : persistTotalParts(item.id, null)
-                            }
-                          >
-                            {t('totalPartsClear')}
-                          </Button>
-                        </div>
+                  )}
+                  {canSetTotalParts && (
+                    <div className="min-w-0 space-y-2 border-t pt-3" data-testid={'item-total-parts-' + item.id}>
+                      <Label htmlFor={'total-parts-' + item.id} className="text-sm">
+                        {t('totalPartsLabel')}
+                      </Label>
+                      <p className="text-xs text-muted-foreground">{t('totalPartsHint')}</p>
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <Input
+                          id={'total-parts-' + item.id}
+                          data-testid={'item-total-parts-input-' + item.id}
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          max={10000}
+                          step={1}
+                          value={enteredTotalParts}
+                          onChange={(event) =>
+                            setTotalPartsDrafts((drafts) => ({ ...drafts, [item.id]: event.target.value }))
+                          }
+                          disabled={setTotalParts.isPending}
+                          className="h-11 w-24 min-w-0 text-base"
+                          placeholder={t('totalPartsOptional')}
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="min-h-11 min-w-11"
+                          data-testid={'item-total-parts-save-' + item.id}
+                          disabled={setTotalParts.isPending || !totalPartsValid || parsedTotalParts === savedTotalParts}
+                          onClick={() => persistTotalParts(item.id, parsedTotalParts)}
+                        >
+                          {t('save')}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="min-h-11 min-w-11"
+                          data-testid={'item-total-parts-clear-' + item.id}
+                          disabled={setTotalParts.isPending || (savedTotalParts === null && enteredTotalParts === '')}
+                          onClick={() =>
+                            savedTotalParts === null
+                              ? setTotalPartsDrafts((drafts) => {
+                                  const next = { ...drafts };
+                                  delete next[item.id];
+                                  return next;
+                                })
+                              : persistTotalParts(item.id, null)
+                          }
+                        >
+                          {t('totalPartsClear')}
+                        </Button>
                       </div>
-                    )}
-                    <Button
-                      type="button"
-                      variant="outline"
-                      className="min-h-11 w-full"
-                      onClick={() => togglePartsEditor(item.id)}
-                    >
-                      {tc('actions.close')}
-                    </Button>
-                  </div>
+                    </div>
+                  )}
+                </ReceiptItemAllocations>
+                {receipt?.isManual && !partsOpen && savedTotalParts !== null && (
+                  <p className="mt-2 text-xs text-muted-foreground" data-testid="group-compact-parts-progress">
+                    {remainingParts === null
+                      ? t('totalPartsInvalidConsumed')
+                      : remainingParts < 0
+                        ? t('totalPartsOverclaimed', { count: -remainingParts })
+                        : t('totalPartsRemaining', { count: remainingParts })}
+                  </p>
                 )}
               </CardContent>
             </Card>
@@ -1379,6 +1331,7 @@ export function ItemAssignment({
           className="min-h-11 w-full"
           onClick={handleSaveForLater}
           disabled={
+            partsDraftDirty ||
             saveForLater.isPending ||
             saveOwnParts.isPending ||
             creatorClaimsStale ||
@@ -1414,7 +1367,11 @@ export function ItemAssignment({
         title={t('removeTitle', { name: removeItem?.name ?? '' })}
         description={t('removeDescription')}
         confirmLabel={t('remove')}
-        onConfirm={() => removeItem && deleteItem.mutate({ itemId: removeItem.id })}
+        onConfirm={() => {
+          if (!removeItem) return;
+          if (allocationEditorId === removeItem.id) openAllocationEditor(null);
+          deleteItem.mutate({ itemId: removeItem.id });
+        }}
       />
     </form>
   );
