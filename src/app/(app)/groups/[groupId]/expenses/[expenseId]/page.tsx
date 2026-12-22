@@ -5,6 +5,8 @@ import { useLocale, useTranslations } from 'use-intl';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { trpc } from '@/lib/trpc';
+import { guestVisualColorStyle } from '@/lib/guest-visual-color';
+import { receiptParticipantChipClass, ReceiptPartsBadge } from '@/components/receipts/participant-chip';
 import { formatCents } from '@/lib/money';
 import { manualExpenseBreakdown } from '@/lib/manual-expense-breakdown';
 import { Button } from '@/components/ui/button';
@@ -195,7 +197,7 @@ export default function ExpenseDetailPage({ params }: { params: Promise<{ groupI
                 {receiptItems.data.items.map((item) => (
                   <div
                     key={item.id}
-                    className="min-w-0 space-y-2 border-b pb-3 last:border-b-0 last:pb-0"
+                    className="min-w-0 space-y-3 rounded-xl border bg-card p-3"
                     data-testid="group-finalized-receipt-item"
                   >
                     <div className="flex min-w-0 flex-wrap items-start justify-between gap-x-3 gap-y-1">
@@ -218,7 +220,10 @@ export default function ExpenseDetailPage({ params }: { params: Promise<{ groupI
                     {item.assignments.length === 0 ? (
                       <p className="text-muted-foreground">{t('detail.itemUnassigned')}</p>
                     ) : (
-                      <div className="min-w-0 space-y-1.5 pl-2" data-testid="group-finalized-item-allocations">
+                      <div
+                        className="flex min-w-0 flex-wrap items-start gap-2"
+                        data-testid="group-finalized-item-allocations"
+                      >
                         {[...item.assignments]
                           .sort((a, b) => personName(a.userId).localeCompare(personName(b.userId), 'ru'))
                           .map((assignment) => {
@@ -227,24 +232,31 @@ export default function ExpenseDetailPage({ params }: { params: Promise<{ groupI
                             return (
                               <div
                                 key={assignment.userId}
-                                className="flex min-w-0 flex-wrap items-start justify-between gap-x-2 gap-y-1"
+                                className="flex min-w-0 max-w-full flex-col items-center gap-1"
                                 data-testid="group-finalized-item-allocation"
                               >
-                                <span className="min-w-0 flex-1 basis-24 [overflow-wrap:anywhere]">
-                                  <span data-testid="group-finalized-allocation-name">{name}</span>
-                                  <sup
-                                    className="relative -top-1 ml-1 inline-flex min-h-5 min-w-5 items-center justify-center rounded-md border border-slate-500 px-1 text-[12px] font-bold leading-none dark:border-slate-300"
-                                    aria-label={t('detail.personalParts', {
+                                <span
+                                  className={receiptParticipantChipClass}
+                                  style={guestVisualColorStyle({ id: assignment.userId })}
+                                  data-testid="group-finalized-allocation-chip"
+                                >
+                                  <span
+                                    className="min-w-0 [overflow-wrap:anywhere]"
+                                    data-testid="group-finalized-allocation-name"
+                                  >
+                                    {name}
+                                  </span>
+                                  <ReceiptPartsBadge
+                                    parts={assignment.shareOfItem}
+                                    label={t('detail.personalParts', {
                                       mine: assignment.shareOfItem,
                                       total: item.assignments.reduce((sum, a) => sum + a.shareOfItem, 0),
                                     })}
-                                    data-testid="group-finalized-allocation-parts"
-                                  >
-                                    {assignment.shareOfItem}
-                                  </sup>
+                                    testId="group-finalized-allocation-parts"
+                                  />
                                 </span>
                                 <span
-                                  className="ml-auto min-w-0 max-w-full text-right tabular-nums [overflow-wrap:anywhere]"
+                                  className="min-w-0 max-w-full text-center text-xs tabular-nums [overflow-wrap:anywhere]"
                                   data-testid="group-finalized-allocation-amount"
                                 >
                                   {share === undefined

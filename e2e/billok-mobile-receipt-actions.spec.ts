@@ -108,8 +108,13 @@ test('group receipt: add, edit, cancel, split, assign, save, delete and finalize
   // Assign a real group member to the new item.
   const bobChip = updated.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }).first();
   await touchTarget(bobChip);
+  await expect(bobChip).toHaveAttribute('aria-pressed', 'false');
+  const bobColor = await bobChip.evaluate((el) => getComputedStyle(el).backgroundColor);
   await bobChip.click();
-  await expect(bobChip).toHaveClass(/bg-primary/);
+  await expect(bobChip).toHaveAttribute('aria-pressed', 'true');
+  await expect(bobChip).toHaveCSS('background-color', bobColor);
+  await expect(bobChip.getByTestId('group-draft-selected')).toBeVisible();
+  await expect(bobChip.getByTestId('group-draft-allocation-parts')).toHaveText('1');
 
   // Persist and reload: the item and member assignment must survive.
   await page.getByTestId('save-for-later-btn').click();
@@ -119,7 +124,10 @@ test('group receipt: add, edit, cancel, split, assign, save, delete and finalize
   await expect(item(page, 'Булочка большая')).toHaveCount(1);
   await expect(
     item(page, 'Булочка большая').locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }),
-  ).toHaveClass(/bg-primary/);
+  ).toHaveAttribute('aria-pressed', 'true');
+  await expect(bobChip).toHaveCSS('background-color', bobColor);
+  await expect(bobChip.getByTestId('group-draft-selected')).toBeVisible();
+  await expect(bobChip.getByTestId('group-draft-allocation-parts')).toHaveText('1');
   await noDocumentOverflow(page);
 
   // Destructive action must be cancellable and only delete on explicit confirmation.
@@ -540,6 +548,12 @@ test('two registered group members independently save voluntary RUB tips on a mo
     await add.getByRole('button', { name: 'Добавить', exact: true }).click();
     const dessert = item(page, longItemName);
     await expect(dessert).toBeVisible();
+    const draftColors = new Map<string, string>();
+    for (const name of ['Alice', 'Bob']) {
+      const chip = dessert.locator('[data-testid^="member-toggle-"]').filter({ hasText: name });
+      await expect(chip).toHaveAttribute('aria-pressed', 'false');
+      draftColors.set(name, await chip.evaluate((element) => getComputedStyle(element).backgroundColor));
+    }
     // Alice claims her own part, without any permission to change Bob's part or prices.
     const aliceDessert = item(alicePage, longItemName);
     await expect(aliceDessert).toBeVisible({ timeout: 15_000 });
@@ -552,6 +566,14 @@ test('two registered group members independently save voluntary RUB tips on a mo
     // requesting a reload or overwriting her claim when he adds his own.
     await expect(dessert.getByLabel('Частей: Alice')).toHaveValue('1', { timeout: 15_000 });
     await dessert.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }).click();
+    for (const name of ['Alice', 'Bob']) {
+      const row = dessert.getByTestId('group-draft-allocation').filter({ hasText: name });
+      const chip = row.locator('[data-testid^="member-toggle-"]');
+      await expect(chip).toHaveAttribute('aria-pressed', 'true');
+      await expect(chip).toHaveCSS('background-color', draftColors.get(name)!);
+      await expect(row.getByTestId('group-draft-allocation-parts')).toHaveText('1');
+      await expect(row.getByTestId('group-draft-allocation-amount')).toContainText('5,00');
+    }
     await page.locator('#title').fill(longReceiptTitle);
     // The creator Bob consumed this dish. A 1001-kopeck split 1:1 gives
     // Alice 500, Bob 500 for food plus an explicit 1-kopeck correction.
@@ -599,6 +621,11 @@ test('two registered group members independently save voluntary RUB tips on a mo
     await expect(allocations).toHaveCount(2);
     for (const name of ['Alice', 'Bob']) {
       const row = allocations.filter({ has: page.getByText(name, { exact: false }) });
+      await expect(row.getByTestId('group-finalized-allocation-chip')).toHaveCSS(
+        'background-color',
+        draftColors.get(name)!,
+      );
+      await expect(row.getByRole('button')).toHaveCount(0);
       await expect(row.getByTestId('group-finalized-allocation-parts')).toHaveText('1');
       await expect(row.getByTestId('group-finalized-allocation-amount')).toContainText('5,00');
     }
@@ -652,6 +679,11 @@ test('two registered group members independently save voluntary RUB tips on a mo
     const expenseUrl = '/groups/' + groupId + '/expenses/' + finalized.id;
     await page.goto(expenseUrl + '/edit', { waitUntil: 'networkidle' });
     await expect(page.getByTestId('group-revision-editor')).toBeVisible();
+    for (const name of ['Alice', 'Bob']) {
+      const chip = page.getByTestId('group-revision-allocation-chip').filter({ hasText: name });
+      await expect(chip).toHaveCSS('background-color', draftColors.get(name)!);
+      await expect(chip.locator('sup')).toHaveText('1');
+    }
     for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
       await page.setViewportSize({ width, height: 600 });
       await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });

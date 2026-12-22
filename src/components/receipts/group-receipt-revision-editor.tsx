@@ -6,6 +6,8 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import type { inferRouterOutputs } from '@trpc/server';
 import type { AppRouter } from '@/server/trpc/router';
+import { guestVisualColorStyle } from '@/lib/guest-visual-color';
+import { receiptParticipantChipClass, ReceiptPartsBadge } from './participant-chip';
 import { trpc } from '@/lib/trpc';
 import { centsToDecimal, formatCents, isValidMoneyInput, MAX_MONEY_CENTS, parseToCents } from '@/lib/money';
 import { parseReceiptQuantity } from '@/lib/receipt-quantity';
@@ -263,9 +265,12 @@ function RevisionForm({
                 <div key={member.id} className="flex min-w-0 items-center gap-2">
                   <Label
                     htmlFor={`new-parts-${index}-${memberIndex}`}
-                    className="min-w-0 flex-1 [overflow-wrap:anywhere]"
+                    className={receiptParticipantChipClass}
+                    style={guestVisualColorStyle({ id: member.id })}
                   >
-                    {t('receipt.partsFor', { name: member.name })}
+                    <span className="min-w-0 [overflow-wrap:anywhere]">
+                      {t('receipt.partsFor', { name: member.name })}
+                    </span>
                   </Label>
                   <Input
                     id={`new-parts-${index}-${memberIndex}`}
@@ -289,12 +294,19 @@ function RevisionForm({
           ) : (
             <div className="space-y-1 text-sm">
               <p className="text-muted-foreground">{t('revision.savedParts')}</p>
-              {Object.entries(item.parts).map(([id, parts]) => (
-                <div key={id} className="flex min-w-0 gap-2">
-                  <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{names[id] ?? t('detail.unknown')}</span>
-                  <span>{parts}</span>
-                </div>
-              ))}
+              <div className="flex min-w-0 flex-wrap gap-2">
+                {Object.entries(item.parts).map(([id, parts]) => (
+                  <span
+                    key={id}
+                    className={receiptParticipantChipClass}
+                    style={guestVisualColorStyle({ id })}
+                    data-testid="group-revision-allocation-chip"
+                  >
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{names[id] ?? t('detail.unknown')}</span>
+                    <ReceiptPartsBadge parts={parts} />
+                  </span>
+                ))}
+              </div>
             </div>
           )}
         </CardContent>

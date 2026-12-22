@@ -10,7 +10,11 @@ import { trpc } from '@/lib/trpc';
 import { formatCents, centsToDecimal, parseToCents, isValidMoneyInput, MAX_MONEY_CENTS } from '@/lib/money';
 import { parseReceiptQuantity } from '@/lib/receipt-quantity';
 import { calculateSplitTotals } from '@/lib/split-calculator';
-import { calculateManualReceiptAllocation, manualPortionProgress } from '@/lib/manual-receipt-split';
+import {
+  calculateManualReceiptAllocation,
+  manualPortionProgress,
+  type ManualReceiptAllocation,
+} from '@/lib/manual-receipt-split';
 import { manualPartsConfirmationSnapshot } from '@/lib/manual-parts-confirmation';
 import { manualKnownPartsBalance } from '@/lib/manual-known-parts';
 import { Button } from '@/components/ui/button';
@@ -18,7 +22,8 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
-import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import { guestVisualColorStyle } from '@/lib/guest-visual-color';
+import { receiptParticipantChipClass, ReceiptPartsBadge } from './participant-chip';
 import { chipLabels } from '@/lib/avatar';
 import { Check, Users, Pencil, Trash2, Plus, Scissors, Bookmark, Crown, Banknote } from 'lucide-react';
 import { toast } from 'sonner';
@@ -393,7 +398,7 @@ export function ItemAssignment({
 
   // Calculate per-person totals using shared calculateSplitTotals (Finding #30).
   // Memoized to avoid recomputation on every render (Finding #36).
-  const perPersonAllocation = useMemo(() => {
+  const perPersonAllocation = useMemo<ManualReceiptAllocation>(() => {
     if (receipt?.isManual && receipt.creatorId) {
       const chosen = Object.entries(assignments)
         .filter(([receiptItemId, userIds]) => userIds.size > 0 && items.some((item) => item.id === receiptItemId))
@@ -416,6 +421,7 @@ export function ItemAssignment({
         items: items.filter((item) => chosen.some((a) => a.receiptItemId === item.id)),
         assignments: chosen,
         creatorId: receipt.creatorId,
+        includeItemShares: true,
       });
     }
     // Build member-id -> index mapping for calculateSplitTotals
@@ -492,24 +498,6 @@ export function ItemAssignment({
 
   const finalizationRevision = receiptData.data?.finalizationRevision;
 
-  // Precompute member initials to avoid recalculation every render (Finding #37)
-  const memberInitials = useMemo(
-    () =>
-      new Map(
-        members.map((m) => [
-          m.id,
-          m.name
-            ? m.name
-                .split(' ')
-                .map((n) => n[0])
-                .join('')
-                .toUpperCase()
-                .slice(0, 2)
-            : '?',
-        ]),
-      ),
-    [members],
-  );
   // First names, or whole names where two people share one (#277)
   const memberLabels = useMemo(() => {
     const labels = chipLabels(members.map((m) => m.name));
@@ -1062,37 +1050,58 @@ export function ItemAssignment({
                 <div className="flex flex-wrap gap-1.5">
                   {members.map((m) => {
                     const isAssigned = assigned.has(m.id);
+                    const share = perPersonAllocation.itemShares?.get(item.id)?.get(m.id);
                     return (
-                      <button
+                      <div
                         key={m.id}
-                        type="button"
-                        onClick={() => toggleAssignment(item.id, m.id)}
-                        disabled={!isManualCreator && m.id !== currentUserId}
-                        data-testid={`member-toggle-${m.id}`}
-                        className={`flex min-h-11 max-w-full items-center gap-1 rounded-full px-3 py-2 text-sm transition-colors ${
-                          isAssigned
-                            ? 'bg-primary text-primary-foreground'
-                            : 'bg-muted text-muted-foreground hover:bg-muted/80'
-                        }`}
+                        className="flex min-w-0 max-w-full flex-col items-center gap-1"
+                        data-testid="group-draft-allocation"
                       >
-                        <Avatar className="h-4 w-4">
-                          <AvatarFallback className="text-[8px]">{memberInitials.get(m.id) ?? '?'}</AvatarFallback>
-                        </Avatar>
-                        <span
-                          data-testid="chip-label"
-                          className="min-w-0 text-left [overflow-wrap:anywhere]"
-                          title={m.name ?? undefined}
+                        <button
+                          type="button"
+                          onClick={() => toggleAssignment(item.id, m.id)}
+                          disabled={!isManualCreator && m.id !== currentUserId}
+                          aria-pressed={isAssigned}
+                          data-testid={`member-toggle-${m.id}`}
+                          style={guestVisualColorStyle({ id: m.id })}
+                          className={`${receiptParticipantChipClass} focus-visible:outline-2 focus-visible:outline-offset-2 ${isAssigned ? 'ring-2 ring-current ring-offset-1' : ''}`}
                         >
-                          {memberLabels.get(m.id) ?? '?'}
-                        </span>
-                        {m.id === safeReceipt.creatorId && (
-                          <Crown className="size-4 shrink-0" role="img" aria-label={t('authorRole')} />
+                          <span
+                            data-testid="chip-label"
+                            className="min-w-0 text-left [overflow-wrap:anywhere]"
+                            title={m.name ?? undefined}
+                          >
+                            {memberLabels.get(m.id) ?? '?'}
+                          </span>
+                          {m.id === safeReceipt.creatorId && (
+                            <Crown className="size-4 shrink-0" role="img" aria-label={t('authorRole')} />
+                          )}
+                          {m.id === effectivePaidById && (
+                            <Banknote className="size-4 shrink-0" role="img" aria-label={t('payerRole')} />
+                          )}
+                          {isAssigned && (
+                            <>
+                              <ReceiptPartsBadge
+                                parts={partsByItem[item.id]?.[m.id] ?? 1}
+                                testId="group-draft-allocation-parts"
+                              />
+                              <Check
+                                className="size-4 shrink-0"
+                                aria-hidden="true"
+                                data-testid="group-draft-selected"
+                              />
+                            </>
+                          )}
+                        </button>
+                        {isAssigned && share !== undefined && (
+                          <span
+                            className="min-w-0 max-w-full text-center text-xs tabular-nums [overflow-wrap:anywhere]"
+                            data-testid="group-draft-allocation-amount"
+                          >
+                            {formatCents(share, safeExtracted.currency, locale)}
+                          </span>
                         )}
-                        {m.id === effectivePaidById && (
-                          <Banknote className="size-4 shrink-0" role="img" aria-label={t('payerRole')} />
-                        )}
-                        {isAssigned && <Check className="h-3 w-3 shrink-0" />}
-                      </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -1268,7 +1277,14 @@ export function ItemAssignment({
               if (!total) return null;
               return (
                 <div key={m.id} className="flex min-w-0 items-center justify-between gap-2 text-sm">
-                  <span className="min-w-0 break-words">{m.name ?? t('unnamed')}</span>
+                  <span className="flex min-w-0 items-center gap-2 [overflow-wrap:anywhere]">
+                    <span
+                      className="size-5 shrink-0 rounded-full border"
+                      style={guestVisualColorStyle({ id: m.id })}
+                      aria-hidden="true"
+                    />
+                    <span className="min-w-0">{m.name ?? t('unnamed')}</span>
+                  </span>
                   <span className="shrink-0 font-medium tabular-nums">
                     {formatCents(total, safeExtracted.currency, locale)}
                   </span>
