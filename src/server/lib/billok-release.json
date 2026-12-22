@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "2.3.0",
-  "taskId": "TASK-BILLOK-026",
-  "taskTitle": "Редактирование цен и добавление позиций в сохранённом чеке",
-  "pullRequest": 74
+  "version": "2.4.0",
+  "taskId": "TASK-BILLOK-027",
+  "taskTitle": "Унификация функциональности обычных чеков и чеков постоянных групп",
+  "pullRequest": 76
 }

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { AppError } from '@/server/lib/app-error';
 import { Prisma } from '@/generated/prisma/client';
 import type { PrismaClient } from '@/generated/prisma/client';
@@ -16,6 +16,21 @@ import { MAX_MONEY_CENTS } from '@/lib/money';
 import { manualPartsConfirmationSnapshot } from '@/lib/manual-parts-confirmation';
 import { manualKnownPartsBalance } from '@/lib/manual-known-parts';
 import { deleteUnusedSplitReceipts } from '../../lib/receipt-cleanup';
+import { planGroupReceiptRevision } from '@/lib/group-receipt-revision';
+import {
+  consolidateGroupReceiptShares,
+  groupReceiptPaymentGroupsSchema,
+  type GroupReceiptPaymentGroups,
+} from '@/lib/group-receipt-payment-groups';
+import { receiptGroupsRevision } from '@/lib/receipt-payment-groups';
+import {
+  ownPartsChangesSchema,
+  receiptParticipantIdsSchema,
+  saveGroupReceiptOwnParts,
+  saveGroupReceiptOwnTip,
+  setGroupReceiptParticipants,
+} from '../../lib/group-receipt-participation';
+import { manualExpenseBreakdown } from '@/lib/manual-expense-breakdown';
 
 /**
  * Verify that a receipt exists and the user has access to it (via group membership).
@@ -45,6 +60,42 @@ async function verifyReceiptAccess(
     }
   }
   return receipt;
+}
+
+/** Item writes are draft-only and must serialize with finalization.
+ * Do not allow direct item endpoints to bypass the atomic finalized correction.
+ */
+async function withEditableReceipt<T>(
+  db: PrismaClient,
+  receiptId: string,
+  userId: string,
+  write: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  const initial = await verifyReceiptAccess(db, receiptId, userId);
+  if (initial.uploadedById !== userId) throw new AppError('FORBIDDEN');
+  return db.$transaction(async (tx) => {
+    if (initial.groupId) await lockActiveGroup(tx, initial.groupId, 'archivedEditExpense');
+    await tx.$queryRaw`SELECT 1 FROM "Receipt" WHERE "id" = ${receiptId} FOR UPDATE`;
+    const current = await verifyReceiptAccess(tx, receiptId, userId);
+    if (current.groupId !== initial.groupId || current.uploadedById !== userId) throw new AppError('FORBIDDEN');
+    if (current.status !== 'COMPLETED') throw new AppError('BAD_REQUEST', 'receiptNotReady');
+    if (await tx.expense.findUnique({ where: { receiptId } })) {
+      throw new AppError('BAD_REQUEST', 'receiptAlreadyHasExpense');
+    }
+    return write(tx);
+  });
+}
+
+function savedAssignmentsRevision(rows: readonly { receiptItemId: string; userId: string; shareOfItem: number }[]) {
+  return createHash('sha256')
+    .update(
+      JSON.stringify(
+        rows
+          .map((row) => [row.receiptItemId, row.userId, row.shareOfItem])
+          .sort((a, b) => String(a[0]).localeCompare(String(b[0])) || String(a[1]).localeCompare(String(b[1]))),
+      ),
+    )
+    .digest('hex');
 }
 
 function manualReceiptRevision(receipt: {
@@ -82,6 +133,8 @@ function manualReceiptRevision(receipt: {
           a.localeCompare(b),
         ),
         payer: receipt.paidById ?? null,
+        paymentGroups: receiptGroupsRevision(data.paymentGroups ?? []),
+        participantIds: data.participantIds ? [...data.participantIds].sort() : null,
       }),
     )
     .digest('hex');
@@ -118,9 +171,10 @@ export const receiptsRouter = createTRPCRouter({
   getReceiptItems: protectedProcedure.input(z.object({ receiptId: z.string() })).query(async ({ ctx, input }) => {
     const receipt = await verifyReceiptAccess(ctx.db, input.receiptId, ctx.user.id, {
       items: {
-        orderBy: { sortOrder: 'asc' },
+        orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
         include: { assignments: true },
       },
+      expense: { select: { id: true, paidById: true } },
     });
 
     type ReceiptItem = {
@@ -133,15 +187,20 @@ export const receiptsRouter = createTRPCRouter({
       assignments: { id: string; receiptItemId: string; userId: string; shareOfItem: number }[];
     };
 
-    const receiptWithItems = receipt as typeof receipt & { items: ReceiptItem[] };
+    const receiptWithItems = receipt as typeof receipt & {
+      items: ReceiptItem[];
+      expense?: { id: string; paidById: string } | null;
+    };
 
     return {
       receipt: {
         id: receiptWithItems.id,
+        groupId: receiptWithItems.groupId,
+        expenseId: receiptWithItems.expense?.id ?? null,
         status: receiptWithItems.status,
         isManual: true,
         creatorId: receiptWithItems.uploadedById,
-        paidById: receiptWithItems.paidById,
+        paidById: receiptWithItems.expense?.paidById ?? receiptWithItems.paidById,
         extractedData: receiptWithItems.extractedData as {
           merchantName?: string;
           date?: string;
@@ -151,11 +210,22 @@ export const receiptsRouter = createTRPCRouter({
           total: number;
           currency: string;
           personalTips?: Record<string, number>;
+          participantIds?: string[];
+          paymentGroups?: GroupReceiptPaymentGroups;
           declaredTotalPartsByItem?: Record<string, number>;
         } | null,
       },
       items: receiptWithItems.items as ReceiptItem[],
       finalizationRevision: manualReceiptRevision(receiptWithItems),
+      assignmentsRevision: savedAssignmentsRevision(
+        receiptWithItems.items.flatMap((item) =>
+          item.assignments.map((claim) => ({
+            receiptItemId: item.id,
+            userId: claim.userId,
+            shareOfItem: claim.shareOfItem,
+          })),
+        ),
+      ),
     };
   }),
 
@@ -235,72 +305,15 @@ export const receiptsRouter = createTRPCRouter({
   // until the subsequent personal-tip settlement stage.
   setPersonalTip: groupMemberProcedure
     .input(
-      z.object({
+      z.strictObject({
         groupId: z.string(),
         receiptId: z.string(),
         tipCents: z.number().int().min(0).max(MAX_MONEY_CENTS),
       }),
     )
-    .mutation(async ({ ctx, input }) => {
-      return ctx.db.$transaction(async (tx) => {
-        // Serialize updates of the SAME receipt so two members can independently
-        // save tips without replacing each other's extractedData.personalTips.
-        // No group row lock: this mutation does not change balances or membership.
-        const [locked] = await tx.$queryRaw<{ id: string }[]>`
-          SELECT "id" FROM "Receipt" WHERE "id" = ${input.receiptId} FOR UPDATE`;
-        if (!locked) throw new AppError('NOT_FOUND');
-
-        const receipt = await tx.receipt.findUnique({ where: { id: input.receiptId } });
-        if (!receipt || receipt.groupId !== input.groupId) {
-          throw new AppError('NOT_FOUND');
-        }
-        if (receipt.status !== 'COMPLETED') {
-          throw new AppError('BAD_REQUEST', 'receiptNotReady');
-        }
-
-        const [group, member, expense] = await Promise.all([
-          tx.group.findUnique({
-            where: { id: input.groupId },
-            select: { currency: true, archivedAt: true },
-          }),
-          tx.groupMember.findUnique({
-            where: { userId_groupId: { userId: ctx.user.id, groupId: input.groupId } },
-          }),
-          tx.expense.findUnique({ where: { receiptId: input.receiptId } }),
-        ]);
-        if (!member || member.removedAt) throw new AppError('FORBIDDEN');
-        if (!group || group.archivedAt) {
-          throw new AppError('BAD_REQUEST', 'archivedAddExpense');
-        }
-        if (group.currency.toUpperCase() !== 'RUB') {
-          throw new AppError('BAD_REQUEST', 'rubOnlyReceipt');
-        }
-        if (expense) {
-          throw new AppError('BAD_REQUEST', 'receiptAlreadyHasExpense');
-        }
-
-        const extracted = parseExtractedData(receipt.extractedData);
-        if (extracted.currency.toUpperCase() !== 'RUB' || extracted.tax !== 0 || extracted.tip !== 0) {
-          throw new AppError('BAD_REQUEST', 'rubOnlyReceipt');
-        }
-        const storedTips = extracted.personalTips;
-        const tips =
-          storedTips && typeof storedTips === 'object' && !Array.isArray(storedTips)
-            ? (storedTips as Record<string, number>)
-            : {};
-        if ((tips[ctx.user.id] ?? 0) !== input.tipCents) {
-          await tx.receipt.update({
-            where: { id: input.receiptId },
-            data: {
-              extractedData: {
-                ...extracted,
-                personalTips: { ...tips, [ctx.user.id]: input.tipCents },
-              } as Prisma.InputJsonValue,
-            },
-          });
-        }
-        return { success: true, tipCents: input.tipCents };
-      });
+    .mutation(({ ctx, input }) => {
+      if (ctx.impersonating) throw new AppError('FORBIDDEN');
+      return ctx.db.$transaction((tx) => saveGroupReceiptOwnTip(tx, input, ctx.user.id));
     }),
 
   updateItem: protectedProcedure
@@ -308,9 +321,9 @@ export const receiptsRouter = createTRPCRouter({
       z.object({
         itemId: z.string(),
         name: z.string().trim().min(1).max(200).optional(),
-        quantity: z.number().int().min(1).optional(),
-        unitPrice: z.number().int().min(0).optional(),
-        totalPrice: z.number().int().min(0).optional(),
+        quantity: z.number().int().min(1).max(MAX_MONEY_CENTS).optional(),
+        unitPrice: z.number().int().min(0).max(MAX_MONEY_CENTS).optional(),
+        totalPrice: z.number().int().min(0).max(MAX_MONEY_CENTS).optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -318,13 +331,10 @@ export const receiptsRouter = createTRPCRouter({
         where: { id: input.itemId },
       });
       if (!item) throw new AppError('NOT_FOUND');
-      await verifyReceiptAccess(ctx.db, item.receiptId, ctx.user.id);
-
       const { itemId, ...data } = input;
-      return ctx.db.receiptItem.update({
-        where: { id: itemId },
-        data: stripUndefined(data),
-      });
+      return withEditableReceipt(ctx.db, item.receiptId, ctx.user.id, (tx) =>
+        tx.receiptItem.update({ where: { id: itemId }, data: stripUndefined(data) }),
+      );
     }),
 
   addItem: protectedProcedure
@@ -332,28 +342,28 @@ export const receiptsRouter = createTRPCRouter({
       z.object({
         receiptId: z.string(),
         name: z.string().trim().min(1).max(200),
-        quantity: z.number().int().min(1).default(1),
-        unitPrice: z.number().int().min(0),
-        totalPrice: z.number().int().min(0),
+        quantity: z.number().int().min(1).max(MAX_MONEY_CENTS).default(1),
+        unitPrice: z.number().int().min(0).max(MAX_MONEY_CENTS),
+        totalPrice: z.number().int().min(0).max(MAX_MONEY_CENTS),
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      await verifyReceiptAccess(ctx.db, input.receiptId, ctx.user.id);
-
-      const maxSort = await ctx.db.receiptItem.findFirst({
-        where: { receiptId: input.receiptId },
-        orderBy: { sortOrder: 'desc' },
-        select: { sortOrder: true },
-      });
-      return ctx.db.receiptItem.create({
-        data: {
-          receiptId: input.receiptId,
-          name: input.name,
-          quantity: input.quantity,
-          unitPrice: input.unitPrice,
-          totalPrice: input.totalPrice,
-          sortOrder: (maxSort?.sortOrder ?? 0) + 1,
-        },
+      return withEditableReceipt(ctx.db, input.receiptId, ctx.user.id, async (tx) => {
+        const maxSort = await tx.receiptItem.findFirst({
+          where: { receiptId: input.receiptId },
+          orderBy: { sortOrder: 'desc' },
+          select: { sortOrder: true },
+        });
+        return tx.receiptItem.create({
+          data: {
+            receiptId: input.receiptId,
+            name: input.name,
+            quantity: input.quantity,
+            unitPrice: input.unitPrice,
+            totalPrice: input.totalPrice,
+            sortOrder: (maxSort?.sortOrder ?? 0) + 1,
+          },
+        });
       });
     }),
 
@@ -362,13 +372,11 @@ export const receiptsRouter = createTRPCRouter({
       where: { id: input.itemId },
     });
     if (!item) throw new AppError('NOT_FOUND');
-    await verifyReceiptAccess(ctx.db, item.receiptId, ctx.user.id);
-
-    await ctx.db.receiptItemAssignment.deleteMany({
-      where: { receiptItemId: input.itemId },
+    return withEditableReceipt(ctx.db, item.receiptId, ctx.user.id, async (tx) => {
+      await tx.receiptItemAssignment.deleteMany({ where: { receiptItemId: input.itemId } });
+      await tx.receiptItem.delete({ where: { id: input.itemId } });
+      return { success: true };
     });
-    await ctx.db.receiptItem.delete({ where: { id: input.itemId } });
-    return { success: true };
   }),
 
   splitItem: protectedProcedure
@@ -383,13 +391,7 @@ export const receiptsRouter = createTRPCRouter({
         where: { id: input.itemId },
       });
       if (!item) throw new AppError('NOT_FOUND');
-      await verifyReceiptAccess(ctx.db, item.receiptId, ctx.user.id);
-
-      if (input.splitQuantity >= item.quantity) {
-        throw new AppError('BAD_REQUEST', 'splitQuantityOverTotal');
-      }
-
-      return ctx.db.$transaction(async (tx) => {
+      return withEditableReceipt(ctx.db, item.receiptId, ctx.user.id, async (tx) => {
         const current = await tx.receiptItem.findUniqueOrThrow({
           where: { id: input.itemId },
         });
@@ -475,7 +477,7 @@ export const receiptsRouter = createTRPCRouter({
 
       const receipt = await ctx.db.receipt.findUnique({
         where: { id: input.receiptId },
-        include: { items: true },
+        include: { items: { orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }] } },
       });
       if (!receipt || receipt.status !== 'COMPLETED') {
         throw new AppError('BAD_REQUEST', 'receiptNotReady');
@@ -532,9 +534,14 @@ export const receiptsRouter = createTRPCRouter({
 
       // All BillOK receipts are manual; each share uses integer kopecks.
       const totalAmount = receipt.items.reduce((sum, item) => sum + item.totalPrice, 0);
+      const orderedAssignments = [...input.assignments].sort(
+        (a, b) =>
+          receipt.items.findIndex((item) => item.id === a.receiptItemId) -
+          receipt.items.findIndex((item) => item.id === b.receiptItemId),
+      );
       const userTotals = calculateManualReceiptTotals({
         items: receipt.items,
-        assignments: input.assignments.map((a) => ({
+        assignments: orderedAssignments.map((a) => ({
           receiptItemId: a.receiptItemId,
           people: a.userIds.map((userId, i) => ({ userId, parts: a.parts?.[i] ?? 1 })),
         })),
@@ -682,7 +689,12 @@ export const receiptsRouter = createTRPCRouter({
               throw new RangeError('Receipt item shares do not reconcile');
             }
             finalTotalAmount = totals.total;
-            finalUserTotals = totals.userTotals;
+            finalUserTotals = consolidateGroupReceiptShares(
+              totals.userTotals,
+              currentData.paymentGroups,
+              input.paidById,
+              memberIds,
+            );
           } catch (error) {
             if (!(error instanceof RangeError)) throw error;
             throw new AppError('BAD_REQUEST', 'receiptPersonalTipsInvalid', undefined, { cause: error });
@@ -738,6 +750,223 @@ export const receiptsRouter = createTRPCRouter({
       return expense;
     }),
 
+  // Correct the original completed receipt and its existing expense in one
+  // transaction. No Settlement write: payments belong to the whole group.
+  reviseFinalized: groupMemberProcedure
+    .input(
+      z.object({
+        groupId: z.string(),
+        receiptId: z.string(),
+        expectedRevision: z.string().regex(/^[a-f0-9]{64}$/),
+        changes: z
+          .array(
+            z.object({
+              id: z.string(),
+              name: z.string().trim().min(1).max(200),
+              quantity: z.number().int().positive().max(MAX_MONEY_CENTS),
+              totalPrice: z.number().int().nonnegative().max(MAX_MONEY_CENTS),
+            }),
+          )
+          .max(200),
+        additions: z
+          .array(
+            z.object({
+              name: z.string().trim().min(1).max(200),
+              quantity: z.number().int().positive().max(MAX_MONEY_CENTS),
+              totalPrice: z.number().int().nonnegative().max(MAX_MONEY_CENTS),
+              people: z
+                .array(z.object({ userId: z.string(), parts: z.number().int().min(1).max(10000) }))
+                .min(1)
+                .max(100),
+            }),
+          )
+          .max(200),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (ctx.impersonating) throw new AppError('FORBIDDEN');
+      return ctx.db.$transaction(async (tx) => {
+        await lockActiveGroup(tx, input.groupId, 'archivedEditExpense');
+        await tx.$queryRaw`SELECT 1 FROM "Receipt" WHERE "id" = ${input.receiptId} FOR UPDATE`;
+        const receipt = await tx.receipt.findUnique({
+          where: { id: input.receiptId },
+          include: { items: { orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }], include: { assignments: true } } },
+        });
+        if (!receipt || receipt.groupId !== input.groupId) throw new AppError('NOT_FOUND');
+        if (receipt.uploadedById !== ctx.user.id) throw new AppError('FORBIDDEN');
+        if (receipt.status !== 'COMPLETED' || receipt.isGuest) throw new AppError('BAD_REQUEST', 'receiptNotReady');
+        if (manualReceiptRevision(receipt) !== input.expectedRevision) {
+          throw new AppError('CONFLICT', 'receiptFinalizationChanged');
+        }
+        await tx.$queryRaw`SELECT 1 FROM "Expense" WHERE "receiptId" = ${receipt.id} FOR UPDATE`;
+        const expense = await tx.expense.findUnique({ where: { receiptId: receipt.id }, include: { shares: true } });
+        const group = await tx.group.findUnique({ where: { id: input.groupId }, select: { currency: true } });
+        const data = parseExtractedData(receipt.extractedData);
+        if (
+          !expense ||
+          expense.groupId !== input.groupId ||
+          expense.splitMode !== 'ITEM' ||
+          group?.currency !== 'RUB' ||
+          expense.currency !== 'RUB' ||
+          data.currency !== 'RUB' ||
+          !manualExpenseBreakdown({
+            receipt: {
+              creatorId: receipt.uploadedById,
+              extractedData: data as Parameters<typeof manualExpenseBreakdown>[0]['receipt']['extractedData'],
+            },
+            items: receipt.items,
+            expense,
+          })
+        ) {
+          throw new AppError('CONFLICT', 'receiptFinalizationChanged');
+        }
+        const members = await tx.groupMember.findMany({
+          where: { groupId: input.groupId, removedAt: null },
+          select: { userId: true },
+        });
+        const additions = input.additions.map((item) => ({ ...item, id: randomUUID() }));
+        let plan;
+        try {
+          plan = planGroupReceiptRevision({
+            original: receipt.items.map((item) => ({
+              id: item.id,
+              name: item.name,
+              quantity: item.quantity,
+              totalPrice: item.totalPrice,
+              people: item.assignments.map((a) => ({ userId: a.userId, parts: a.shareOfItem })),
+            })),
+            changes: input.changes,
+            additions,
+            creatorId: ctx.user.id,
+            activeMemberIds: new Set(members.map((member) => member.userId)),
+            personalTips: data.personalTips,
+            declaredTotalPartsByItem: data.declaredTotalPartsByItem,
+          });
+        } catch (error) {
+          if (!(error instanceof RangeError)) throw error;
+          throw new AppError('BAD_REQUEST', 'receiptNotReady', undefined, { cause: error });
+        }
+        for (const item of input.changes) {
+          await tx.receiptItem.update({
+            where: { id: item.id },
+            data: {
+              name: item.name,
+              quantity: item.quantity,
+              totalPrice: item.totalPrice,
+              unitPrice: Math.round(item.totalPrice / item.quantity),
+            },
+          });
+        }
+        let sortOrder = Math.max(0, ...receipt.items.map((item) => item.sortOrder));
+        for (const item of additions) {
+          await tx.receiptItem.create({
+            data: {
+              id: item.id,
+              receiptId: receipt.id,
+              name: item.name,
+              quantity: item.quantity,
+              totalPrice: item.totalPrice,
+              unitPrice: Math.round(item.totalPrice / item.quantity),
+              sortOrder: ++sortOrder,
+              assignments: { create: item.people.map((p) => ({ userId: p.userId, shareOfItem: p.parts })) },
+            },
+          });
+        }
+        await tx.receipt.update({
+          where: { id: receipt.id },
+          data: {
+            extractedData: { ...data, subtotal: plan.itemTotal, total: plan.itemTotal } as Prisma.InputJsonValue,
+          },
+        });
+        const eligible = new Set([
+          expense.paidById,
+          ...members.map((m) => m.userId),
+          ...plan.userTotals.keys(),
+          ...(data.paymentGroups ?? []).flatMap((g) => g.memberIds),
+        ]);
+        const revisedShares = consolidateGroupReceiptShares(
+          plan.userTotals,
+          data.paymentGroups,
+          expense.paidById,
+          eligible,
+        );
+        await tx.expenseShare.deleteMany({ where: { expenseId: expense.id } });
+        await tx.expenseShare.createMany({
+          data: [...revisedShares].map(([userId, amount]) => ({ expenseId: expense.id, userId, amount })),
+        });
+        await tx.expense.update({ where: { id: expense.id }, data: { amount: plan.total } });
+        await tx.activityLog.create({
+          data: {
+            groupId: input.groupId,
+            userId: ctx.user.id,
+            entityId: expense.id,
+            type: 'EXPENSE_UPDATED',
+            metadata: { fromReceipt: true, previousAmount: expense.amount, amount: plan.total },
+          },
+        });
+        return { receiptId: receipt.id, expenseId: expense.id, amount: plan.total };
+      });
+    }),
+
+  // A participant can replace only their own explicitly changed portions.
+  // Concurrent changes to other participants are merged under the receipt lock.
+  saveOwnParts: groupMemberProcedure
+    .input(z.strictObject({ groupId: z.string(), receiptId: z.string(), changes: ownPartsChangesSchema }))
+    .mutation(({ ctx, input }) => {
+      if (ctx.impersonating) throw new AppError('FORBIDDEN');
+      return ctx.db.$transaction((tx) => saveGroupReceiptOwnParts(tx, input, ctx.user.id));
+    }),
+
+  setParticipants: groupMemberProcedure
+    .input(
+      z.strictObject({
+        groupId: z.string(),
+        receiptId: z.string(),
+        participantIds: receiptParticipantIdsSchema,
+        expectedParticipantIds: receiptParticipantIdsSchema,
+      }),
+    )
+    .mutation(({ ctx, input }) => {
+      if (ctx.impersonating) throw new AppError('FORBIDDEN');
+      return ctx.db.$transaction((tx) => setGroupReceiptParticipants(tx, input, ctx.user.id));
+    }),
+
+  setPaymentGroups: groupMemberProcedure
+    .input(
+      z.object({
+        groupId: z.string(),
+        receiptId: z.string(),
+        paidById: z.string(),
+        expectedGroupRevision: z.string().max(50000),
+        groups: groupReceiptPaymentGroupsSchema,
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      return withEditableReceipt(ctx.db, input.receiptId, ctx.user.id, async (tx) => {
+        const receipt = await verifyReceiptAccess(tx, input.receiptId, ctx.user.id);
+        if (receipt.groupId !== input.groupId || !receipt.group) throw new AppError('FORBIDDEN');
+        const data = parseExtractedData(receipt.extractedData);
+        if (data.currency !== 'RUB') throw new AppError('BAD_REQUEST', 'rubOnlyReceipt');
+        if (receiptGroupsRevision(data.paymentGroups ?? []) !== input.expectedGroupRevision)
+          throw new AppError('CONFLICT', 'receiptFinalizationChanged');
+        const ids = new Set<string>(receipt.group.members.map((m: { userId: string }) => m.userId));
+        if (!ids.has(input.paidById))
+          throw new AppError('BAD_REQUEST', 'userNotGroupMember', { userId: input.paidById });
+        try {
+          consolidateGroupReceiptShares(new Map(), input.groups, input.paidById, ids);
+        } catch {
+          throw new AppError('BAD_REQUEST', 'receiptNotReady');
+        }
+        await tx.receipt.update({
+          where: { id: receipt.id },
+          data: {
+            paidById: input.paidById,
+            extractedData: { ...data, paymentGroups: input.groups } as Prisma.InputJsonValue,
+          },
+        });
+      });
+    }),
+
   saveForLater: groupMemberProcedure
     .input(
       z.object({
@@ -746,6 +975,10 @@ export const receiptsRouter = createTRPCRouter({
         paidById: z.string().nullable().optional(),
         title: z.string().trim().max(200).optional(),
         expectedDraftTitle: z.string().max(200).optional(),
+        expectedAssignmentsRevision: z
+          .string()
+          .regex(/^[a-f0-9]{64}$/)
+          .optional(),
         assignments: z
           .array(
             z.object({
@@ -794,9 +1027,32 @@ export const receiptsRouter = createTRPCRouter({
           throw new AppError('BAD_REQUEST', 'receiptAlreadyHasExpense');
         }
 
+        if (receipt.uploadedById !== ctx.user.id && (input.assignments !== undefined || input.paidById !== undefined)) {
+          throw new AppError('FORBIDDEN');
+        }
+
+        if (input.assignments !== undefined) {
+          if (!input.expectedAssignmentsRevision)
+            throw new AppError('PRECONDITION_FAILED', 'receiptFinalizationChanged');
+          const saved = await tx.receiptItemAssignment.findMany({
+            where: { receiptItem: { receiptId: receipt.id } },
+            select: { receiptItemId: true, userId: true, shareOfItem: true },
+          });
+          if (savedAssignmentsRevision(saved) !== input.expectedAssignmentsRevision) {
+            throw new AppError('CONFLICT', 'receiptFinalizationChanged');
+          }
+        }
+
         // The title belongs to the manual receipt creator. Read the latest JSON
         // under the receipt lock, retaining personal tips and portion limits.
         const extracted = parseExtractedData(receipt.extractedData);
+        if (
+          input.paidById !== undefined &&
+          extracted.paymentGroups?.length &&
+          (!input.paidById || extracted.paymentGroups.some((g) => g.memberIds.includes(input.paidById!)))
+        ) {
+          throw new AppError('BAD_REQUEST', 'receiptNotReady');
+        }
         if (input.title !== undefined) {
           if (receipt.uploadedById !== ctx.session?.user?.id || ctx.impersonating) {
             throw new AppError('FORBIDDEN');

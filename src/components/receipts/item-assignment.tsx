@@ -1,12 +1,20 @@
 'use client';
 
+import { GroupReceiptParticipantPicker } from '@/components/receipts/group-receipt-participant-picker';
+
+import { GroupReceiptPaymentGroupsEditor } from './group-receipt-payment-groups';
+
 import { useState, useEffect, useMemo } from 'react';
 import { useLocale, useTranslations } from 'use-intl';
 import { trpc } from '@/lib/trpc';
 import { formatCents, centsToDecimal, parseToCents, isValidMoneyInput, MAX_MONEY_CENTS } from '@/lib/money';
 import { parseReceiptQuantity } from '@/lib/receipt-quantity';
 import { calculateSplitTotals } from '@/lib/split-calculator';
-import { calculateManualReceiptAllocation, manualPortionProgress } from '@/lib/manual-receipt-split';
+import {
+  calculateManualReceiptAllocation,
+  manualPortionProgress,
+  type ManualReceiptAllocation,
+} from '@/lib/manual-receipt-split';
 import { manualPartsConfirmationSnapshot } from '@/lib/manual-parts-confirmation';
 import { manualKnownPartsBalance } from '@/lib/manual-known-parts';
 import { Button } from '@/components/ui/button';
@@ -14,9 +22,10 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
-import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import { guestVisualColorStyle } from '@/lib/guest-visual-color';
+import { ReceiptItemAllocations } from '@/components/guest-item-allocations';
 import { chipLabels } from '@/lib/avatar';
-import { Check, Users, Pencil, Trash2, Plus, Scissors, Bookmark } from 'lucide-react';
+import { Users, Pencil, Receipt, Trash2, Plus, Scissors, Bookmark, Crown, Banknote } from 'lucide-react';
 import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { localizedTrpcError } from '@/lib/localized-trpc-error';
@@ -41,6 +50,7 @@ export function ItemAssignment({
   const locale = useLocale();
   const t = useTranslations('expenses.receipt');
   const tc = useTranslations('common');
+  const tp = useTranslations('split.claim');
   const receiptData = trpc.receipts.getReceiptItems.useQuery(
     { receiptId },
     {
@@ -55,7 +65,12 @@ export function ItemAssignment({
   const profile = trpc.auth.getProfile.useQuery();
   const utils = trpc.useUtils();
 
-  const [assignments, setAssignments] = useState<Assignments>({});
+  const [localAssignments, setAssignments] = useState<Assignments>({});
+  const [claimsDirty, setClaimsDirty] = useState(false);
+  const [savedAssignmentsRevision, setSavedAssignmentsRevision] = useState('');
+  const [ownDraft, setOwnDraft] = useState<Record<string, { expectedParts: number; parts: number; selected: boolean }>>(
+    {},
+  );
   // A changed item, consumer or portion invalidates a previous confirmation.
   const [approvedPartsSnapshot, setApprovedPartsSnapshot] = useState<{
     parts: string;
@@ -63,7 +78,7 @@ export function ItemAssignment({
     payer: string;
     title: string;
   } | null>(null);
-  const [partsByItem, setPartsByItem] = useState<Record<string, Record<string, number>>>({});
+  const [localPartsByItem, setPartsByItem] = useState<Record<string, Record<string, number>>>({});
   const [totalPartsDrafts, setTotalPartsDrafts] = useState<Record<string, string>>({});
   const [title, setTitle] = useState('');
   const [initialTitle, setInitialTitle] = useState('');
@@ -72,6 +87,8 @@ export function ItemAssignment({
   // This field is tied to the authenticated member, never the selected payer.
   const [personalTipDraft, setPersonalTipDraft] = useState<string | null>(null);
   const [editingItem, setEditingItem] = useState<string | null>(null);
+  const [allocationEditorId, setAllocationEditorId] = useState<string | null>(null);
+  const [partsDraftDirty, setPartsDraftDirty] = useState(false);
   const [editValues, setEditValues] = useState<{ name: string; quantity: string; totalPrice: string }>({
     name: '',
     quantity: '',
@@ -125,6 +142,15 @@ export function ItemAssignment({
     onError: (e) => toast.error(localizedTrpcError(e, tc('errors.generic'))),
   });
 
+  const saveOwnParts = trpc.receipts.saveOwnParts.useMutation({
+    onSuccess: async () => {
+      await utils.receipts.getReceiptItems.invalidate({ receiptId });
+      setOwnDraft({});
+      onSaveForLater?.();
+    },
+    onError: (e) => toast.error(localizedTrpcError(e, tc('errors.generic'))),
+  });
+
   const setTotalParts = trpc.receipts.setManualItemTotalParts.useMutation({
     onError: (error) => toast.error(localizedTrpcError(error, tc('errors.generic'))),
   });
@@ -160,6 +186,7 @@ export function ItemAssignment({
     }
     setAssignments(restored);
     setPartsByItem(restoredParts);
+    setSavedAssignmentsRevision(data.assignmentsRevision);
     setFormFilled(true);
   }, [receiptData.data, formFilled, hasFreshData]);
   /* eslint-enable react-hooks/set-state-in-effect */
@@ -169,8 +196,85 @@ export function ItemAssignment({
   // Until someone picks a payer or a saved one loads, default to the current user (when
   // they're in the group), as Add Expense does (#271, #265)
   const currentUserId = profile.data?.id;
+  const isManualCreator = !!receipt?.isManual && !!currentUserId && receipt.creatorId === currentUserId;
+  const isParticipant = !!receipt?.isManual && !!currentUserId && !isManualCreator;
+  const serverAssignmentsRevision = receiptData.data?.assignmentsRevision;
+  const creatorClaimsStale =
+    isManualCreator && !!serverAssignmentsRevision && savedAssignmentsRevision !== serverAssignmentsRevision;
+
+  function restoreSavedClaims() {
+    const data = receiptData.data;
+    if (!data) return;
+    setAssignments(
+      Object.fromEntries(data.items.map((item) => [item.id, new Set(item.assignments.map((a) => a.userId))])),
+    );
+    setPartsByItem(
+      Object.fromEntries(
+        data.items.map((item) => [item.id, Object.fromEntries(item.assignments.map((a) => [a.userId, a.shareOfItem]))]),
+      ),
+    );
+    setSavedAssignmentsRevision(data.assignmentsRevision);
+    setClaimsDirty(false);
+    setApprovedPartsSnapshot(null);
+  }
+  /* eslint-disable react-hooks/set-state-in-effect -- sync persisted claims only when no unsaved creator claims exist */
+  useEffect(() => {
+    const data = receiptData.data;
+    if (
+      !formFilled ||
+      !isManualCreator ||
+      claimsDirty ||
+      !data ||
+      savedAssignmentsRevision === data.assignmentsRevision
+    )
+      return;
+    setAssignments(
+      Object.fromEntries(data.items.map((item) => [item.id, new Set(item.assignments.map((a) => a.userId))])),
+    );
+    setPartsByItem(
+      Object.fromEntries(
+        data.items.map((item) => [item.id, Object.fromEntries(item.assignments.map((a) => [a.userId, a.shareOfItem]))]),
+      ),
+    );
+    setSavedAssignmentsRevision(data.assignmentsRevision);
+    setApprovedPartsSnapshot(null);
+  }, [formFilled, isManualCreator, claimsDirty, receiptData.data, savedAssignmentsRevision]);
+  /* eslint-enable react-hooks/set-state-in-effect */
+
+  const participantClaims = useMemo(() => {
+    const selected: Assignments = {};
+    const counts: Record<string, Record<string, number>> = {};
+    for (const item of items) {
+      selected[item.id] = new Set(item.assignments.map((a) => a.userId));
+      counts[item.id] = Object.fromEntries(item.assignments.map((a) => [a.userId, a.shareOfItem]));
+      const draft = ownDraft[item.id];
+      if (currentUserId && draft) {
+        if (draft.selected) {
+          selected[item.id]!.add(currentUserId);
+          counts[item.id]![currentUserId] = draft.parts;
+        } else {
+          selected[item.id]!.delete(currentUserId);
+          delete counts[item.id]![currentUserId];
+        }
+      }
+    }
+    return { selected, counts };
+  }, [items, ownDraft, currentUserId]);
+  const assignments = isParticipant ? participantClaims.selected : localAssignments;
+  const partsByItem = isParticipant ? participantClaims.counts : localPartsByItem;
+
+  function changeOwnPart(itemId: string, selected: boolean, parts: number) {
+    if (!currentUserId || !isParticipant) return;
+    const saved =
+      items.find((item) => item.id === itemId)?.assignments.find((a) => a.userId === currentUserId)?.shareOfItem ?? 0;
+    setOwnDraft((previous) => ({
+      ...previous,
+      [itemId]: { expectedParts: previous[itemId]?.expectedParts ?? saved, selected, parts },
+    }));
+  }
+
   const defaultPaidById = currentUserId && members.some((m) => m.id === currentUserId) ? currentUserId : '';
-  const effectivePaidById = paidById || defaultPaidById;
+  const effectivePaidById = isParticipant ? (receipt?.paidById ?? '') : paidById || defaultPaidById;
   const ownTipCents = currentUserId ? (extracted?.personalTips?.[currentUserId] ?? 0) : 0;
   const personalTipValue = personalTipDraft ?? centsToDecimal(ownTipCents);
   const parsedPersonalTip = parseToCents(personalTipValue);
@@ -208,26 +312,34 @@ export function ItemAssignment({
   // duplicated from split/page.tsx. This component uses Record<string, Set<string>>
   // (id-based) while split/page uses Record<number, Set<number>> (index-based).
   // The different key types make a shared abstraction more complex than the duplication.
-  function toggleAssignment(itemId: string, userId: string) {
+  function setItemPart(itemId: string, userId: string, parts: number) {
+    if (isParticipant) {
+      if (userId === currentUserId) changeOwnPart(itemId, parts !== 0, parts);
+      return;
+    }
+    if (!isManualCreator && userId !== currentUserId) return;
+    setClaimsDirty(true);
     setApprovedPartsSnapshot(null);
     setPartsByItem((prev) => ({
       ...prev,
-      [itemId]: { ...prev[itemId], [userId]: 1 },
+      [itemId]: { ...prev[itemId], [userId]: parts },
     }));
     setAssignments((prev) => {
-      const next = { ...prev };
-      const current = new Set(next[itemId] ?? []);
-      if (current.has(userId)) {
-        current.delete(userId);
-      } else {
-        current.add(userId);
-      }
-      next[itemId] = current;
-      return next;
+      const current = new Set(prev[itemId] ?? []);
+      if (parts === 0) current.delete(userId);
+      else current.add(userId);
+      return { ...prev, [itemId]: current };
     });
   }
 
+  function openAllocationEditor(id: string | null) {
+    setAllocationEditorId(id);
+    setPartsDraftDirty(false);
+  }
+
   function assignAllToEveryone() {
+    if (!isManualCreator) return;
+    setClaimsDirty(true);
     setApprovedPartsSnapshot(null);
     const next: Assignments = {};
     for (const item of items) {
@@ -290,7 +402,7 @@ export function ItemAssignment({
 
   // Calculate per-person totals using shared calculateSplitTotals (Finding #30).
   // Memoized to avoid recomputation on every render (Finding #36).
-  const perPersonAllocation = useMemo(() => {
+  const perPersonAllocation = useMemo<ManualReceiptAllocation>(() => {
     if (receipt?.isManual && receipt.creatorId) {
       const chosen = Object.entries(assignments)
         .filter(([receiptItemId, userIds]) => userIds.size > 0 && items.some((item) => item.id === receiptItemId))
@@ -301,6 +413,11 @@ export function ItemAssignment({
             parts: partsByItem[receiptItemId]?.[userId] ?? 1,
           })),
         }));
+      chosen.sort(
+        (a, b) =>
+          items.findIndex((item) => item.id === a.receiptItemId) -
+          items.findIndex((item) => item.id === b.receiptItemId),
+      );
       if (chosen.some((a) => a.people.some((p) => !Number.isSafeInteger(p.parts) || p.parts < 1 || p.parts > 10000))) {
         return { totals: new Map<string, number>(), organizerCorrectionCents: 0 };
       }
@@ -308,6 +425,7 @@ export function ItemAssignment({
         items: items.filter((item) => chosen.some((a) => a.receiptItemId === item.id)),
         assignments: chosen,
         creatorId: receipt.creatorId,
+        includeItemShares: true,
       });
     }
     // Build member-id -> index mapping for calculateSplitTotals
@@ -366,7 +484,7 @@ export function ItemAssignment({
       return { progressByItem: {}, overclaimed: true, hasRemaining: true };
     }
   }, [items, extracted, assignments, partsByItem]);
-  const canConfirmParts = allAssigned && !knownParts.overclaimed && !knownParts.hasRemaining;
+  const canConfirmParts = !partsDraftDirty && allAssigned && !knownParts.overclaimed && !knownParts.hasRemaining;
   const currentPartsSnapshot = useMemo(
     () =>
       manualPartsConfirmationSnapshot({
@@ -381,27 +499,9 @@ export function ItemAssignment({
       }),
     [items, extracted, assignments, partsByItem],
   );
-  const isManualCreator = !!receipt?.isManual && !!currentUserId && receipt.creatorId === currentUserId;
+
   const finalizationRevision = receiptData.data?.finalizationRevision;
 
-  // Precompute member initials to avoid recalculation every render (Finding #37)
-  const memberInitials = useMemo(
-    () =>
-      new Map(
-        members.map((m) => [
-          m.id,
-          m.name
-            ? m.name
-                .split(' ')
-                .map((n) => n[0])
-                .join('')
-                .toUpperCase()
-                .slice(0, 2)
-            : '?',
-        ]),
-      ),
-    [members],
-  );
   // First names, or whole names where two people share one (#277)
   const memberLabels = useMemo(() => {
     const labels = chipLabels(members.map((m) => m.name));
@@ -418,6 +518,18 @@ export function ItemAssignment({
     return <p className="text-destructive">{t('noExtractedData')}</p>;
   }
 
+  if (
+    currentUserId &&
+    !isManualCreator &&
+    extracted.participantIds !== undefined &&
+    !extracted.participantIds.includes(currentUserId) &&
+    receipt?.paidById !== currentUserId &&
+    !extracted.paymentGroups?.some((g) => g.memberIds.includes(currentUserId)) &&
+    !items.some((item) => item.assignments.some((a) => a.userId === currentUserId))
+  ) {
+    return <p className="text-muted-foreground">Вы пока не участвуете в этом чеке. Обратитесь к создателю чека.</p>;
+  }
+
   // After early returns, these are guaranteed non-null
   const safeReceipt = receipt!;
   const safeExtracted = extracted;
@@ -429,7 +541,7 @@ export function ItemAssignment({
     e.preventDefault();
     if (!effectivePaidById || !allAssigned || createExpense.isPending) return;
     if (receipt?.isManual) {
-      if (!isManualCreator || !canConfirmParts || !finalizationRevision) return;
+      if (!isManualCreator || creatorClaimsStale || !canConfirmParts || !finalizationRevision) return;
       setApprovedPartsSnapshot({
         parts: currentPartsSnapshot,
         revision: finalizationRevision,
@@ -447,6 +559,7 @@ export function ItemAssignment({
       receipt?.isManual &&
       (!approval ||
         !isManualCreator ||
+        creatorClaimsStale ||
         !canConfirmParts ||
         approval.parts !== currentPartsSnapshot ||
         approval.revision !== finalizationRevision ||
@@ -479,10 +592,25 @@ export function ItemAssignment({
   }
 
   function handleSaveForLater() {
+    if (partsDraftDirty) return;
+    if (isParticipant) {
+      const changes = Object.entries(ownDraft)
+        .map(([itemId, draft]) => ({
+          itemId,
+          expectedParts: draft.expectedParts,
+          parts: draft.selected ? draft.parts : 0,
+        }))
+        .filter((change) => change.expectedParts !== change.parts);
+      if (changes.length) saveOwnParts.mutate({ groupId, receiptId, changes });
+      else onSaveForLater?.();
+      return;
+    }
+    if (!isManualCreator || creatorClaimsStale) return;
     saveForLater.mutate({
       groupId,
       receiptId,
       paidById: effectivePaidById || null,
+      expectedAssignmentsRevision: savedAssignmentsRevision,
       ...(isManualCreator && title !== initialTitle ? { title, expectedDraftTitle: initialTitle } : {}),
       assignments: Object.entries(assignments)
         .filter(([itemId, userIds]) => userIds.size > 0 && items.some((item) => item.id === itemId))
@@ -523,6 +651,23 @@ export function ItemAssignment({
           </div>
         </CardContent>
       </Card>
+
+      {isManualCreator && (
+        <GroupReceiptParticipantPicker
+          groupId={groupId}
+          receiptId={receiptId}
+          members={members}
+          participantIds={safeExtracted.participantIds ?? []}
+          creatorId={safeReceipt.creatorId}
+          implicitIds={[
+            ...new Set([
+              ...items.flatMap((item) => item.assignments.map((a) => a.userId)),
+              ...(safeExtracted.paymentGroups ?? []).flatMap((g) => g.memberIds),
+              ...(safeReceipt.paidById ? [safeReceipt.paidById] : []),
+            ]),
+          ]}
+        />
+      )}
 
       {/* Tips are owned by the signed-in member, not by the chosen payer or
           any other person whose items this device might assign. No debt changes yet. */}
@@ -610,13 +755,18 @@ export function ItemAssignment({
               id="paidBy"
               value={effectivePaidById}
               onChange={(e) => setPaidById(e.target.value)}
+              disabled={!isManualCreator}
               required
               className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm"
               data-testid="paid-by-select"
             >
               <option value="">{t('selectMember')}</option>
               {members.map((m) => (
-                <option key={m.id} value={m.id}>
+                <option
+                  key={m.id}
+                  value={m.id}
+                  disabled={safeExtracted.paymentGroups?.some((g) => g.memberIds.includes(m.id))}
+                >
                   {m.name ?? t('unnamed')}
                 </option>
               ))}
@@ -625,34 +775,45 @@ export function ItemAssignment({
         </CardContent>
       </Card>
 
+      <GroupReceiptPaymentGroupsEditor
+        groupId={groupId}
+        receiptId={receiptId}
+        payerId={effectivePaidById}
+        members={members}
+        groups={safeExtracted.paymentGroups ?? []}
+        editable={isManualCreator}
+      />
+
       {/* Quick actions */}
-      <div className="flex flex-wrap gap-2">
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="min-h-11 whitespace-normal"
-          onClick={assignAllToEveryone}
-          data-testid="split-all-btn"
-        >
-          <Users className="mr-2 h-4 w-4" />
-          {t('splitAllEqually')}
-        </Button>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="min-h-11 whitespace-normal"
-          onClick={() => setAddingItem(true)}
-          data-testid="add-item-btn"
-        >
-          <Plus className="mr-2 h-4 w-4" />
-          {t('addItem')}
-        </Button>
-      </div>
+      {isManualCreator && (
+        <div className="flex flex-wrap gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="min-h-11 whitespace-normal"
+            onClick={assignAllToEveryone}
+            data-testid="split-all-btn"
+          >
+            <Users className="mr-2 h-4 w-4" />
+            {t('splitAllEqually')}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="min-h-11 whitespace-normal"
+            onClick={() => setAddingItem(true)}
+            data-testid="add-item-btn"
+          >
+            <Plus className="mr-2 h-4 w-4" />
+            {t('addItem')}
+          </Button>
+        </div>
+      )}
 
       {/* Add new item form */}
-      {addingItem && (
+      {isManualCreator && addingItem && (
         <Card className="border-primary/50" data-testid="add-item-form">
           <CardContent className="py-3">
             <div
@@ -719,6 +880,7 @@ export function ItemAssignment({
         <Label>{t('assignItems', { assigned: assignedItemCount, total: items.length })}</Label>
         {items.map((item) => {
           const assigned = assignments[item.id] ?? new Set();
+          const partsOpen = allocationEditorId === item.id;
           const isEditing = editingItem === item.id;
           const consumedParts = [...assigned].map((userId) => partsByItem[item.id]?.[userId] ?? 1);
           const validConsumedParts = consumedParts.every(
@@ -801,37 +963,54 @@ export function ItemAssignment({
                     <div className="flex min-w-0 flex-wrap items-center gap-1">
                       <span className="min-w-0 break-words font-medium">{item.name}</span>
                       {item.quantity > 1 && <span className="text-xs text-muted-foreground">x{item.quantity}</span>}
-                      <button
-                        type="button"
-                        onClick={() => startEditing(item)}
-                        className="flex size-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
-                        aria-label={t('editItem', { name: item.name })}
-                        title={t('editItem', { name: item.name })}
-                      >
-                        <Pencil className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setRemoveItem({ id: item.id, name: item.name })}
-                        className="flex size-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-destructive"
-                        aria-label={t('removeItem', { name: item.name })}
-                        title={t('removeItem', { name: item.name })}
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                      {item.quantity > 1 && (
+                      {isManualCreator && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => startEditing(item)}
+                            className="flex size-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+                            aria-label={t('editItem', { name: item.name })}
+                            title={t('editItem', { name: item.name })}
+                          >
+                            <Receipt className="size-4" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRemoveItem({ id: item.id, name: item.name })}
+                            className="flex size-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-destructive"
+                            aria-label={t('removeItem', { name: item.name })}
+                            title={t('removeItem', { name: item.name })}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                          {item.quantity > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSplittingItem(item.id);
+                                setSplitQuantity('1');
+                              }}
+                              className="flex size-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+                              title={t('split')}
+                              aria-label={t('splitAriaLabel', { name: item.name })}
+                              data-testid={`split-btn-${item.id}`}
+                            >
+                              <Scissors className="h-3 w-3" />
+                            </button>
+                          )}
+                        </>
+                      )}
+                      {receipt?.isManual && (isManualCreator || isParticipant) && (
                         <button
                           type="button"
-                          onClick={() => {
-                            setSplittingItem(item.id);
-                            setSplitQuantity('1');
-                          }}
-                          className="flex size-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
-                          title={t('split')}
-                          aria-label={t('splitAriaLabel', { name: item.name })}
-                          data-testid={`split-btn-${item.id}`}
+                          className="flex size-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground"
+                          aria-label={tp('partsForPeople')}
+                          aria-expanded={partsOpen}
+                          aria-controls={`group-parts-editor-${item.id}`}
+                          data-testid={`group-parts-open-${item.id}`}
+                          onClick={() => openAllocationEditor(partsOpen ? null : item.id)}
                         >
-                          <Scissors className="h-3 w-3" />
+                          <Pencil className="size-4" aria-hidden="true" />
                         </button>
                       )}
                     </div>
@@ -887,93 +1066,64 @@ export function ItemAssignment({
                       </div>
                     );
                   })()}
-                <div className="flex flex-wrap gap-1.5">
-                  {members.map((m) => {
-                    const isAssigned = assigned.has(m.id);
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => toggleAssignment(item.id, m.id)}
-                        data-testid={`member-toggle-${m.id}`}
-                        className={`flex min-h-11 max-w-full items-center gap-1 rounded-full px-3 py-2 text-sm transition-colors ${
-                          isAssigned
-                            ? 'bg-primary text-primary-foreground'
-                            : 'bg-muted text-muted-foreground hover:bg-muted/80'
-                        }`}
-                      >
-                        <Avatar className="h-4 w-4">
-                          <AvatarFallback className="text-[8px]">{memberInitials.get(m.id) ?? '?'}</AvatarFallback>
-                        </Avatar>
-                        <span
-                          data-testid="chip-label"
-                          className="min-w-0 text-left [overflow-wrap:anywhere]"
-                          title={m.name ?? undefined}
-                        >
-                          {memberLabels.get(m.id) ?? '?'}
-                        </span>
-                        {isAssigned && <Check className="h-3 w-3" />}
-                      </button>
-                    );
+                <ReceiptItemAllocations
+                  group
+                  itemIndex={item.id}
+                  people={members.map((m) => {
+                    const share = perPersonAllocation.itemShares?.get(item.id)?.get(m.id);
+                    return {
+                      id: m.id,
+                      name: m.name ?? t('unnamed'),
+                      chipLabel: memberLabels.get(m.id) ?? '?',
+                      roleIcons: (
+                        <>
+                          {m.id === safeReceipt.creatorId && (
+                            <Crown className="size-4 shrink-0" role="img" aria-label={t('authorRole')} />
+                          )}
+                          {m.id === effectivePaidById && (
+                            <Banknote className="size-4 shrink-0" role="img" aria-label={t('payerRole')} />
+                          )}
+                        </>
+                      ),
+                      ...(share !== undefined ? { amount: formatCents(share, safeExtracted.currency, locale) } : {}),
+                    };
                   })}
-                </div>
-                {canSetTotalParts && (
-                  <div
-                    className="mt-3 min-w-0 space-y-2 rounded-lg border p-3"
-                    data-testid={'item-total-parts-' + item.id}
-                  >
-                    <Label htmlFor={'total-parts-' + item.id} className="text-sm">
-                      {t('totalPartsLabel')}
-                    </Label>
-                    <p className="text-xs text-muted-foreground">{t('totalPartsHint')}</p>
-                    <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      <Input
-                        id={'total-parts-' + item.id}
-                        data-testid={'item-total-parts-input-' + item.id}
-                        type="number"
-                        inputMode="numeric"
-                        min={1}
-                        max={10000}
-                        step={1}
-                        value={enteredTotalParts}
-                        onChange={(event) =>
-                          setTotalPartsDrafts((drafts) => ({ ...drafts, [item.id]: event.target.value }))
-                        }
-                        disabled={setTotalParts.isPending}
-                        className="h-11 w-24 min-w-0 text-base"
-                        placeholder={t('totalPartsOptional')}
-                      />
-                      <Button
-                        type="button"
-                        size="sm"
-                        className="min-h-11 min-w-11"
-                        data-testid={'item-total-parts-save-' + item.id}
-                        disabled={setTotalParts.isPending || !totalPartsValid || parsedTotalParts === savedTotalParts}
-                        onClick={() => persistTotalParts(item.id, parsedTotalParts)}
-                      >
-                        {t('save')}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        className="min-h-11 min-w-11"
-                        data-testid={'item-total-parts-clear-' + item.id}
-                        disabled={setTotalParts.isPending || (savedTotalParts === null && enteredTotalParts === '')}
-                        onClick={() =>
-                          savedTotalParts === null
-                            ? setTotalPartsDrafts((drafts) => {
-                                const next = { ...drafts };
-                                delete next[item.id];
-                                return next;
-                              })
-                            : persistTotalParts(item.id, null)
-                        }
-                      >
-                        {t('totalPartsClear')}
-                      </Button>
-                    </div>
-                    <div data-testid={'item-total-parts-progress-' + item.id} className="space-y-1 text-xs">
+                  currentCount={(person) => (assigned.has(person.id) ? (partsByItem[item.id]?.[person.id] ?? 1) : 0)}
+                  canEdit={(person) => isManualCreator || person.id === currentUserId}
+                  knownParts={savedTotalParts}
+                  blocked={false}
+                  saving={false}
+                  open={partsOpen}
+                  onOpenChange={(open) => openAllocationEditor(open ? item.id : null)}
+                  onDraftChange={setPartsDraftDirty}
+                  onSave={(changes) => {
+                    // Validate the entire edit before committing any local parts.
+                    const allowed = changes.every(
+                      ({ personId, parts }) =>
+                        (isManualCreator || personId === currentUserId) &&
+                        Number.isSafeInteger(parts) &&
+                        parts >= 0 &&
+                        parts <= 10000,
+                    );
+                    if (!allowed) return;
+                    const next = new Map([...assigned].map((id) => [id, partsByItem[item.id]?.[id] ?? 1]));
+                    for (const { personId, parts } of changes) next.set(personId, parts);
+                    const total = [...next.values()].reduce((sum, n) => sum + n, 0);
+                    if (savedTotalParts !== null && total > savedTotalParts) {
+                      toast.error(t('totalPartsOverclaimed', { count: total - savedTotalParts }));
+                      return;
+                    }
+                    for (const { personId, parts } of changes) setItemPart(item.id, personId, parts);
+                    openAllocationEditor(null);
+                  }}
+                >
+                  {receipt?.isManual && (
+                    <div
+                      data-testid={
+                        (canSetTotalParts ? 'item-total-parts-progress-' : 'item-consumed-parts-progress-') + item.id
+                      }
+                      className="space-y-1 text-xs"
+                    >
                       <p>
                         {consumedCount === null
                           ? t('totalPartsInvalidConsumed')
@@ -991,65 +1141,71 @@ export function ItemAssignment({
                             : t('totalPartsRemaining', { count: remainingParts })}
                       </p>
                     </div>
-                  </div>
-                )}
-                {receipt?.isManual && !canSetTotalParts && (
-                  <div
-                    className="mt-2 space-y-1 text-xs text-muted-foreground"
-                    data-testid={'item-consumed-parts-progress-' + item.id}
-                  >
-                    <p>
-                      {consumedCount === null
-                        ? t('totalPartsInvalidConsumed')
-                        : t('totalPartsCounted', { count: consumedCount })}
-                    </p>
-                    {savedTotalParts === null ? (
-                      <p>{t('totalPartsUnknown')}</p>
-                    ) : (
-                      <p className={remainingParts !== null && remainingParts < 0 ? 'text-destructive' : ''}>
-                        {remainingParts !== null && remainingParts < 0
-                          ? t('totalPartsOverclaimed', { count: -remainingParts })
-                          : t('totalPartsRemaining', { count: remainingParts ?? 0 })}
-                      </p>
-                    )}
-                  </div>
-                )}
-                {receipt?.isManual && assigned.size > 0 && (
-                  <div className="mt-3 space-y-2" data-testid={'portions-for-' + item.id}>
-                    <p className="text-xs text-muted-foreground">{t('partsHint')}</p>
-                    <div className="grid grid-cols-2 gap-2">
-                      {members
-                        .filter((m) => assigned.has(m.id))
-                        .map((m) => (
-                          <div key={m.id} className="min-w-0 space-y-1">
-                            <Label htmlFor={'parts-' + item.id + '-' + m.id} className="text-xs">
-                              {t('partsFor', { name: m.name ?? t('unnamed') })}
-                            </Label>
-                            <Input
-                              id={'parts-' + item.id + '-' + m.id}
-                              data-testid={'item-parts-' + item.id + '-' + m.id}
-                              type="number"
-                              inputMode="numeric"
-                              min={1}
-                              max={10000}
-                              step={1}
-                              className="h-11 min-w-0"
-                              value={partsByItem[item.id]?.[m.id] ?? 1}
-                              onChange={(e) => {
-                                setApprovedPartsSnapshot(null);
-                                setPartsByItem((prev) => ({
-                                  ...prev,
-                                  [item.id]: {
-                                    ...prev[item.id],
-                                    [m.id]: e.target.value === '' ? 0 : Number(e.target.value),
-                                  },
-                                }));
-                              }}
-                            />
-                          </div>
-                        ))}
+                  )}
+                  {canSetTotalParts && (
+                    <div className="min-w-0 space-y-2 border-t pt-3" data-testid={'item-total-parts-' + item.id}>
+                      <Label htmlFor={'total-parts-' + item.id} className="text-sm">
+                        {t('totalPartsLabel')}
+                      </Label>
+                      <p className="text-xs text-muted-foreground">{t('totalPartsHint')}</p>
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <Input
+                          id={'total-parts-' + item.id}
+                          data-testid={'item-total-parts-input-' + item.id}
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          max={10000}
+                          step={1}
+                          value={enteredTotalParts}
+                          onChange={(event) =>
+                            setTotalPartsDrafts((drafts) => ({ ...drafts, [item.id]: event.target.value }))
+                          }
+                          disabled={setTotalParts.isPending}
+                          className="h-11 w-24 min-w-0 text-base"
+                          placeholder={t('totalPartsOptional')}
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="min-h-11 min-w-11"
+                          data-testid={'item-total-parts-save-' + item.id}
+                          disabled={setTotalParts.isPending || !totalPartsValid || parsedTotalParts === savedTotalParts}
+                          onClick={() => persistTotalParts(item.id, parsedTotalParts)}
+                        >
+                          {t('save')}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="min-h-11 min-w-11"
+                          data-testid={'item-total-parts-clear-' + item.id}
+                          disabled={setTotalParts.isPending || (savedTotalParts === null && enteredTotalParts === '')}
+                          onClick={() =>
+                            savedTotalParts === null
+                              ? setTotalPartsDrafts((drafts) => {
+                                  const next = { ...drafts };
+                                  delete next[item.id];
+                                  return next;
+                                })
+                              : persistTotalParts(item.id, null)
+                          }
+                        >
+                          {t('totalPartsClear')}
+                        </Button>
+                      </div>
                     </div>
-                  </div>
+                  )}
+                </ReceiptItemAllocations>
+                {receipt?.isManual && !partsOpen && savedTotalParts !== null && (
+                  <p className="mt-2 text-xs text-muted-foreground" data-testid="group-compact-parts-progress">
+                    {remainingParts === null
+                      ? t('totalPartsInvalidConsumed')
+                      : remainingParts < 0
+                        ? t('totalPartsOverclaimed', { count: -remainingParts })
+                        : t('totalPartsRemaining', { count: remainingParts })}
+                  </p>
                 )}
               </CardContent>
             </Card>
@@ -1083,7 +1239,14 @@ export function ItemAssignment({
               if (!total) return null;
               return (
                 <div key={m.id} className="flex min-w-0 items-center justify-between gap-2 text-sm">
-                  <span className="min-w-0 break-words">{m.name ?? t('unnamed')}</span>
+                  <span className="flex min-w-0 items-center gap-2 [overflow-wrap:anywhere]">
+                    <span
+                      className="size-5 shrink-0 rounded-full border"
+                      style={guestVisualColorStyle({ id: m.id })}
+                      aria-hidden="true"
+                    />
+                    <span className="min-w-0">{m.name ?? t('unnamed')}</span>
+                  </span>
                   <span className="shrink-0 font-medium tabular-nums">
                     {formatCents(total, safeExtracted.currency, locale)}
                   </span>
@@ -1121,6 +1284,19 @@ export function ItemAssignment({
         <p className="text-sm text-muted-foreground">{t('partsConfirmCreatorOnly')}</p>
       )}
 
+      {creatorClaimsStale && (
+        <div className="space-y-2 rounded-md border p-3 text-sm">
+          <p role="status">{t('claimsChanged')}</p>
+          <Button
+            type="button"
+            className="min-h-11 w-full whitespace-normal"
+            variant="outline"
+            onClick={restoreSavedClaims}
+          >
+            {t('reloadClaims')}
+          </Button>
+        </div>
+      )}
       {createExpense.error && (
         <div className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">
           {localizedTrpcError(createExpense.error, tc('errors.generic'))}
@@ -1132,6 +1308,7 @@ export function ItemAssignment({
         className="min-h-11 w-full"
         disabled={
           createExpense.isPending ||
+          creatorClaimsStale ||
           !allAssigned ||
           !effectivePaidById ||
           (receipt?.isManual && (!isManualCreator || !canConfirmParts || !finalizationRevision))
@@ -1153,11 +1330,22 @@ export function ItemAssignment({
           variant="outline"
           className="min-h-11 w-full"
           onClick={handleSaveForLater}
-          disabled={saveForLater.isPending || (receipt?.isManual && (!partsAreValid || knownParts.overclaimed))}
+          disabled={
+            partsDraftDirty ||
+            saveForLater.isPending ||
+            saveOwnParts.isPending ||
+            creatorClaimsStale ||
+            !currentUserId ||
+            (receipt?.isManual && (!partsAreValid || knownParts.overclaimed))
+          }
           data-testid="save-for-later-btn"
         >
           <Bookmark className="mr-2 h-4 w-4" />
-          {saveForLater.isPending ? t('saving') : t('saveForLater')}
+          {saveForLater.isPending || saveOwnParts.isPending
+            ? t('saving')
+            : isParticipant
+              ? t('saveOwnClaims')
+              : t('saveForLater')}
         </Button>
       )}
       <ConfirmDialog
@@ -1179,7 +1367,11 @@ export function ItemAssignment({
         title={t('removeTitle', { name: removeItem?.name ?? '' })}
         description={t('removeDescription')}
         confirmLabel={t('remove')}
-        onConfirm={() => removeItem && deleteItem.mutate({ itemId: removeItem.id })}
+        onConfirm={() => {
+          if (!removeItem) return;
+          if (allocationEditorId === removeItem.id) openAllocationEditor(null);
+          deleteItem.mutate({ itemId: removeItem.id });
+        }}
       />
     </form>
   );

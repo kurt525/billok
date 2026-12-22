@@ -21,7 +21,8 @@ const mockDb = {
   },
   receiptItem: { findUnique: vi.fn(), findFirst: vi.fn(), create: vi.fn(), update: vi.fn(), deleteMany: vi.fn() },
   receiptItemAssignment: { deleteMany: vi.fn(), createMany: vi.fn(), findMany: vi.fn() },
-  expense: { create: vi.fn(), findUnique: vi.fn() },
+  expense: { create: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
+  expenseShare: { deleteMany: vi.fn(), createMany: vi.fn() },
   guestSplit: { findMany: vi.fn() },
   activityLog: { create: vi.fn() },
   $transaction: vi.fn(),
@@ -215,8 +216,9 @@ describe('manual group receipt: each member saves only their own voluntary tip',
     });
     expect(mockDb.receiptItem.update).not.toHaveBeenCalled();
     expect(mockDb.expense.create).not.toHaveBeenCalled();
-    expect(mockDb.$queryRaw).toHaveBeenCalledOnce();
-    const sql = (mockDb.$queryRaw.mock.calls[0]![0] as TemplateStringsArray).join('?');
+    expect(mockDb.$queryRaw).toHaveBeenCalledTimes(2);
+    expect((mockDb.$queryRaw.mock.calls[0]![0] as TemplateStringsArray).join('?')).toContain('FROM "Group"');
+    const sql = (mockDb.$queryRaw.mock.calls[1]![0] as TemplateStringsArray).join('?');
     expect(sql).toMatch(/FROM "Receipt" WHERE "id" = \? FOR UPDATE/);
     expect(sql).not.toContain('FROM "Group"');
     expect(mockDb.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
@@ -252,7 +254,7 @@ describe('manual group receipt: each member saves only their own voluntary tip',
     expect(stored.personalTips).toEqual({ u1: 125, u2: 350 });
     expect(mockDb.receipt.update).toHaveBeenCalledTimes(2);
     expect(mockDb.group.findUnique).toHaveBeenCalledTimes(2);
-    expect(mockDb.$queryRaw).toHaveBeenCalledTimes(2);
+    expect(mockDb.$queryRaw).toHaveBeenCalledTimes(4);
   });
 
   test('allows a member to set their own tip back to zero without touching others', async () => {
@@ -322,7 +324,7 @@ describe('manual group receipt: each member saves only their own voluntary tip',
   });
 
   test('rejects editing if the receipt has been deleted before the transaction lock', async () => {
-    mockDb.$queryRaw.mockResolvedValueOnce([]);
+    mockDb.$queryRaw.mockResolvedValueOnce([{ archivedAt: null }]).mockResolvedValueOnce([]);
     await expect((await caller()).setPersonalTip(input)).rejects.toMatchObject({ code: 'NOT_FOUND' });
     expect(mockDb.receipt.update).not.toHaveBeenCalled();
   });
@@ -1346,13 +1348,15 @@ describe('saving a receipt for later while it is deleted from the pending list (
         declaredTotalPartsByItem: { pizza: 7 },
       },
     };
-    mockDb.receipt.findUnique.mockResolvedValue(known);
+    mockDb.receipt.findUnique.mockResolvedValue({ ...known, uploadedById: 'u1' });
     mockDb.groupMember.findMany.mockResolvedValue([{ userId: 'u2' }, { userId: 'u3' }]);
+    mockDb.receiptItemAssignment.findMany.mockResolvedValue([]);
     await expect(
       (await caller()).saveForLater({
         groupId: 'g1',
         receiptId: 'r1',
         assignments: [{ receiptItemId: 'pizza', userIds: ['u2', 'u3'], parts: [3, 5] }],
+        expectedAssignmentsRevision: '4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945',
       }),
     ).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
     expect(mockDb.receipt.update).not.toHaveBeenCalled();
@@ -1431,7 +1435,7 @@ describe('saving a receipt for later while it is deleted from the pending list (
   });
 
   test('a placeholder removed from the group is not saved as the payer (#284)', async () => {
-    mockDb.receipt.findUnique.mockResolvedValue(inGroup);
+    mockDb.receipt.findUnique.mockResolvedValue({ ...inGroup, uploadedById: 'u1' });
     mockDb.groupMember.findMany.mockResolvedValue([]);
     const api = await caller();
     await expect(api.saveForLater({ groupId: 'g1', receiptId: 'r1', paidById: 'hal' })).rejects.toMatchObject({
@@ -1441,5 +1445,390 @@ describe('saving a receipt for later while it is deleted from the pending list (
       expect.objectContaining({ where: { groupId: 'g1', userId: { in: ['hal'] }, removedAt: null } }),
     );
     expect(mockDb.receipt.update).not.toHaveBeenCalled();
+  });
+});
+
+describe('TASK-BILLOK-027: atomic correction of a finalized group receipt', () => {
+  const receipt = {
+    id: 'r1',
+    groupId: 'g1',
+    uploadedById: 'u1',
+    paidById: 'u1',
+    status: 'COMPLETED',
+    isGuest: false,
+    extractedData: {
+      merchantName: 'Кафе',
+      subtotal: 120000,
+      total: 120000,
+      tax: 0,
+      tip: 0,
+      currency: 'RUB',
+      personalTips: { u2: 1000 },
+      declaredTotalPartsByItem: { i1: 2 },
+    },
+    group: { members: [{ userId: 'u1' }, { userId: 'u2' }] },
+    items: [
+      {
+        id: 'i1',
+        name: 'Салат',
+        quantity: 1,
+        totalPrice: 120000,
+        sortOrder: 1,
+        assignments: [{ userId: 'u2', shareOfItem: 2 }],
+      },
+    ],
+  };
+  beforeEach(() => {
+    mockDb.groupMember.findUnique.mockResolvedValue({ role: 'MEMBER', userId: 'u1', groupId: 'g1' });
+    mockDb.groupMember.findMany.mockResolvedValue([{ userId: 'u1' }, { userId: 'u2' }]);
+    mockDb.$transaction.mockImplementation(async (fn: (tx: typeof mockDb) => unknown) => fn(mockDb));
+    mockDb.$queryRaw.mockResolvedValue([{ id: 'r1', archivedAt: null }]);
+    mockDb.group.findUnique.mockResolvedValue({ currency: 'RUB' });
+    mockDb.receipt.findUnique.mockResolvedValue(receipt);
+    mockDb.expense.findUnique.mockResolvedValue({
+      id: 'e1',
+      groupId: 'g1',
+      paidById: 'u1',
+      splitMode: 'ITEM',
+      currency: 'RUB',
+      amount: 121000,
+      shares: [
+        { userId: 'u1', amount: 0 },
+        { userId: 'u2', amount: 121000 },
+      ],
+    });
+  });
+  async function input() {
+    const { finalizationRevision: expectedRevision } = await (await caller()).getReceiptItems({ receiptId: 'r1' });
+    return {
+      groupId: 'g1',
+      receiptId: 'r1',
+      expectedRevision,
+      changes: [{ id: 'i1', name: 'Салат', quantity: 1, totalPrice: 125000 }],
+      additions: [{ name: 'Кофе', quantity: 1, totalPrice: 35000, people: [{ userId: 'u2', parts: 1 }] }],
+    };
+  }
+  test('updates rather than recreates the expense; preserves existing item assignments', async () => {
+    await expect((await caller()).reviseFinalized(await input())).resolves.toEqual({
+      receiptId: 'r1',
+      expenseId: 'e1',
+      amount: 161000,
+    });
+    expect(mockDb.expense.create).not.toHaveBeenCalled();
+    expect(mockDb.expense.update).toHaveBeenCalledWith({ where: { id: 'e1' }, data: { amount: 161000 } });
+    expect(mockDb.receiptItemAssignment.deleteMany).not.toHaveBeenCalled();
+    expect(mockDb.receiptItem.update).toHaveBeenCalledWith({
+      where: { id: 'i1' },
+      data: expect.objectContaining({ totalPrice: 125000 }),
+    });
+    expect(mockDb.expenseShare.createMany).toHaveBeenCalledWith({
+      data: expect.arrayContaining([{ expenseId: 'e1', userId: 'u2', amount: 161000 }]),
+    });
+  });
+  test.each([
+    [null, 'NOT_FOUND'],
+    [{ ...receipt, groupId: 'other' }, 'NOT_FOUND'],
+    [{ ...receipt, status: 'PENDING' }, 'BAD_REQUEST'],
+    [{ ...receipt, isGuest: true }, 'BAD_REQUEST'],
+  ] as const)(
+    'rejects a missing, foreign, unfinished or guest receipt without financial writes',
+    async (record, code) => {
+      const request = await input();
+      mockDb.receipt.findUnique.mockResolvedValue(record);
+      await expect((await caller()).reviseFinalized(request)).rejects.toMatchObject({ code });
+      expect(mockDb.receiptItem.update).not.toHaveBeenCalled();
+      expect(mockDb.expenseShare.deleteMany).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each([
+    null,
+    { groupId: 'other', splitMode: 'ITEM', currency: 'RUB' },
+    { groupId: 'g1', splitMode: 'EXACT', currency: 'RUB' },
+    { groupId: 'g1', splitMode: 'ITEM', currency: 'USD' },
+    {
+      groupId: 'g1',
+      splitMode: 'ITEM',
+      currency: 'RUB',
+      amount: 1,
+      paidById: 'u1',
+      shares: [{ userId: 'u2', amount: 1 }],
+    },
+  ])('does not rewrite a missing, incompatible or inconsistent finalized expense', async (expense) => {
+    const request = await input();
+    mockDb.expense.findUnique.mockResolvedValue(expense);
+    await expect((await caller()).reviseFinalized(request)).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(mockDb.expense.update).not.toHaveBeenCalled();
+    expect(mockDb.expenseShare.deleteMany).not.toHaveBeenCalled();
+  });
+
+  test('checks group and receipt currency separately before revising', async () => {
+    const request = await input();
+    mockDb.group.findUnique.mockResolvedValue({ currency: 'USD' });
+    await expect((await caller()).reviseFinalized(request)).rejects.toMatchObject({ code: 'CONFLICT' });
+    mockDb.group.findUnique.mockResolvedValue({ currency: 'RUB' });
+    mockDb.receipt.findUnique.mockResolvedValue({
+      ...receipt,
+      extractedData: { ...receipt.extractedData, currency: 'USD' },
+    });
+    const foreign = await input();
+    await expect((await caller()).reviseFinalized(foreign)).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(mockDb.expense.update).not.toHaveBeenCalled();
+  });
+
+  test('rejects addition for a nonmember and an unknown existing item before writing', async () => {
+    const request = await input();
+    await expect(
+      (await caller()).reviseFinalized({
+        ...request,
+        additions: [{ ...request.additions[0]!, people: [{ userId: 'outsider', parts: 1 }] }],
+      }),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    await expect(
+      (await caller()).reviseFinalized({
+        ...request,
+        changes: [{ ...request.changes[0]!, id: 'foreign-item' }],
+      }),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    expect(mockDb.receiptItem.update).not.toHaveBeenCalled();
+    expect(mockDb.expense.update).not.toHaveBeenCalled();
+  });
+
+  test('rejects a direct price update on a finalized receipt', async () => {
+    mockDb.receiptItem.findUnique.mockResolvedValue({ id: 'i1', receiptId: 'r1' });
+    await expect((await caller()).updateItem({ itemId: 'i1', totalPrice: 3 })).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+      message: ruErrors.receiptAlreadyHasExpense,
+    });
+    expect(mockDb.receiptItem.update).not.toHaveBeenCalled();
+  });
+  test('rejects a direct draft item edit by another member', async () => {
+    mockDb.receiptItem.findUnique.mockResolvedValue({ id: 'i1', receiptId: 'r1' });
+    mockDb.expense.findUnique.mockResolvedValue(null);
+    await expect((await caller('u2')).updateItem({ itemId: 'i1', totalPrice: 3 })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(mockDb.receiptItem.update).not.toHaveBeenCalled();
+  });
+  test('rejects a stale revision without writes', async () => {
+    await expect(
+      (await caller()).reviseFinalized({ ...(await input()), expectedRevision: '0'.repeat(64) }),
+    ).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(mockDb.expense.update).not.toHaveBeenCalled();
+    expect(mockDb.receiptItem.update).not.toHaveBeenCalled();
+  });
+  test('rejects a different group member even with a valid revision', async () => {
+    await expect((await caller('u2')).reviseFinalized(await input())).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(mockDb.expense.update).not.toHaveBeenCalled();
+  });
+});
+
+describe('TASK-BILLOK-027: member can claim only their own portions', () => {
+  const receipt = {
+    id: 'r1',
+    groupId: 'g1',
+    status: 'COMPLETED',
+    uploadedById: 'u2',
+    isGuest: false,
+    group: { currency: 'RUB', members: [{ userId: 'u1' }, { userId: 'u2' }] },
+    extractedData: { currency: 'RUB', declaredTotalPartsByItem: { i1: 4 } },
+    items: [
+      {
+        id: 'i1',
+        assignments: [
+          { userId: 'u2', shareOfItem: 2 },
+          { userId: 'u1', shareOfItem: 1 },
+        ],
+      },
+    ],
+  };
+  const input = { groupId: 'g1', receiptId: 'r1', changes: [{ itemId: 'i1', expectedParts: 1, parts: 2 }] };
+  beforeEach(() => {
+    mockDb.groupMember.findUnique.mockResolvedValue({ role: 'MEMBER', userId: 'u1', groupId: 'g1' });
+    mockDb.group.findUnique.mockResolvedValue({ currency: 'RUB' });
+    mockDb.$queryRaw.mockResolvedValue([{ archivedAt: null }]);
+    mockDb.$transaction.mockImplementation(async (fn: (tx: typeof mockDb) => unknown) => fn(mockDb));
+    mockDb.receipt.findUnique.mockResolvedValue(receipt);
+    mockDb.expense.findUnique.mockResolvedValue(null);
+  });
+  test('writes only the caller portion and keeps the other participant', async () => {
+    await expect((await caller()).saveOwnParts(input)).resolves.toEqual({ success: true });
+    expect(mockDb.receiptItemAssignment.deleteMany).toHaveBeenCalledWith({
+      where: { userId: 'u1', receiptItemId: { in: ['i1'] } },
+    });
+    expect(mockDb.receiptItemAssignment.createMany).toHaveBeenCalledWith({
+      data: [{ receiptItemId: 'i1', userId: 'u1', shareOfItem: 2 }],
+    });
+    expect(mockDb.receipt.update).not.toHaveBeenCalled();
+  });
+  test('rejects exceeding known portions and stale competing changes', async () => {
+    await expect(
+      (await caller()).saveOwnParts({ ...input, changes: [{ itemId: 'i1', expectedParts: 1, parts: 3 }] }),
+    ).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
+    await expect(
+      (await caller()).saveOwnParts({ ...input, changes: [{ itemId: 'i1', expectedParts: 0, parts: 2 }] }),
+    ).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(mockDb.receiptItemAssignment.deleteMany).not.toHaveBeenCalled();
+  });
+  test('rejects foreign items and completed linked expenses', async () => {
+    await expect(
+      (await caller()).saveOwnParts({ ...input, changes: [{ itemId: 'foreign', expectedParts: 0, parts: 1 }] }),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    mockDb.expense.findUnique.mockResolvedValue({ id: 'e1' });
+    await expect((await caller()).saveOwnParts(input)).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    expect(mockDb.receiptItemAssignment.deleteMany).not.toHaveBeenCalled();
+  });
+  test('requires a revision before the creator can replace assignments in bulk', async () => {
+    mockDb.receipt.findUnique.mockResolvedValue({ ...receipt, uploadedById: 'u1' });
+    await expect(
+      (await caller()).saveForLater({ groupId: 'g1', receiptId: 'r1', assignments: [] }),
+    ).rejects.toMatchObject({ code: 'PRECONDITION_FAILED', message: ruErrors.receiptFinalizationChanged });
+    expect(mockDb.receiptItemAssignment.deleteMany).not.toHaveBeenCalled();
+  });
+
+  test('does not let the creator overwrite another participant’s newly saved portions from a stale draft', async () => {
+    mockDb.receipt.findUnique.mockResolvedValue({ ...receipt, uploadedById: 'u1' });
+    mockDb.receiptItemAssignment.findMany.mockResolvedValue([{ receiptItemId: 'i1', userId: 'u2', shareOfItem: 2 }]);
+    await expect(
+      (await caller()).saveForLater({
+        groupId: 'g1',
+        receiptId: 'r1',
+        assignments: [],
+        expectedAssignmentsRevision: '0'.repeat(64),
+      }),
+    ).rejects.toMatchObject({ code: 'CONFLICT' });
+    expect(mockDb.receiptItemAssignment.deleteMany).not.toHaveBeenCalled();
+    expect(mockDb.receipt.update).not.toHaveBeenCalled();
+  });
+
+  test('does not let a participant use the creator bulk save to replace shares or payer', async () => {
+    const api = await caller();
+    await expect(api.saveForLater({ groupId: 'g1', receiptId: 'r1', assignments: [] })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    await expect(api.saveForLater({ groupId: 'g1', receiptId: 'r1', paidById: 'u1' })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(mockDb.receiptItemAssignment.deleteMany).not.toHaveBeenCalled();
+  });
+});
+
+describe('TASK-BILLOK-027: payment responsibility of one group receipt', () => {
+  const groups = [{ representativeId: 'u2', memberIds: ['u2', 'u3'] }];
+  const input = { groupId: 'g1', receiptId: 'r1', paidById: 'u1', expectedGroupRevision: '[]', groups };
+  const draft = {
+    id: 'r1',
+    groupId: 'g1',
+    uploadedById: 'u1',
+    status: 'COMPLETED',
+    paidById: 'u1',
+    extractedData: { currency: 'RUB', tax: 0, tip: 0, personalTips: { u3: 100 } },
+    group: { members: ['u1', 'u2', 'u3'].map((userId) => ({ userId })) },
+    items: [{ id: 'pizza', totalPrice: 101, assignments: [] }],
+  };
+  beforeEach(() => {
+    mockDb.groupMember.findUnique.mockResolvedValue({ role: 'MEMBER', userId: 'u1', groupId: 'g1' });
+    mockDb.groupMember.findMany.mockResolvedValue(draft.group.members);
+    mockDb.group.findUnique.mockResolvedValue({ currency: 'RUB' });
+    mockDb.receipt.findUnique.mockResolvedValue(draft);
+    mockDb.expense.findUnique.mockResolvedValue(null);
+    mockDb.$queryRaw.mockImplementation(async (strings: TemplateStringsArray) =>
+      strings.join('?').includes('FROM "Receipt"') ? [{ groupId: 'g1' }] : [{ archivedAt: null }],
+    );
+    mockDb.$transaction.mockImplementation(async (fn: (tx: typeof mockDb) => unknown) => fn(mockDb));
+    mockDb.expense.create.mockResolvedValue({ id: 'expense1' });
+  });
+  test('only the author can change the stored responsibility while preserving tips', async () => {
+    await (await caller()).setPaymentGroups(input);
+    expect(mockDb.receipt.update).toHaveBeenCalledWith({
+      where: { id: 'r1' },
+      data: {
+        paidById: 'u1',
+        extractedData: expect.objectContaining({ paymentGroups: groups, personalTips: { u3: 100 } }),
+      },
+    });
+    expect(mockDb.receiptItemAssignment.deleteMany).not.toHaveBeenCalled();
+    await expect((await caller('u2')).setPaymentGroups(input)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+  test('rejects stale changes and foreign or payer membership before writing', async () => {
+    await expect((await caller()).setPaymentGroups({ ...input, expectedGroupRevision: 'stale' })).rejects.toMatchObject(
+      { code: 'CONFLICT' },
+    );
+    await expect(
+      (await caller()).setPaymentGroups({
+        ...input,
+        groups: [{ representativeId: 'u2', memberIds: ['u2', 'outsider'] }],
+      }),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    await expect((await caller()).setPaymentGroups({ ...input, paidById: 'u2' })).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+    });
+    expect(mockDb.receipt.update).not.toHaveBeenCalled();
+  });
+  test('participant selection is persisted through the real router and restricted to the creator', async () => {
+    const selection = { groupId: 'g1', receiptId: 'r1', participantIds: ['u3'], expectedParticipantIds: [] };
+    await (await caller()).setParticipants(selection);
+    expect(mockDb.receipt.update).toHaveBeenCalledWith({
+      where: { id: 'r1' },
+      data: { extractedData: expect.objectContaining({ participantIds: ['u3'], personalTips: { u3: 100 } }) },
+    });
+    await expect((await caller('u2')).setParticipants(selection)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+  test('rejects payment groups with a foreign payer or non-RUB receipt', async () => {
+    await expect((await caller()).setPaymentGroups({ ...input, paidById: 'outsider' })).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+    });
+    mockDb.receipt.findUnique.mockResolvedValue({
+      ...draft,
+      extractedData: { ...draft.extractedData, currency: 'USD' },
+    });
+    await expect((await caller()).setPaymentGroups(input)).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    expect(mockDb.receipt.update).not.toHaveBeenCalled();
+  });
+  test('finalization writes one expense share for the entire family but keeps claims per person', async () => {
+    mockDb.receipt.findUnique.mockResolvedValue({
+      ...draft,
+      extractedData: { ...draft.extractedData, paymentGroups: groups },
+    });
+    const assignments = [{ receiptItemId: 'pizza', userIds: ['u2', 'u3'], parts: [1, 1] }];
+    await (
+      await caller()
+    ).assignItemsAndCreateExpense({
+      groupId: 'g1',
+      receiptId: 'r1',
+      title: 'Пицца',
+      paidById: 'u1',
+      assignments,
+      confirmedPartsSnapshot: manualPartsConfirmationSnapshot({
+        items: draft.items,
+        assignments: [
+          {
+            receiptItemId: 'pizza',
+            people: [
+              { userId: 'u2', parts: 1 },
+              { userId: 'u3', parts: 1 },
+            ],
+          },
+        ],
+      }),
+    });
+    expect(mockDb.expense.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        amount: 201,
+        shares: {
+          create: [
+            { userId: 'u2', amount: 200 },
+            { userId: 'u1', amount: 1 },
+          ],
+        },
+      }),
+    });
+    expect(mockDb.receiptItemAssignment.createMany).toHaveBeenCalledWith({
+      data: [
+        { receiptItemId: 'pizza', userId: 'u2', shareOfItem: 1 },
+        { receiptItemId: 'pizza', userId: 'u3', shareOfItem: 1 },
+      ],
+      skipDuplicates: true,
+    });
   });
 });

@@ -679,7 +679,7 @@ test('long expense history stays readable and opens at six mobile widths', async
         sizes.amountClientWidth + 1,
       );
       await checkPhoneLayout(page, width);
-      // BillOK displays group debt read-only; actual reimbursements belong to a receipt.
+      // There is no old arbitrary sender-side settlement dialog; group payments use recipient confirmation.
       await expect(page.getByTestId('group-settle-all-button')).toHaveCount(0);
       await expect(page.getByTestId('group-debt-settlement-button')).toHaveCount(0);
       await expect(page.getByTestId('mobile-settle-dialog')).toHaveCount(0);
@@ -2434,6 +2434,9 @@ test('mobile group and expense dialogs remain reachable without mutations', asyn
       'expenses.update',
       'expenses.delete',
       'settlements.create',
+      'settlements.declare',
+      'settlements.confirm',
+      'settlements.correct',
       'settlements.delete',
     ]);
     await page.context().route('**/api/trpc/**', async (route) => {
@@ -3814,4 +3817,238 @@ test('TASK-BILLOK-019: V2 частичный объём, история внед
     await expect(row.getByTestId('upstream-owner-decision')).toHaveText('Решение владельца: Принято частично');
   }
   expect({ prepares, cancels }).toEqual({ prepares: 8, cancels: 8 });
+});
+
+test('group mutual payments use actual recipient confirmation at all supported mobile widths', async ({
+  page,
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  const group = await createTestGroup(users.alice.email, users.alice.password, [users.bob], 'Проверка взаиморасчётов');
+  const recipientContext = await browser.newContext({
+    isMobile: true,
+    hasTouch: true,
+    viewport: { width: 320, height: 780 },
+  });
+  try {
+    const from = group.memberIds[users.bob.email];
+    const to = group.memberIds[users.alice.email];
+    const groupId = group.groupId;
+    const created = await trpcMutation(group.owner, 'expenses.create', {
+      groupId,
+      title: 'Ужин',
+      amount: 99000,
+      currency: 'RUB',
+      paidById: to,
+      splitMode: 'PERCENTAGE',
+      shares: [
+        { userId: to, amount: 49500, percentage: 5000 },
+        { userId: from, amount: 49500, percentage: 5000 },
+      ],
+    });
+    expect(created.ok(), await created.text()).toBe(true);
+    const debts = async () =>
+      (await trpcResult(await trpcQuery(group.owner, 'balances.getSimplifiedDebts', { groupId }))).debts;
+    expect(await debts()).toEqual([{ from, to, amount: 49500 }]);
+    await loginWithQaZeroCounter(page, users.bob.email);
+    await page.goto('/groups/' + groupId);
+    await expect(page.getByTestId('balances-title')).toHaveText('Взаиморасчёты');
+    const outgoing = page.getByTestId('group-debt-row');
+    await expect(outgoing).toHaveCount(1);
+    await expect(outgoing.getByRole('button', { name: 'Перевести через СБП' })).toBeVisible();
+    for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
+      await page.setViewportSize({ width, height: 300 });
+      await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+      await checkPhoneLayout(page, width);
+      await auditMobileTarget(outgoing.getByRole('button', { name: 'Я оплатил' }), width, 'Заявление о переводе');
+    }
+    await outgoing.getByRole('button', { name: 'Я оплатил' }).click();
+    await expect(outgoing).toContainText('Ожидается подтверждение получателем');
+    expect(await debts()).toEqual([{ from, to, amount: 49500 }]);
+
+    const recipient = await recipientContext.newPage();
+    await loginWithQaZeroCounter(recipient, users.alice.email);
+    await recipient.goto('/groups/' + groupId);
+    const incoming = recipient.getByTestId('group-debt-row');
+    await expect(incoming).toContainText('Участник сообщил о переводе');
+    await incoming.getByRole('button', { name: 'Подтвердить поступление' }).click();
+    const dialog = recipient.getByRole('dialog');
+    const amount = dialog.getByLabel('Полученная сумма (₽)');
+    await expect(amount).toHaveValue('');
+    await expect(dialog.getByRole('button', { name: 'Подтвердить поступление' })).toBeDisabled();
+    for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
+      await recipient.setViewportSize({ width, height: 780 });
+      await recipient.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+      await checkPhoneLayout(recipient, width);
+    }
+    await amount.fill('300,25');
+    await dialog.getByRole('button', { name: 'Подтвердить поступление' }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(await debts()).toEqual([{ from, to, amount: 19475 }]);
+    await expect(outgoing).not.toContainText('Ожидается подтверждение получателем', { timeout: 15_000 });
+    await expect(outgoing.getByRole('button', { name: 'Я оплатил' })).toBeVisible();
+    const history = await trpcResult(await trpcQuery(group.owner, 'settlements.list', { groupId }));
+    expect(history.items).toHaveLength(1);
+    expect(history.items[0]).toMatchObject({ fromId: from, toId: to, amount: 30025, recipientConfirmed: true });
+  } finally {
+    await recipientContext.close();
+    await group.dispose();
+  }
+});
+
+test('permanent group guest link supports private receipt participation and revocation without registration', async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  const group = await createTestGroup(users.alice.email, users.alice.password, [], 'Гостевой доступ к группе');
+  const context = await browser.newContext({ isMobile: true, hasTouch: true, viewport: { width: 320, height: 780 } });
+  try {
+    const groupId = group.groupId;
+    const mutate = async (procedure: string, input: unknown) => {
+      const response = await trpcMutation(group.owner, procedure, input);
+      expect(response.ok(), procedure + ': ' + response.status()).toBe(true);
+      return (await response.json()).result.data.json;
+    };
+    const guest = await mutate('groups.addPlaceholder', { groupId, name: 'Гость группы' });
+    const userId = guest.id;
+    expect(typeof userId).toBe('string');
+    const { receiptId } = await mutate('receipts.createManual', { groupId });
+    const dish = await mutate('receipts.addItem', {
+      receiptId,
+      name: 'Общее блюдо',
+      quantity: 1,
+      unitPrice: 99000,
+      totalPrice: 99000,
+    });
+    const hidden = await mutate('receipts.createManual', { groupId });
+    await mutate('receipts.addItem', {
+      receiptId: hidden.receiptId,
+      name: 'Постороннее блюдо',
+      quantity: 1,
+      unitPrice: 10000,
+      totalPrice: 10000,
+    });
+    await mutate('receipts.setParticipants', {
+      groupId,
+      receiptId,
+      participantIds: [userId],
+      expectedParticipantIds: [],
+    });
+    const { linkId, secret } = await mutate('groups.issueGuestLink', { groupId, userId });
+    const page = await context.newPage();
+    await page.goto('/split/group/' + linkId + '#' + secret);
+    await expect(page.getByText('Общее блюдо', { exact: true })).toBeVisible();
+    await expect(page.getByText('Постороннее блюдо', { exact: true })).toHaveCount(0);
+    const parts = page.getByLabel('Ваши части');
+    await expect(parts).toHaveValue('0');
+    await expect.poll(() => new URL(page.url()).hash).toBe('');
+    // Reopening a valid link in the same tab must revalidate it, even
+    // though its pathname has not changed. The secret is stripped again.
+    await page.goto('/split/group/' + linkId + '#' + secret);
+    await expect.poll(() => new URL(page.url()).hash).toBe('');
+    await expect(parts).toHaveValue('0');
+    await expect(page.getByText('Постороннее блюдо', { exact: true })).toHaveCount(0);
+    await parts.fill('1');
+    const save = page.getByRole('button', { name: 'Сохранить свои части' });
+    for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
+      await page.setViewportSize({ width, height: 300 });
+      await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+      await checkPhoneLayout(page, width);
+      await auditMobileTarget(save, width, 'Гость сохраняет части');
+    }
+    await page.setViewportSize({ width: 720, height: 780 });
+    await save.click();
+    await expect
+      .poll(async () => {
+        const stored = await trpcResult(await trpcQuery(group.owner, 'receipts.getReceiptItems', { receiptId }));
+        return stored.items;
+      })
+      .toEqual([
+        expect.objectContaining({ id: dish.id, assignments: [expect.objectContaining({ userId, shareOfItem: 1 })] }),
+      ]);
+    await expect(save).toBeDisabled();
+    await page.reload();
+    await expect(page.getByLabel('Ваши части')).toHaveValue('1');
+    await mutate('receipts.setParticipants', {
+      groupId,
+      receiptId: hidden.receiptId,
+      participantIds: [userId],
+      expectedParticipantIds: [],
+    });
+    await expect(page.getByText('Постороннее блюдо', { exact: true })).toBeVisible({ timeout: 15000 });
+    await expect(page.getByText('Общее блюдо', { exact: true })).toBeVisible();
+    const ownerId = group.memberIds[users.alice.email];
+    const debts = async () =>
+      (await trpcResult(await trpcQuery(group.owner, 'balances.getSimplifiedDebts', { groupId }))).debts;
+    // The guest uses the same group ledger as the account, not a second payment system.
+    await mutate('expenses.create', {
+      groupId,
+      title: 'Расход Андрея',
+      amount: 49500,
+      currency: 'RUB',
+      paidById: ownerId,
+      splitMode: 'EXACT',
+      shares: [{ userId, amount: 49500 }],
+    });
+    await page.getByRole('button', { name: 'Я оплатил' }).click();
+    await expect(
+      page.getByTestId('guest-group-debt-row').getByText('Ожидается подтверждение получателем', { exact: true }),
+    ).toBeVisible();
+    expect(await debts()).toEqual([{ from: userId, to: ownerId, amount: 49500 }]);
+    const declarations = await trpcResult(await trpcQuery(group.owner, 'settlements.declarations', { groupId }));
+    await mutate('settlements.confirm', {
+      groupId,
+      fromId: userId,
+      id: crypto.randomUUID(),
+      amount: 30000,
+      declarationId: declarations[0].id,
+    });
+    expect(await debts()).toEqual([{ from: userId, to: ownerId, amount: 19500 }]);
+    await mutate('expenses.create', {
+      groupId,
+      title: 'Расход гостя',
+      amount: 39500,
+      currency: 'RUB',
+      paidById: userId,
+      splitMode: 'EXACT',
+      shares: [{ userId: ownerId, amount: 39500 }],
+    });
+    expect(await debts()).toEqual([{ from: ownerId, to: userId, amount: 20000 }]);
+    await mutate('settlements.declare', { groupId, toId: userId, id: crypto.randomUUID() });
+    await expect(
+      page.getByTestId('guest-group-debt-row').getByText('Участник сообщил о переводе', { exact: true }),
+    ).toBeVisible();
+    await page.getByTestId('guest-group-debt-row').getByRole('button', { name: 'Подтвердить поступление' }).click();
+    await page.getByLabel('Фактически полученная сумма (₽)').fill('200');
+    await page.getByRole('button', { name: 'Сохранить поступление' }).click();
+    await expect(page.getByText('У вас нет задолженностей и ожидаемых поступлений.')).toBeVisible();
+    expect(await debts()).toEqual([]);
+    const history = await trpcResult(await trpcQuery(group.owner, 'settlements.list', { groupId }));
+    expect(history.items).toHaveLength(2);
+    expect(history.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ fromId: userId, toId: ownerId, amount: 30000, recipientConfirmed: true }),
+        expect.objectContaining({ fromId: ownerId, toId: userId, amount: 20000, recipientConfirmed: true }),
+      ]),
+    );
+    await mutate('groups.revokeGuestLink', { groupId, userId });
+    await expect(page.getByText('Гостевой доступ недоступен. Обратитесь к владельцу группы.')).toBeVisible({
+      timeout: 15000,
+    });
+    await expect(page.getByText('Общее блюдо', { exact: true })).toHaveCount(0);
+    await page.goto('/split/group/' + linkId + '#' + secret);
+    await expect(page.getByText('Персональная ссылка недоступна. Обратитесь к владельцу группы.')).toBeVisible();
+    await expect(page.getByText('Общее блюдо', { exact: true })).toHaveCount(0);
+    const replacement = await mutate('groups.issueGuestLink', { groupId, userId });
+    expect(replacement.linkId).not.toBe(linkId);
+    await page.goto('/split/group/' + replacement.linkId + '#' + replacement.secret);
+    await expect(page.getByText('Общее блюдо', { exact: true })).toBeVisible();
+    await mutate('groups.delete', { groupId });
+    await expect(page.getByText('Гостевой доступ недоступен. Обратитесь к владельцу группы.')).toBeVisible({
+      timeout: 15000,
+    });
+  } finally {
+    await context.close();
+    await group.dispose();
+  }
 });

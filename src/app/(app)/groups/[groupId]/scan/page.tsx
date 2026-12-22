@@ -40,6 +40,14 @@ function ReceiptContent({ params }: { params: Promise<{ groupId: string }> }) {
   const group = trpc.groups.get.useQuery({ groupId });
   const shareForClaiming = trpc.guest.createClaimSession.useMutation();
   const receiptData = trpc.receipts.getReceiptItems.useQuery({ receiptId: receiptId ?? '' }, { enabled: !!receiptId });
+  const savedExpenseId = receiptData.data?.receipt.expenseId;
+  const receiptGroupId = receiptData.data?.receipt.groupId;
+  useEffect(() => {
+    if (savedExpenseId && receiptGroupId === groupId) {
+      router.replace(`/groups/${groupId}/expenses/${savedExpenseId}`);
+    }
+  }, [savedExpenseId, receiptGroupId, groupId, router]);
+
   const members =
     group.data?.members.map((m) => ({
       id: m.user.id,
@@ -113,6 +121,14 @@ function ReceiptContent({ params }: { params: Promise<{ groupId: string }> }) {
           </p>
         </CardContent>
       </Card>
+    );
+  }
+  if (savedExpenseId && receiptGroupId === groupId) return <div role="status">{tc('actions.loading')}</div>;
+  if (receiptGroupId && receiptGroupId !== groupId) {
+    return (
+      <p role="alert" className="text-destructive">
+        {tc('errors.notFound')}
+      </p>
     );
   }
   if (group.data?.archivedAt) return <ArchivedGroupNotice groupId={groupId} />;

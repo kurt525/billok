@@ -11,7 +11,14 @@ const mockDb = {
   group: { findUnique: vi.fn() },
   groupMember: { findUnique: vi.fn(), findMany: vi.fn(), count: vi.fn() },
   expense: { findMany: vi.fn() },
-  settlement: { findUnique: vi.fn(), findMany: vi.fn(), create: vi.fn(), deleteMany: vi.fn() },
+  settlement: { findUnique: vi.fn(), findMany: vi.fn(), create: vi.fn(), update: vi.fn(), deleteMany: vi.fn() },
+  groupPaymentDeclaration: {
+    findMany: vi.fn(),
+    findFirst: vi.fn(),
+    findUnique: vi.fn(),
+    create: vi.fn(),
+    update: vi.fn(),
+  },
   activityLog: { create: vi.fn() },
   $transaction: vi.fn(),
   $queryRaw: vi.fn(),
@@ -21,9 +28,14 @@ vi.mock('@/server/lib/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
-async function caller(userId: string) {
+async function caller(userId: string, impersonating = false) {
   const { settlementsRouter } = await import('./settlements');
-  const ctx = { session: { user: { id: userId } }, db: mockDb, headers: new Headers(), impersonating: null };
+  const ctx = {
+    session: { user: { id: userId } },
+    db: mockDb,
+    headers: new Headers(),
+    impersonating: impersonating ? { adminId: 'owner' } : null,
+  };
   return settlementsRouter.createCaller(ctx as unknown as Parameters<typeof settlementsRouter.createCaller>[0]);
 }
 
@@ -71,7 +83,9 @@ describe('settlements.delete', () => {
 
     await expect(api.delete({ groupId: 'g1', settlementId: 's1' })).resolves.toEqual({ success: true });
 
-    expect(mockDb.settlement.deleteMany).toHaveBeenCalledWith({ where: { id: 's1', groupId: 'g1' } });
+    expect(mockDb.settlement.deleteMany).toHaveBeenCalledWith({
+      where: { id: 's1', groupId: 'g1', recipientConfirmed: false, fromId: 'bob', toId: 'alice' },
+    });
     expect(mockDb.activityLog.create).toHaveBeenCalledWith({
       data: {
         groupId: 'g1',
@@ -136,208 +150,216 @@ describe('settlements.delete', () => {
   });
 });
 
-// #289: the archived check ran in its own statement before the write, so an
-// archive that landed in between let the payment through, and the group could
-// end up archived with a balance nobody can settle.
-describe('a group archived while a payment was on its way (#289)', () => {
-  const rawSql = () => mockDb.$queryRaw.mock.calls.map(([strings]) => (strings as string[]).join('?'));
-
-  beforeEach(() => {
-    // The early check still sees the group active, but by the time the
-    // transaction locks its row, it's archived
-    mockDb.group.findUnique.mockResolvedValue({ archivedAt: null, currency: 'RUB' });
-    mockDb.$queryRaw.mockResolvedValue([{ archivedAt: new Date() }]);
-    mockDb.groupMember.count.mockResolvedValue(2);
-  });
-
-  test('create refuses, recording nothing', async () => {
+describe('TASK-BILLOK-027: legacy sender endpoint is closed', () => {
+  test.each(['MEMBER', 'ADMIN', 'OWNER'] as const)(
+    'refuses direct recording by %s even with explicit parties',
+    async (role) => {
+      asRole(role, 'bob');
+      const api = await caller('bob');
+      await expect(api.create({ groupId: 'g1', fromId: 'bob', toId: 'alice', amount: 500 })).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+        message: ruErrors.groupPaymentRecipientOnly,
+      });
+      expect(mockDb.settlement.create).not.toHaveBeenCalled();
+      expect(mockDb.activityLog.create).not.toHaveBeenCalled();
+    },
+  );
+  test.each(['USD', 'eur', 'GBP'])('refuses foreign currency %s before any write', async (currency) => {
     asRole('MEMBER', 'bob');
-    const api = await caller('bob');
-    await expect(api.create({ groupId: 'g1', currency: 'RUB', toId: 'alice', amount: 500 })).rejects.toMatchObject({
-      code: 'BAD_REQUEST',
-      message: ruErrors.archivedCreateSettlement,
-    });
+    await expect(
+      (await caller('bob')).create({ groupId: 'g1', toId: 'alice', amount: 500, currency }),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
     expect(mockDb.settlement.create).not.toHaveBeenCalled();
-    expect(mockDb.activityLog.create).not.toHaveBeenCalled();
   });
-
-  test('delete refuses, deleting nothing', async () => {
+  test('refuses a manual exchange rate', async () => {
     asRole('MEMBER', 'bob');
     const api = await caller('bob');
-    await expect(api.delete({ groupId: 'g1', settlementId: 's1' })).rejects.toMatchObject({
+    await expect(
+      api.create({ groupId: 'g1', toId: 'alice', amount: 500, currency: 'RUB', exchangeRate: 2 } as never),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+  });
+  test('a confirmed payment cannot be deleted by anyone, including administrator or recipient', async () => {
+    mockDb.settlement.findUnique.mockResolvedValue({ ...payment, recipientConfirmed: true });
+    for (const id of ['bob', 'alice', 'carol']) {
+      asRole('OWNER', id);
+      await expect((await caller(id)).delete({ groupId: 'g1', settlementId: 's1' })).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+    }
+    expect(mockDb.settlement.deleteMany).not.toHaveBeenCalled();
+  });
+  test('a group archived during a legacy deletion refuses the operation', async () => {
+    asRole('MEMBER', 'bob');
+    mockDb.$queryRaw.mockResolvedValue([{ archivedAt: new Date() }]);
+    await expect((await caller('bob')).delete({ groupId: 'g1', settlementId: 's1' })).rejects.toMatchObject({
       code: 'BAD_REQUEST',
       message: ruErrors.archivedDeletePayment,
     });
     expect(mockDb.settlement.deleteMany).not.toHaveBeenCalled();
   });
-
-  test('an active group is locked FOR SHARE inside the transaction, before the write', async () => {
-    mockDb.$queryRaw.mockResolvedValue([{ archivedAt: null }]);
-    mockDb.settlement.create.mockResolvedValue({ id: 's2' });
-    asRole('MEMBER', 'bob');
-    const api = await caller('bob');
-    await api.create({ groupId: 'g1', currency: 'RUB', toId: 'alice', amount: 500 });
-
-    expect(rawSql()).toEqual([expect.stringMatching(/FROM "Group" WHERE "id" = \? FOR SHARE/)]);
-    const [locked] = mockDb.$queryRaw.mock.invocationCallOrder;
-    expect(locked).toBeGreaterThan(mockDb.$transaction.mock.invocationCallOrder[0]!);
-    expect(locked).toBeLessThan(mockDb.settlement.create.mock.invocationCallOrder[0]!);
-  });
-
-  // Codex on #308: see the expenses test of the same name
-  test('create checks the payer and recipient are members inside the transaction, after the lock', async () => {
-    mockDb.$queryRaw.mockResolvedValue([{ archivedAt: null }]);
-    mockDb.settlement.create.mockResolvedValue({ id: 's2' });
-    asRole('MEMBER', 'bob');
-    const api = await caller('bob');
-    await api.create({ groupId: 'g1', currency: 'RUB', toId: 'alice', amount: 500 });
-
-    const [locked] = mockDb.$queryRaw.mock.invocationCallOrder;
-    expect(mockDb.groupMember.count.mock.invocationCallOrder[0]).toBeGreaterThan(locked!);
-    expect(mockDb.groupMember.count.mock.invocationCallOrder[0]).toBeLessThan(
-      mockDb.settlement.create.mock.invocationCallOrder[0]!,
-    );
-  });
 });
 
-// #284: a placeholder removed from the group at a zero balance can still be settled
-// with when an old expense changes their balance, but a payment can't make them a
-// new debt: they're no longer in the group to take part in anything else.
-describe('a payment with someone removed from the group', () => {
-  // Hal (removed) paid 10 RUB split with Alice, so Alice owes Hal 5 RUB
-  const aliceOwesHal = [
-    {
-      paidById: 'hal',
-      amount: 1000,
-      shares: [
-        { userId: 'alice', amount: 500 },
-        { userId: 'hal', amount: 500 },
-      ],
-    },
-  ];
-
+describe('recipient confirmation route under group lock', () => {
+  const id = '00000000-0000-4000-8000-000000000001';
   beforeEach(() => {
-    mockDb.group.findUnique.mockResolvedValue({ archivedAt: null, currency: 'RUB' });
-    mockDb.$queryRaw.mockResolvedValue([{ archivedAt: null }]);
-    mockDb.groupMember.count.mockResolvedValue(2);
-    mockDb.groupMember.findMany.mockResolvedValue([{ userId: 'hal' }]);
-    mockDb.expense.findMany.mockResolvedValue(aliceOwesHal);
-    mockDb.settlement.findMany.mockResolvedValue([]);
-    mockDb.settlement.create.mockResolvedValue({ id: 's2' });
-  });
-
-  test('can settle what they are owed', async () => {
     asRole('MEMBER', 'alice');
-    const api = await caller('alice');
-    await api.create({ groupId: 'g1', currency: 'RUB', toId: 'hal', amount: 500 });
-    expect(mockDb.settlement.create).toHaveBeenCalled();
-  });
-
-  test('can settle what they owe', async () => {
-    mockDb.expense.findMany.mockResolvedValue([
-      { ...aliceOwesHal[0], paidById: 'alice' }, // Alice paid, so Hal owes Alice 5 RUB
+    mockDb.groupMember.findMany.mockResolvedValue([
+      { userId: 'alice', removedAt: null },
+      { userId: 'bob', removedAt: null },
     ]);
-    asRole('OWNER', 'alice');
-    const api = await caller('alice');
-    await api.create({ groupId: 'g1', currency: 'RUB', fromId: 'hal', toId: 'alice', amount: 500 });
-    expect(mockDb.settlement.create).toHaveBeenCalled();
+    mockDb.settlement.findUnique.mockResolvedValue(null);
+    mockDb.settlement.create.mockResolvedValue({ ...payment, id, recipientConfirmed: true });
+    mockDb.groupPaymentDeclaration.findFirst.mockResolvedValue(null);
   });
-
+  test('recipient records exact kopecks, never an FX amount, after group and membership locks', async () => {
+    await (await caller('alice')).confirm({ groupId: 'g1', fromId: 'bob', id, amount: 505 });
+    expect(mockDb.$queryRaw.mock.calls[0]![0].join('?')).toContain('FOR NO KEY UPDATE');
+    expect(mockDb.groupMember.findMany.mock.invocationCallOrder[0]).toBeGreaterThan(
+      mockDb.$queryRaw.mock.invocationCallOrder[0]!,
+    );
+    expect(mockDb.settlement.create.mock.invocationCallOrder[0]).toBeGreaterThan(
+      mockDb.groupMember.findMany.mock.invocationCallOrder[0]!,
+    );
+    expect(mockDb.settlement.create).toHaveBeenCalledWith({
+      data: { groupId: 'g1', fromId: 'bob', toId: 'alice', id, amount: 505, currency: 'RUB', recipientConfirmed: true },
+    });
+  });
   test.each([
-    ['paying them more than they are owed', { toId: 'hal', amount: 501 }],
-    ['a payment from them while they are owed money', { fromId: 'hal', toId: 'alice', amount: 100 }],
-  ])('refuses %s', async (_, payment) => {
-    asRole('OWNER', 'alice');
+    { currency: 'USD', archivedAt: null },
+    { currency: 'RUB', archivedAt: new Date() },
+  ])('rejects archived or non-RUB group under lock', async (group) => {
+    mockDb.group.findUnique.mockResolvedValue(group);
+    await expect(
+      (await caller('alice')).confirm({ groupId: 'g1', fromId: 'bob', id, amount: 505 }),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    expect(mockDb.settlement.create).not.toHaveBeenCalled();
+  });
+  test('rejects non-member and self-payment', async () => {
+    mockDb.groupMember.findMany.mockResolvedValue([{ userId: 'alice', removedAt: null }]);
     const api = await caller('alice');
-    await expect(api.create({ groupId: 'g1', currency: 'RUB', ...payment })).rejects.toMatchObject({
+    await expect(api.confirm({ groupId: 'g1', fromId: 'bob', id, amount: 505 })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    await expect(api.confirm({ groupId: 'g1', fromId: 'alice', id, amount: 505 })).rejects.toMatchObject({
       code: 'BAD_REQUEST',
-      message: ruErrors.settlementRemovedMemberOverpaid,
     });
     expect(mockDb.settlement.create).not.toHaveBeenCalled();
   });
-
-  test('reads their balance inside the transaction, after the lock', async () => {
-    asRole('MEMBER', 'alice');
+  test('rejects supplied recipient, amount on declaration and currency override', async () => {
     const api = await caller('alice');
-    await api.create({ groupId: 'g1', currency: 'RUB', toId: 'hal', amount: 500 });
-    const [locked] = mockDb.$queryRaw.mock.invocationCallOrder;
-    expect(mockDb.expense.findMany.mock.invocationCallOrder[0]).toBeGreaterThan(locked!);
-  });
-
-  test("doesn't read balances when nobody in the payment was removed", async () => {
-    mockDb.groupMember.findMany.mockResolvedValue([]);
-    asRole('MEMBER', 'alice');
-    const api = await caller('alice');
-    await api.create({ groupId: 'g1', currency: 'RUB', toId: 'bob', amount: 99999 });
-    expect(mockDb.expense.findMany).not.toHaveBeenCalled();
-    expect(mockDb.settlement.create).toHaveBeenCalled();
+    await expect(
+      api.confirm({ groupId: 'g1', fromId: 'bob', id, amount: 505, toId: 'carol' } as never),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    await expect(
+      api.confirm({ groupId: 'g1', fromId: 'bob', id, amount: 505, currency: 'USD' } as never),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    await expect(api.declare({ groupId: 'g1', toId: 'bob', id, amount: 505 } as never)).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+    });
+    expect(mockDb.settlement.create).not.toHaveBeenCalled();
+    expect(mockDb.groupPaymentDeclaration.create).not.toHaveBeenCalled();
   });
 });
 
-describe('RUB-only settlement creation', () => {
+describe('TASK-BILLOK-027: scoped account payment routes', () => {
+  const id = '00000000-0000-4000-8000-000000000001';
+  const base = { groupId: 'g1', id };
   beforeEach(() => {
     asRole('MEMBER', 'bob');
-    mockDb.group.findUnique.mockResolvedValue({ archivedAt: null, currency: 'RUB' });
-    mockDb.groupMember.count.mockResolvedValue(2);
-    mockDb.settlement.create.mockResolvedValue({ id: 's2' });
+    mockDb.groupMember.findMany.mockResolvedValue([
+      { userId: 'alice', removedAt: null },
+      { userId: 'bob', removedAt: null },
+    ]);
+    mockDb.expense.findMany.mockResolvedValue([
+      { paidById: 'alice', amount: 505, shares: [{ userId: 'bob', amount: 505 }] },
+    ]);
+    mockDb.settlement.findMany.mockResolvedValue([]);
+    mockDb.groupPaymentDeclaration.create.mockResolvedValue({ ...base, fromId: 'bob', toId: 'alice' });
   });
-
-  test.each(['USD', 'eur', 'GBP'])('rejects a new settlement in %s before database access', async (currency) => {
+  test('declaration is scoped to the signed in sender, and history query does not expose other pairs', async () => {
     const api = await caller('bob');
-    await expect(api.create({ groupId: 'g1', toId: 'alice', amount: 500, currency })).rejects.toMatchObject({
-      code: 'BAD_REQUEST',
+    await api.declare({ ...base, toId: 'alice' });
+    expect(mockDb.groupPaymentDeclaration.create).toHaveBeenCalledWith({
+      data: { ...base, fromId: 'bob', toId: 'alice' },
     });
-    expect(mockDb.group.findUnique).not.toHaveBeenCalled();
-    expect(mockDb.$transaction).not.toHaveBeenCalled();
-  });
-
-  test('rejects a manual exchange rate even with RUB', async () => {
-    const api = await caller('bob');
-    const bad = { groupId: 'g1', toId: 'alice', amount: 500, currency: 'RUB', exchangeRate: 2 };
-    await expect(api.create(bad as unknown as Parameters<typeof api.create>[0])).rejects.toMatchObject({
-      code: 'BAD_REQUEST',
-    });
-    expect(mockDb.group.findUnique).not.toHaveBeenCalled();
-  });
-
-  test('refuses a transfer into a legacy non-RUB group', async () => {
-    mockDb.group.findUnique.mockResolvedValue({ archivedAt: null, currency: 'USD' });
-    const api = await caller('bob');
-    await expect(api.create({ groupId: 'g1', toId: 'alice', amount: 500 })).rejects.toMatchObject({
-      code: 'BAD_REQUEST',
-      message: ruErrors.rubOnlySettlement,
-    });
-    expect(mockDb.$transaction).not.toHaveBeenCalled();
-  });
-
-  test('rechecks group currency inside the active transaction after the lock', async () => {
-    mockDb.group.findUnique
-      .mockResolvedValueOnce({ archivedAt: null, currency: 'RUB' })
-      .mockResolvedValueOnce({ currency: 'USD' });
-    const api = await caller('bob');
-    await expect(api.create({ groupId: 'g1', toId: 'alice', amount: 500 })).rejects.toMatchObject({
-      code: 'BAD_REQUEST',
-    });
+    mockDb.groupPaymentDeclaration.findMany.mockResolvedValue([]);
+    await expect(api.declarations({ groupId: 'g1' })).resolves.toEqual([]);
+    expect(mockDb.groupPaymentDeclaration.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { groupId: 'g1', OR: [{ fromId: 'bob' }, { toId: 'bob' }] } }),
+    );
     expect(mockDb.settlement.create).not.toHaveBeenCalled();
-    expect(mockDb.groupMember.count).not.toHaveBeenCalled();
-    expect(mockDb.$queryRaw).toHaveBeenCalledOnce();
   });
-
-  test('saves exactly 505 kopecks in RUB with no conversion or outside FX', async () => {
-    const api = await caller('bob');
-    await api.create({ groupId: 'g1', toId: 'alice', amount: 505 });
-    expect(mockDb.settlement.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        groupId: 'g1',
-        fromId: 'bob',
-        toId: 'alice',
-        amount: 505,
-        currency: 'RUB',
-      }),
+  test('contact is visible to current debtor only', async () => {
+    mockDb.user.findUnique
+      .mockResolvedValueOnce({ suspendedAt: null })
+      .mockResolvedValueOnce({ name: 'Алиса', sbpPhone: '79991234567', sbpBankId: 'bank' });
+    await expect((await caller('bob')).recipientContact({ groupId: 'g1', toId: 'alice' })).resolves.toEqual({
+      name: 'Алиса',
+      phone: '79991234567',
+      bankId: 'bank',
+      amount: 505,
     });
-    const written = mockDb.settlement.create.mock.calls[0]![0].data;
-    expect(written).not.toHaveProperty('exchangeRate');
-    expect(written).not.toHaveProperty('baseCurrencyAmount');
-    expect(mockDb.activityLog.create).toHaveBeenCalledOnce();
+    await expect((await caller('alice')).recipientContact({ groupId: 'g1', toId: 'bob' })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+  });
+  test('confirmation resolves the supplied declaration; correction only by recipient', async () => {
+    const declarationId = '00000000-0000-4000-8000-000000000002';
+    mockDb.settlement.findUnique.mockResolvedValue(null);
+    mockDb.groupPaymentDeclaration.findUnique.mockResolvedValue({
+      id: declarationId,
+      groupId: 'g1',
+      fromId: 'bob',
+      toId: 'alice',
+      settlementId: null,
+    });
+    mockDb.settlement.create.mockResolvedValue({ ...payment, id, recipientConfirmed: true, confirmationRevision: 0 });
+    await (await caller('alice')).confirm({ ...base, fromId: 'bob', amount: 505, declarationId });
+    expect(mockDb.groupPaymentDeclaration.update).toHaveBeenCalledWith({
+      where: { id: declarationId },
+      data: { settlementId: id },
+    });
+    mockDb.settlement.findUnique.mockResolvedValue({ ...payment, recipientConfirmed: true, confirmationRevision: 0 });
+    mockDb.settlement.update.mockResolvedValue({ ...payment, amount: 0, confirmationRevision: 1 });
+    const correction = {
+      groupId: 'g1',
+      settlementId: 's1',
+      expectedRevision: 0,
+      amount: 0,
+      reason: 'Ошибочный перевод',
+    };
+    await expect((await caller('bob')).correct(correction)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await (await caller('alice')).correct(correction);
+    expect(mockDb.settlement.update).toHaveBeenCalledWith({
+      where: { id: 's1' },
+      data: { amount: 0, confirmationRevision: { increment: 1 } },
+    });
+  });
+  test('impersonation never grants financial actions or private contact', async () => {
+    mockDb.user.findUnique.mockResolvedValue({ suspendedAt: null, email: 'bob@qa.billok.ru' });
+    const api = await caller('bob', true);
+    for (const action of [
+      () => api.declare({ ...base, toId: 'alice' }),
+      () => api.confirm({ ...base, fromId: 'alice', amount: 505 }),
+      () => api.correct({ groupId: 'g1', settlementId: 's1', expectedRevision: 0, amount: 0, reason: 'Ошибка' }),
+      () => api.recipientContact({ groupId: 'g1', toId: 'alice' }),
+      () => api.declarations({ groupId: 'g1' }),
+    ])
+      await expect(action()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(mockDb.settlement.create).not.toHaveBeenCalled();
+    expect(mockDb.groupPaymentDeclaration.create).not.toHaveBeenCalled();
+    expect(mockDb.settlement.update).not.toHaveBeenCalled();
+  });
+  test('internal historical transfer is retained even if not marked recipient-confirmed', async () => {
+    mockDb.settlement.findUnique.mockResolvedValue({
+      ...payment,
+      fromId: 'bob',
+      toId: 'bob',
+      recipientConfirmed: false,
+    });
+    await expect((await caller('bob')).delete({ groupId: 'g1', settlementId: 's1' })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(mockDb.settlement.deleteMany).not.toHaveBeenCalled();
   });
 });

@@ -590,3 +590,38 @@ describe('computeBalances: exact RUB kopecks without conversion', () => {
     for (const person of result) expect(Number.isInteger(person.net)).toBe(true);
   });
 });
+
+describe('TASK-BILLOK-027: group balance after correcting a paid receipt', () => {
+  const debt = (amount: number) => ({ paidById: 'ilya', amount, shares: [{ userId: 'andrey', amount }] });
+  const reverse = { paidById: 'andrey', amount: 50000, shares: [{ userId: 'ilya', amount: 50000 }] };
+  const receipts = [debt(120000), debt(80000), reverse];
+  const transfer = (amount: number) => ({ fromId: 'andrey', toId: 'ilya', amount });
+  test('nets all receipts and keeps both actual transfers when a receipt is increased', () => {
+    const expected = (amount: number) => [{ from: 'andrey', to: 'ilya', amount }];
+    expect(simplifyDebts(computeBalances(receipts, []))).toEqual(expected(150000));
+    expect(simplifyDebts(computeBalances(receipts, [transfer(100000)]))).toEqual(expected(50000));
+    const paid = [transfer(100000), transfer(50000)];
+    expect(simplifyDebts(computeBalances(receipts, paid))).toEqual([]);
+    const revised = [debt(155000), receipts[1]!, reverse];
+    expect(simplifyDebts(computeBalances(revised, paid))).toEqual(expected(35000));
+    // The original settlements still exist, unchanged, even if a reduction reverses the balance.
+    expect(simplifyDebts(computeBalances([debt(110000), receipts[1]!, reverse], paid))).toEqual([
+      { from: 'ilya', to: 'andrey', amount: 10000 },
+    ]);
+    expect(paid).toEqual([transfer(100000), transfer(50000)]);
+  });
+});
+
+test('internal historical payments after a guest merge do not change balances or totals', () => {
+  const expenses = [
+    {
+      paidById: 'a',
+      amount: 99000,
+      shares: [
+        { userId: 'a', amount: 49500 },
+        { userId: 'b', amount: 49500 },
+      ],
+    },
+  ];
+  expect(computeBalances(expenses, [{ fromId: 'a', toId: 'a', amount: 30025 }])).toEqual(computeBalances(expenses, []));
+});

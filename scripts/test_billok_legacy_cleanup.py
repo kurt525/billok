@@ -185,7 +185,16 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
             content = source(path)
             self.assertNotIn("baseCurrencyAmount", content, path)
             self.assertNotIn("exchangeRate: 1.0", content, path)
-            self.assertIn("currency: 'RUB'", content, path)
+            if path.endswith("/settlements.ts"):
+                # The actual RUB write moved to the shared recipient-confirmation service.
+                self.assertIn("confirmGroupPayment(", content)
+                writer = source("src/server/lib/group-payment-confirmation.ts")
+                self.assertIn("tx.settlement.create(", writer)
+                self.assertNotIn("baseCurrencyAmount", writer)
+                self.assertNotIn("exchangeRate: 1.0", writer)
+                self.assertIn("currency: 'RUB'", writer)
+            else:
+                self.assertIn("currency: 'RUB'", content, path)
         self.assertIn("exchangeRate: z.never().optional()", source("src/server/trpc/routers/expenses.ts"))
         self.assertIn("exchangeRate: z.never().optional()", source("src/server/trpc/routers/settlements.ts"))
 
@@ -453,7 +462,7 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
     def test_group_archive_legacy_finances_preserved_with_passkey(self):
         self.assertFalse((ROOT / "e2e/groups-archive.spec.ts").exists())
         modern = source("e2e/groups-archive-financial.spec.ts")
-        for key in ("authedPasskeyContext", "groups.removeMember", "settlements.create",
+        for key in ("authedPasskeyContext", "groups.removeMember", "settlements.confirm",
                     "expenses.create", "expenses.update", "groups.archive", "currency: 'RUB'",
                     "PRECONDITION_FAILED", "BAD_REQUEST", "trpcError"):
             self.assertIn(key, modern)
@@ -594,7 +603,10 @@ class DeadApplicationCodeCleanupTests(unittest.TestCase):
         self.assertNotIn("AppSidebar", layout)
         group = source("src/app/(app)/groups/[groupId]/page.tsx")
         self.assertNotIn("<SettleDialog", group)
-        self.assertIn("group-debt-row", group)
+        self.assertIn("<GroupSettlements", group)
+        settlements = source("src/components/groups/group-settlements.tsx")
+        self.assertIn("group-debt-row", settlements)
+        self.assertNotIn("<SettleDialog", settlements)
         self.assertNotIn("sidebar.spec.ts", source("playwright.config.ts"))
         self.assertNotIn("settle-dialog.tsx", source("src/lib/mobile-group-actions.test.ts"))
         self.assertNotIn("sidebar.tsx", source("src/lib/billok-branding.test.ts"))

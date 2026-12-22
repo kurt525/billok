@@ -14,6 +14,20 @@ const receiptUrl = groupId && receiptId ? `/groups/${groupId}/scan?receiptId=${r
 const item = (page: Page, name: string): Locator =>
   page.locator('[data-testid^="item-card-"]').filter({ has: page.getByText(name, { exact: true }) });
 
+async function openParts(card: Locator) {
+  const button = card.locator('[data-testid^="group-parts-open-"]');
+  await expect(button).toBeVisible();
+  if ((await button.getAttribute('aria-expanded')) !== 'true') await button.click();
+  await expect(button).toHaveAttribute('aria-expanded', 'true');
+}
+
+async function saveParts(card: Locator) {
+  const button = card.locator('[data-testid^="group-parts-save-"]');
+  await expect(button).toBeEnabled();
+  await button.click();
+  await expect(card.locator('[data-testid^="group-parts-open-"]')).toHaveAttribute('aria-expanded', 'false');
+}
+
 async function finishGroupReceipt(page: Page) {
   const submit = page.getByTestId('create-expense-btn');
   await expect(submit).toBeEnabled();
@@ -108,8 +122,12 @@ test('group receipt: add, edit, cancel, split, assign, save, delete and finalize
   // Assign a real group member to the new item.
   const bobChip = updated.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }).first();
   await touchTarget(bobChip);
+  await expect(bobChip).toHaveAttribute('aria-pressed', 'false');
+  const bobColor = await bobChip.evaluate((el) => getComputedStyle(el).backgroundColor);
   await bobChip.click();
-  await expect(bobChip).toHaveClass(/bg-primary/);
+  await expect(bobChip).toHaveAttribute('aria-pressed', 'true');
+  await expect(bobChip).toHaveCSS('background-color', bobColor);
+  await expect(bobChip.getByTestId('group-draft-allocation-parts')).toHaveText('1');
 
   // Persist and reload: the item and member assignment must survive.
   await page.getByTestId('save-for-later-btn').click();
@@ -119,7 +137,9 @@ test('group receipt: add, edit, cancel, split, assign, save, delete and finalize
   await expect(item(page, 'Булочка большая')).toHaveCount(1);
   await expect(
     item(page, 'Булочка большая').locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }),
-  ).toHaveClass(/bg-primary/);
+  ).toHaveAttribute('aria-pressed', 'true');
+  await expect(bobChip).toHaveCSS('background-color', bobColor);
+  await expect(bobChip.getByTestId('group-draft-allocation-parts')).toHaveText('1');
   await noDocumentOverflow(page);
 
   // Destructive action must be cancellable and only delete on explicit confirmation.
@@ -170,6 +190,12 @@ test('Issue 2.20.3: group known original portions, creator reapproval, exact RUB
   await add.getByRole('button', { name: 'Добавить', exact: true }).click();
   const pizza = item(page, 'Пицца 8 частей');
   await expect(pizza).toHaveCount(1);
+  const partsButton = pizza.locator('[data-testid^="group-parts-open-"]');
+  await expect(partsButton).toHaveAttribute('aria-expanded', 'false');
+  await expect(pizza.locator('[data-testid^="item-parts-"]')).toHaveCount(0);
+  await expect(pizza.locator('[data-testid^="item-total-parts-input-"]')).toHaveCount(0);
+  await touchTarget(partsButton);
+  await openParts(pizza);
   // 2.20.3: a known original may be entered when nobody claimed anything.
   const initialKnown = pizza.locator('[data-testid^="item-total-parts-input-"]');
   const initialProgress = pizza.locator('[data-testid^="item-total-parts-progress-"]');
@@ -179,10 +205,31 @@ test('Issue 2.20.3: group known original portions, creator reapproval, exact RUB
   await expect(initialProgress).toContainText('Осталось нераспределённых частей: 10');
   await pizza.locator('[data-testid^="item-total-parts-clear-"]').click();
   await expect(initialProgress).toContainText('Исходное количество частей не указано');
-  await pizza.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }).click();
-  await pizza.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Alice' }).click();
-  await pizza.getByLabel('Частей: Bob').fill('3');
-  await pizza.getByLabel('Частей: Alice').fill('5');
+  await pizza.getByLabel('Количество частей для Bob').fill('3');
+  await pizza.getByLabel('Количество частей для Alice').fill('5');
+  const bob = pizza.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' });
+  await expect(bob).toHaveAttribute('aria-pressed', 'false');
+  await saveParts(pizza);
+  await expect(bob.getByTestId('group-draft-allocation-parts')).toHaveText('3');
+  await expect(bob).toBeDisabled();
+  await expect(pizza.getByTestId('group-draft-allocation-amount').first()).toBeVisible();
+  await expect(partsButton).toHaveAttribute('aria-expanded', 'false');
+  await expect(pizza.locator('[data-testid^="item-parts-"]')).toHaveCount(0);
+  await expect(pizza.locator('[data-testid^="item-total-parts-input-"]')).toHaveCount(0);
+  await openParts(pizza);
+  await expect(pizza.getByLabel('Количество частей для Bob')).toHaveValue('3');
+  await pizza.getByLabel('Количество частей для Bob').fill('0');
+  await pizza.locator('[data-testid^="group-parts-cancel-"]').click();
+  await expect(bob.getByTestId('group-draft-allocation-parts')).toHaveText('3');
+  await openParts(pizza);
+  await pizza.getByLabel('Количество частей для Bob').fill('0');
+  await saveParts(pizza);
+  await expect(bob).toHaveAttribute('aria-pressed', 'false');
+  await openParts(pizza);
+  await pizza.getByLabel('Количество частей для Bob').fill('3');
+  await saveParts(pizza);
+  await expect(bob.getByTestId('group-draft-allocation-parts')).toHaveText('3');
+  await openParts(pizza);
 
   const original = pizza.locator(
     '[data-testid^="item-total-parts-"]:not([data-testid*="-input-"]):not([data-testid*="-save-"]):not([data-testid*="-clear-"]):not([data-testid*="-progress-"])',
@@ -209,24 +256,37 @@ test('Issue 2.20.3: group known original portions, creator reapproval, exact RUB
   await expect(page.getByTestId('create-expense-btn')).toBeDisabled();
   await expect(page.getByTestId('known-parts-must-reconcile')).toContainText('Есть нераспределённые части');
   // A manual over-limit draft must not be saved or finalized.
-  await pizza.getByLabel('Частей: Bob').fill('6');
-  await expect(originalProgress).toContainText('Превышение исходного количества на 1 частей');
-  await expect(page.getByTestId('known-parts-must-reconcile')).toContainText('больше частей');
+  await pizza.getByLabel('Количество частей для Bob').fill('6');
+  await expect(pizza.getByRole('alert')).toContainText('Превышение исходного количества на 1 частей');
+  await expect(pizza.locator('[data-testid^="group-parts-save-"]')).toBeDisabled();
+  await expect(bob.getByTestId('group-draft-allocation-parts')).toHaveText('3');
   await expect(page.getByTestId('save-for-later-btn')).toBeDisabled();
   await expect(approve).toBeDisabled();
-  await pizza.getByLabel('Частей: Bob').fill('3');
+  await pizza.getByLabel('Количество частей для Bob').fill('3');
   await expect(originalProgress).toContainText('Осталось нераспределённых частей: 2');
   await expect(page.getByTestId('save-for-later-btn')).toBeEnabled();
 
-  for (const width of [320, 360, 430, 480, 600, 720]) {
+  const largeFont = await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+  for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
     await page.setViewportSize({ width, height: 520 });
-    await originalInput.scrollIntoViewIfNeeded();
-    const inputBounds = await originalInput.boundingBox();
-    expect(inputBounds, 'Original parts input at ' + width).not.toBeNull();
-    expect(inputBounds!.x).toBeGreaterThanOrEqual(-1);
-    expect(inputBounds!.x + inputBounds!.width).toBeLessThanOrEqual(width + 1);
+    for (const control of [
+      originalInput,
+      pizza.getByLabel('Количество частей для Bob'),
+      pizza.getByLabel('Количество частей для Alice'),
+      partsButton,
+    ]) {
+      await control.scrollIntoViewIfNeeded();
+      const bounds = await control.boundingBox();
+      expect(bounds, 'Parts control at ' + width).not.toBeNull();
+      expect(bounds!.x).toBeGreaterThanOrEqual(-1);
+      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width + 1);
+      expect(bounds!.height).toBeGreaterThanOrEqual(44);
+    }
     await noDocumentOverflow(page);
   }
+  await largeFont.evaluate((element) => {
+    if (element instanceof Element) element.remove();
+  });
 
   // The existing Save for Later flow persists actual consumed parts. The
   // original total is independently saved in the receipt JSON.
@@ -234,6 +294,7 @@ test('Issue 2.20.3: group known original portions, creator reapproval, exact RUB
   await expect(page).toHaveURL(new RegExp('/groups/' + groupId + '$'));
   await page.goto(createdUrl, { waitUntil: 'networkidle' });
   const restored = item(page, 'Пицца 8 частей');
+  await openParts(restored);
   await expect(restored.locator('[data-testid^="item-total-parts-input-"]')).toHaveValue('10');
   await expect(restored.locator('[data-testid^="item-total-parts-progress-"]')).toContainText(
     'Участниками учтено частей: 8',
@@ -261,7 +322,11 @@ test('Issue 2.20.3: group known original portions, creator reapproval, exact RUB
     await loginWithPasskey(alicePage, 'alice@qa.billok.ru');
     await alicePage.goto(createdUrl, { waitUntil: 'networkidle' });
     await expect(alicePage.getByTestId('item-assignment-form')).toBeVisible();
+    const alicePizza = item(alicePage, 'Пицца 8 частей');
+    await openParts(alicePizza);
     await expect(alicePage.locator('[data-testid^="item-total-parts-input-"]')).toHaveCount(0);
+    await expect(alicePizza.getByLabel('Количество частей для Bob')).toBeDisabled();
+    await expect(alicePizza.getByLabel('Количество частей для Alice')).toBeEnabled();
     const memberProgress = alicePage.locator('[data-testid^="item-consumed-parts-progress-"]');
     await expect(memberProgress).toContainText('Участниками учтено частей: 8');
     await expect(memberProgress).toContainText('Осталось нераспределённых частей: 2');
@@ -275,6 +340,7 @@ test('Issue 2.20.3: group known original portions, creator reapproval, exact RUB
     'Исходное количество частей не указано',
   );
   await page.reload({ waitUntil: 'networkidle' });
+  await openParts(item(page, 'Пицца 8 частей'));
   await expect(item(page, 'Пицца 8 частей').locator('[data-testid^="item-total-parts-input-"]')).toHaveValue('');
   const cleared = await trpcResult(
     await browserAccountQuery(page, 'receipts.getReceiptItems', { receiptId: createdReceiptId }),
@@ -336,18 +402,20 @@ test('Issue 2.16.3: manual group receipt balances two dishes and persists exact 
     await form.getByRole('button', { name: 'Добавить', exact: true }).click();
     const card = item(page, name);
     await expect(card).toHaveCount(1);
+    await openParts(card);
     for (const [member, parts] of [
       ['Bob', '1'],
       ['Alice', '2'],
     ] as const) {
-      await card.locator('[data-testid^="member-toggle-"]').filter({ hasText: member }).click();
-      await card.getByLabel('Частей: ' + member).fill(parts);
+      await card.getByLabel('Количество частей для ' + member).fill(parts);
     }
+    await saveParts(card);
   }
 
   const totals = page.getByTestId('per-person-totals');
   await expect(page.getByTestId('group-parts-preliminary')).toContainText('Предварительный расчёт');
   for (const name of ['Блюдо А', 'Блюдо Б']) {
+    await openParts(item(page, name));
     const progress = item(page, name).locator('[data-testid^="item-total-parts-progress-"]');
     await expect(progress).toContainText('Участниками учтено частей: 3');
     await expect(progress).toContainText('Исходное количество частей не указано');
@@ -363,7 +431,7 @@ test('Issue 2.16.3: manual group receipt balances two dishes and persists exact 
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     window.scrollTo({ left: 0, top: window.scrollY, behavior: 'instant' });
   });
-  for (const width of [320, 360, 430, 480, 600, 720]) {
+  for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
     await page.setViewportSize({ width, height: 520 });
     // Touch/number inputs may keep the visual viewport panned after a resize.
     // Move vertically to this exact card, resetting the horizontal page pan
@@ -450,7 +518,7 @@ test('two registered group members independently save voluntary RUB tips on a mo
   browser,
 }) => {
   test.skip(!groupId, 'Requires disposable RUB group fixture');
-  test.setTimeout(225_000);
+  test.setTimeout(285_000);
 
   await loginWithPasskey(page, 'bob@qa.billok.ru');
   await page.goto('/groups/' + groupId + '/expenses/new', { waitUntil: 'networkidle' });
@@ -540,8 +608,33 @@ test('two registered group members independently save voluntary RUB tips on a mo
     await add.getByRole('button', { name: 'Добавить', exact: true }).click();
     const dessert = item(page, longItemName);
     await expect(dessert).toBeVisible();
-    await dessert.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Alice' }).click();
+    const draftColors = new Map<string, string>();
+    for (const name of ['Alice', 'Bob']) {
+      const chip = dessert.locator('[data-testid^="member-toggle-"]').filter({ hasText: name });
+      await expect(chip).toHaveAttribute('aria-pressed', 'false');
+      draftColors.set(name, await chip.evaluate((element) => getComputedStyle(element).backgroundColor));
+    }
+    // Alice claims her own part, without any permission to change Bob's part or prices.
+    const aliceDessert = item(alicePage, longItemName);
+    await expect(aliceDessert).toBeVisible({ timeout: 15_000 });
+    await expect(alicePage.getByTestId('add-item-btn')).toHaveCount(0);
+    await expect(aliceDessert.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' })).toBeDisabled();
+    await aliceDessert.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Alice' }).click();
+    await alicePage.getByRole('button', { name: 'Сохранить мои части' }).click();
+    await expect(alicePage).toHaveURL(new RegExp('/groups/' + groupId + '$'), { timeout: 20_000 });
+    // Bob's untouched form observes Alice's saved claim automatically, without
+    // requesting a reload or overwriting her claim when he adds his own.
+    await openParts(dessert);
+    await expect(dessert.getByLabel('Количество частей для Alice')).toHaveValue('1', { timeout: 15_000 });
     await dessert.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }).click();
+    for (const name of ['Alice', 'Bob']) {
+      const row = dessert.getByTestId('group-draft-allocation').filter({ hasText: name });
+      const chip = row.locator('[data-testid^="member-toggle-"]');
+      await expect(chip).toHaveAttribute('aria-pressed', 'true');
+      await expect(chip).toHaveCSS('background-color', draftColors.get(name)!);
+      await expect(row.getByTestId('group-draft-allocation-parts')).toHaveText('1');
+      await expect(row.getByTestId('group-draft-allocation-amount')).toContainText('5,00');
+    }
     await page.locator('#title').fill(longReceiptTitle);
     // The creator Bob consumed this dish. A 1001-kopeck split 1:1 gives
     // Alice 500, Bob 500 for food plus an explicit 1-kopeck correction.
@@ -552,9 +645,12 @@ test('two registered group members independently save voluntary RUB tips on a mo
     await expect(submit).toBeEnabled();
     await submit.click();
     await page.getByRole('alertdialog').getByRole('button', { name: 'Отмена' }).click();
-    const bobParts = dessert.getByLabel('Частей: Bob');
-    await bobParts.fill('2');
-    await bobParts.fill('1');
+    await openParts(dessert);
+    await dessert.getByLabel('Количество частей для Bob').fill('2');
+    await saveParts(dessert);
+    await openParts(dessert);
+    await dessert.getByLabel('Количество частей для Bob').fill('1');
+    await saveParts(dessert);
     await finishGroupReceipt(page);
     await expect(page).toHaveURL(new RegExp('/groups/' + groupId + '$'), { timeout: 20_000 });
 
@@ -585,16 +681,31 @@ test('two registered group members independently save voluntary RUB tips on a mo
     await expect(page.getByTestId('group-finalized-receipt-item')).toHaveCount(1);
     await expect(page.getByTestId('group-finalized-item-name')).toHaveText(longItemName);
     await expect(page.getByTestId('group-finalized-item-total')).toContainText('10,01');
+    const allocations = page.getByTestId('group-finalized-item-allocation');
+    await expect(allocations).toHaveCount(2);
+    for (const name of ['Alice', 'Bob']) {
+      const row = allocations.filter({ has: page.getByText(name, { exact: false }) });
+      await expect(row.getByTestId('group-finalized-allocation-chip')).toHaveCSS(
+        'background-color',
+        draftColors.get(name)!,
+      );
+      await expect(row.getByRole('button')).toHaveCount(0);
+      await expect(row.getByTestId('group-finalized-allocation-parts')).toHaveText('1');
+      await expect(row.getByTestId('group-finalized-allocation-amount')).toContainText('5,00');
+    }
     await expect(page.getByTestId('expense-detail-payer')).toContainText('Bob');
     await noDocumentOverflow(page);
 
-    for (const width of [320, 360, 430, 480, 600, 720]) {
+    for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
       await page.setViewportSize({ width, height: 380 });
       await page.goto('/groups/' + groupId + '/expenses/' + finalized.id, { waitUntil: 'networkidle' });
       await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
       await expect(page.getByRole('heading', { name: longReceiptTitle })).toBeVisible();
       const dish = page.getByTestId('group-finalized-item-name');
       await expect(dish).toHaveText(longItemName);
+      await expect(allocations).toHaveCount(2);
+      await expect(allocations.nth(0).getByTestId('group-finalized-allocation-amount')).toContainText('5,00');
+      await expect(allocations.nth(1).getByTestId('group-finalized-allocation-amount')).toContainText('5,00');
       const itemSize = await dish.evaluate((element) => ({ client: element.clientWidth, scroll: element.scrollWidth }));
       expect(itemSize.scroll, 'Completed receipt item at ' + width + 'px').toBeLessThanOrEqual(itemSize.client + 1);
       await expect(page.getByTestId('group-finalized-grand-total')).toContainText('11,51');
@@ -623,6 +734,71 @@ test('two registered group members independently save voluntary RUB tips on a mo
       await expect(page).toHaveURL(new RegExp('/groups/' + groupId + '$'));
       await expect(page.locator('a[href="/groups/' + groupId + '/expenses/' + finalized.id + '"]')).toBeVisible();
     }
+
+    // Reopen the same finalized group receipt instead of replacing its expense or its claims.
+    const beforeRevision = await trpcResult(
+      await browserAccountQuery(page, 'receipts.getReceiptItems', { receiptId: newReceiptId }),
+    );
+    const savedItem = beforeRevision.items[0];
+    const expenseUrl = '/groups/' + groupId + '/expenses/' + finalized.id;
+    await page.goto(expenseUrl + '/edit', { waitUntil: 'networkidle' });
+    await expect(page.getByTestId('group-revision-editor')).toBeVisible();
+    for (const name of ['Alice', 'Bob']) {
+      const chip = page.getByTestId('group-revision-allocation-chip').filter({ hasText: name });
+      await expect(chip).toHaveCSS('background-color', draftColors.get(name)!);
+      await expect(chip.locator('sup')).toHaveText('1');
+    }
+    for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
+      await page.setViewportSize({ width, height: 600 });
+      await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
+      await noDocumentOverflow(page);
+      await touchTarget(page.getByRole('button', { name: 'Добавить позицию' }));
+    }
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.getByTestId('group-revision-existing-0').getByLabel('Стоимость позиции, ₽').fill('12,01');
+    await page.getByRole('button', { name: 'Добавить позицию' }).click();
+    const added = page.getByTestId('group-revision-new-0');
+    await added.getByLabel('Название позиции').fill('Дозаказ — кофе');
+    await added.getByLabel('Стоимость позиции, ₽').fill('3,50');
+    await added.getByLabel('Частей: Bob').fill('1');
+    await expect(page.getByTestId('group-revision-total')).toContainText('17,01');
+    await noDocumentOverflow(page);
+    await page.getByTestId('group-revision-save').click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Сохранить изменения' }).click();
+    await expect(page).toHaveURL(new RegExp('/expenses/' + finalized.id + '$'), { timeout: 20_000 });
+    await expect(page.getByTestId('group-finalized-grand-total')).toContainText('17,01');
+    // The added dish belongs to Bob, so it must appear both in his personal
+    // share and in the complete receipt, exactly once within each section.
+    const personalReceipt = page.getByTestId('group-personal-receipt');
+    const fullReceipt = page.getByTestId('group-finalized-receipt-items');
+    await expect(personalReceipt.getByText('Дозаказ — кофе', { exact: true })).toBeVisible();
+    const coffee = fullReceipt.getByTestId('group-finalized-receipt-item').filter({
+      has: page.getByText('Дозаказ — кофе', { exact: true }),
+    });
+    await expect(coffee).toHaveCount(1);
+    await expect(coffee.getByTestId('group-finalized-item-total')).toContainText('3,50');
+    await expect(coffee.getByTestId('group-finalized-item-allocation')).toHaveCount(1);
+    await expect(coffee.getByTestId('group-finalized-allocation-name')).toContainText('Bob');
+    await expect(coffee.getByTestId('group-finalized-allocation-parts')).toHaveText('1');
+    await expect(coffee.getByTestId('group-finalized-allocation-amount')).toContainText('3,50');
+    const revisedDish = fullReceipt.getByTestId('group-finalized-receipt-item').filter({
+      has: page.getByText(longItemName, { exact: true }),
+    });
+    await expect(revisedDish.getByTestId('group-finalized-item-allocation')).toHaveCount(2);
+    await expect(revisedDish.getByTestId('group-finalized-item-total')).toContainText('12,01');
+    const afterRevision = await trpcResult(
+      await browserAccountQuery(page, 'receipts.getReceiptItems', { receiptId: newReceiptId }),
+    );
+    expect(afterRevision.items).toHaveLength(2);
+    expect(afterRevision.items[0].id).toBe(savedItem.id);
+    expect(afterRevision.items[0].assignments).toEqual(expect.arrayContaining(savedItem.assignments));
+    expect(afterRevision.items[0].assignments).toHaveLength(savedItem.assignments.length);
+    expect(afterRevision.receipt.extractedData.personalTips).toEqual(beforeRevision.receipt.extractedData.personalTips);
+    const afterExpenses = await trpcResult(await browserAccountQuery(page, 'expenses.list', { groupId, limit: 100 }));
+    const revised = afterExpenses.expenses.filter((e: { receiptId?: string }) => e.receiptId === newReceiptId);
+    expect(revised).toHaveLength(1);
+    expect(revised[0].id).toBe(finalized.id);
+    expect(revised[0].amount).toBe(1701);
   } finally {
     await aliceContext.close();
   }
@@ -655,21 +831,43 @@ test('manual group bill starts without upload and keeps its positions', async ({
   await expect(item(page, 'Пицца')).toHaveCount(1);
   const pizza = item(page, 'Пицца');
   const toggles = pizza.locator('[data-testid^="member-toggle-"]');
+  const participantCount = await toggles.count();
+  expect(participantCount).toBeGreaterThanOrEqual(2);
+  const first = await toggles.nth(0).getAttribute('data-testid');
+  const second = await toggles.nth(1).getAttribute('data-testid');
+  expect(first).toBeTruthy();
+  expect(second).toBeTruthy();
+  const allocated = new Map([
+    [first!.slice('member-toggle-'.length), '3'],
+    [second!.slice('member-toggle-'.length), '5'],
+  ]);
+  const participantIds = await toggles.evaluateAll((elements) =>
+    elements.map((element) => element.getAttribute('data-testid')!.slice('member-toggle-'.length)),
+  );
+  expect(new Set(participantIds).size).toBe(participantCount);
   await toggles.nth(0).click();
   await toggles.nth(1).click();
+  await openParts(pizza);
   const portions = pizza.locator('[data-testid^="item-parts-"]');
-  await expect(portions).toHaveCount(2);
-  await portions.nth(0).fill('3');
-  await portions.nth(1).fill('5');
+  await expect(portions).toHaveCount(participantCount);
+  for (const id of participantIds) {
+    const field = portions.and(pizza.locator('[data-testid$="-' + id + '"]'));
+    await expect(field).toHaveValue(allocated.has(id) ? '1' : '0');
+    if (allocated.has(id)) await field.fill(allocated.get(id)!);
+  }
+  await saveParts(pizza);
   await page.getByTestId('save-for-later-btn').scrollIntoViewIfNeeded();
   await page.getByTestId('save-for-later-btn').click();
   await expect(page).toHaveURL(new RegExp('/groups/' + groupId + '$'));
   await page.goto(savedUrl, { waitUntil: 'networkidle' });
   await expect(item(page, 'Пицца')).toHaveCount(1);
+  await openParts(item(page, 'Пицца'));
   const restored = item(page, 'Пицца').locator('[data-testid^="item-parts-"]');
-  await expect(restored).toHaveCount(2);
-  await expect(restored.nth(0)).toHaveValue('3');
-  await expect(restored.nth(1)).toHaveValue('5');
+  await expect(restored).toHaveCount(participantCount);
+  for (const id of participantIds) {
+    const field = restored.and(pizza.locator('[data-testid$="-' + id + '"]'));
+    await expect(field).toHaveValue(allocated.get(id) ?? '0');
+  }
   expect(uploads).toEqual([]);
 });
 
@@ -698,6 +896,7 @@ test('Issue 2.19.3: original portions unknown, organizer re-approves current cla
     await form.getByRole('button', { name: 'Добавить', exact: true }).click();
     const card = item(page, name);
     await expect(card).toHaveCount(1);
+    await openParts(card);
     const progress = card.locator('[data-testid^="item-total-parts-progress-"]');
     await expect(progress).toContainText('Участниками учтено частей: 0');
     await expect(progress).toContainText('Исходное количество частей не указано');
@@ -710,17 +909,21 @@ test('Issue 2.19.3: original portions unknown, organizer re-approves current cla
   await expect(page.getByTestId('group-parts-preliminary')).toContainText('Предварительный расчёт');
   await expect(submit).toBeDisabled();
 
-  await pizza.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }).click();
-  await pizza.getByLabel('Частей: Bob').fill('3');
+  await openParts(pizza);
+  await pizza.getByLabel('Количество частей для Bob').fill('3');
+  await saveParts(pizza);
+  await openParts(pizza);
   await expect(pizzaProgress).toContainText('Участниками учтено частей: 3');
-  await expect(submit).toBeDisabled(); // the drink is still unassigned
-  await pizza.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Alice' }).click();
-  await pizza.getByLabel('Частей: Alice').fill('5');
+  await expect(submit).toBeDisabled();
+  await pizza.getByLabel('Количество частей для Alice').fill('5');
+  await saveParts(pizza);
+  await openParts(pizza);
   await expect(pizzaProgress).toContainText('Участниками учтено частей: 8');
   await expect(pizzaProgress).not.toContainText('Осталось нераспределённых');
   await expect(submit).toBeDisabled();
 
   await drink.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }).click();
+  await openParts(drink);
   await expect(drink.locator('[data-testid^="item-total-parts-progress-"]')).toContainText(
     'Участниками учтено частей: 1',
   );
@@ -728,8 +931,13 @@ test('Issue 2.19.3: original portions unknown, organizer re-approves current cla
   await expect(submit).toBeEnabled();
   await submit.click();
   await page.getByRole('alertdialog').getByRole('button', { name: 'Отмена' }).click();
-  await pizza.getByLabel('Частей: Bob').fill('4');
-  await pizza.getByLabel('Частей: Bob').fill('3');
+  await openParts(pizza);
+  await pizza.getByLabel('Количество частей для Bob').fill('4');
+  await saveParts(pizza);
+  await openParts(pizza);
+  await pizza.getByLabel('Количество частей для Bob').fill('3');
+  await saveParts(pizza);
+  await openParts(pizza);
   await expect(pizzaProgress).toContainText('Участниками учтено частей: 8');
 
   // Check the exact progress and confirmation controls, not only document
@@ -738,7 +946,7 @@ test('Issue 2.19.3: original portions unknown, organizer re-approves current cla
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     window.scrollTo({ left: 0, top: window.scrollY, behavior: 'instant' });
   });
-  for (const width of [320, 360, 430, 480, 600, 720]) {
+  for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
     await page.setViewportSize({ width, height: 520 });
     const geometry = await pizzaProgress.evaluate((element) => {
       const before = element.getBoundingClientRect();

@@ -36,7 +36,14 @@ describe('Mobile receipt item forms, guest and group', () => {
         expect(source).toContain('min-h-11');
       } else {
         expect(source).toContain('flex size-11 shrink-0 items-center justify-center rounded-lg');
-        expect(source).toContain('min-h-11 max-w-full items-center');
+        expect(source).toContain('<ReceiptItemAllocations');
+        const shared = read('src/components/guest-item-allocations.tsx');
+        expect(shared).toContain('receiptParticipantChipClass');
+        expect(shared).toContain('h-11 w-24 min-w-0 shrink-0 text-base');
+        const chip = read('src/components/receipts/participant-chip.tsx');
+        expect(chip).toContain('min-h-11 min-w-0 max-w-full items-center');
+        expect(source).toContain('aria-expanded={partsOpen}');
+        expect(source).toContain('h-11 w-24 min-w-0 text-base');
         expect(source).toContain('className="min-h-11"');
         expect(source).toContain('h-11 w-20 text-base');
         expect(source).toContain('flex flex-wrap items-center gap-2');

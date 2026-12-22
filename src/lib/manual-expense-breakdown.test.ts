@@ -29,6 +29,19 @@ describe('manual group receipt: final waiter tip reconciliation', () => {
   };
   test('one payer sees original dish bill, total waiter tips and reconciled expense', () => {
     expect(manualExpenseBreakdown(fixture)).toEqual({
+      personalTotals: new Map([
+        ['alice', 650],
+        ['bob', 501],
+      ]),
+      itemShares: new Map([
+        [
+          'pizza',
+          new Map([
+            ['alice', 500],
+            ['bob', 500],
+          ]),
+        ],
+      ]),
       foodTotal: 1001,
       tipTotal: 150,
       total: 1151,
@@ -38,6 +51,56 @@ describe('manual group receipt: final waiter tip reconciliation', () => {
       organizerCorrection: { userId: 'bob', amount: 1 },
     });
     expect(manualExpenseBreakdown(fixture)?.foodTotal).toBe(1001);
+  });
+  test('shared dish preserves each diner allocation when two diners reimburse jointly', () => {
+    const result = manualExpenseBreakdown({
+      receipt: {
+        creatorId: 'bob',
+        extractedData: {
+          currency: 'RUB',
+          tax: 0,
+          tip: 0,
+          paymentGroups: [{ representativeId: 'alice', memberIds: ['alice', 'charlie'] }],
+        },
+      },
+      items: [
+        {
+          id: 'shared',
+          totalPrice: 40000,
+          assignments: [
+            { userId: 'alice', shareOfItem: 1 },
+            { userId: 'charlie', shareOfItem: 1 },
+            { userId: 'bob', shareOfItem: 2 },
+          ],
+        },
+        { id: 'single', totalPrice: 59000, assignments: [{ userId: 'bob', shareOfItem: 1 }] },
+      ],
+      expense: {
+        amount: 99000,
+        currency: 'RUB',
+        paidById: 'bob',
+        shares: [
+          { userId: 'alice', amount: 20000 },
+          { userId: 'bob', amount: 79000 },
+        ],
+      },
+    });
+    expect(result?.itemShares).toEqual(
+      new Map([
+        [
+          'shared',
+          new Map([
+            ['alice', 10000],
+            ['charlie', 10000],
+            ['bob', 20000],
+          ]),
+        ],
+        ['single', new Map([['bob', 59000]])],
+      ]),
+    );
+    expect(result?.personalTotals.get('charlie')).toBe(10000);
+    expect(result?.reimbursements).toEqual([{ fromId: 'alice', amount: 20000 }]);
+    expect(result?.total).toBe(99000);
   });
   test('0 RUB personal tips are valid and do not create mandatory charges', () => {
     expect(
@@ -54,6 +117,19 @@ describe('manual group receipt: final waiter tip reconciliation', () => {
         },
       }),
     ).toEqual({
+      personalTotals: new Map([
+        ['alice', 500],
+        ['bob', 501],
+      ]),
+      itemShares: new Map([
+        [
+          'pizza',
+          new Map([
+            ['alice', 500],
+            ['bob', 500],
+          ]),
+        ],
+      ]),
       foodTotal: 1001,
       tipTotal: 0,
       total: 1001,
