@@ -88,6 +88,44 @@ export function GuestItemAllocations({
   );
 }
 
+export function evaluateReceiptPartsDraft({
+  people,
+  drafts,
+  open,
+  currentCount,
+  canEdit,
+  knownParts,
+}: {
+  people: DisplayPerson[];
+  drafts: Record<string, string>;
+  open: boolean;
+  currentCount: (person: DisplayPerson, index: number) => number;
+  canEdit: (person: DisplayPerson) => boolean;
+  knownParts: number | null;
+}) {
+  const countDraft = people.map((person, index) => ({
+    person,
+    index,
+    value: open ? (drafts[person.id] ?? String(currentCount(person, index))) : String(currentCount(person, index)),
+  }));
+  const invalid = countDraft.some(
+    ({ person, value }) =>
+      canEdit(person) && (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > 10000),
+  );
+  const changes = countDraft
+    .filter(
+      ({ person, index, value }) =>
+        open && Object.hasOwn(drafts, person.id) && canEdit(person) && Number(value) !== currentCount(person, index),
+    )
+    .map(({ person, value }) => ({ personId: person.id, parts: Number(value) }));
+  const projectedTotal = countDraft.reduce(
+    (sum, { person, index, value }) => sum + (canEdit(person) ? Number(value) || 0 : currentCount(person, index)),
+    0,
+  );
+  const overOriginal = knownParts != null && projectedTotal > knownParts;
+  return { countDraft, invalid, changes, projectedTotal, overOriginal };
+}
+
 // Both receipts use the same presentation and draft interaction. Neither the
 // guest transport nor the group settlement logic belongs to this component.
 export function ReceiptItemAllocations({
@@ -128,26 +166,14 @@ export function ReceiptItemAllocations({
     setDrafts({});
   }
 
-  const countDraft = people.map((person, index) => ({
-    person,
-    index,
-    value: open ? (drafts[person.id] ?? String(currentCount(person, index))) : String(currentCount(person, index)),
-  }));
-  const invalid = countDraft.some(
-    ({ person, value }) =>
-      canEdit(person) && (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > 10000),
-  );
-  const changes = countDraft
-    .filter(
-      ({ person, index, value }) =>
-        open && Object.hasOwn(drafts, person.id) && canEdit(person) && Number(value) !== currentCount(person, index),
-    )
-    .map(({ person, value }) => ({ personId: person.id, parts: Number(value) }));
-  const projectedTotal = countDraft.reduce(
-    (sum, { person, index, value }) => sum + (canEdit(person) ? Number(value) || 0 : currentCount(person, index)),
-    0,
-  );
-  const overOriginal = knownParts != null && projectedTotal > knownParts;
+  const { countDraft, invalid, changes, projectedTotal, overOriginal } = evaluateReceiptPartsDraft({
+    people,
+    drafts,
+    open,
+    currentCount,
+    canEdit,
+    knownParts,
+  });
   const save = (next: PartsChange[]) => {
     if (blocked || next.length === 0) return;
     onSave(next);

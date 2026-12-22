@@ -831,13 +831,30 @@ test('manual group bill starts without upload and keeps its positions', async ({
   await expect(item(page, 'Пицца')).toHaveCount(1);
   const pizza = item(page, 'Пицца');
   const toggles = pizza.locator('[data-testid^="member-toggle-"]');
+  const participantCount = await toggles.count();
+  expect(participantCount).toBeGreaterThanOrEqual(2);
+  const first = await toggles.nth(0).getAttribute('data-testid');
+  const second = await toggles.nth(1).getAttribute('data-testid');
+  expect(first).toBeTruthy();
+  expect(second).toBeTruthy();
+  const allocated = new Map([
+    [first!.slice('member-toggle-'.length), '3'],
+    [second!.slice('member-toggle-'.length), '5'],
+  ]);
+  const participantIds = await toggles.evaluateAll((elements) =>
+    elements.map((element) => element.getAttribute('data-testid')!.slice('member-toggle-'.length)),
+  );
+  expect(new Set(participantIds).size).toBe(participantCount);
   await toggles.nth(0).click();
   await toggles.nth(1).click();
   await openParts(pizza);
   const portions = pizza.locator('[data-testid^="item-parts-"]');
-  await expect(portions).toHaveCount(2);
-  await portions.nth(0).fill('3');
-  await portions.nth(1).fill('5');
+  await expect(portions).toHaveCount(participantCount);
+  for (const id of participantIds) {
+    const field = portions.and(pizza.locator('[data-testid$="-' + id + '"]'));
+    await expect(field).toHaveValue(allocated.has(id) ? '1' : '0');
+    if (allocated.has(id)) await field.fill(allocated.get(id)!);
+  }
   await saveParts(pizza);
   await page.getByTestId('save-for-later-btn').scrollIntoViewIfNeeded();
   await page.getByTestId('save-for-later-btn').click();
@@ -846,9 +863,11 @@ test('manual group bill starts without upload and keeps its positions', async ({
   await expect(item(page, 'Пицца')).toHaveCount(1);
   await openParts(item(page, 'Пицца'));
   const restored = item(page, 'Пицца').locator('[data-testid^="item-parts-"]');
-  await expect(restored).toHaveCount(2);
-  await expect(restored.nth(0)).toHaveValue('3');
-  await expect(restored.nth(1)).toHaveValue('5');
+  await expect(restored).toHaveCount(participantCount);
+  for (const id of participantIds) {
+    const field = restored.and(pizza.locator('[data-testid$="-' + id + '"]'));
+    await expect(field).toHaveValue(allocated.get(id) ?? '0');
+  }
   expect(uploads).toEqual([]);
 });
 
