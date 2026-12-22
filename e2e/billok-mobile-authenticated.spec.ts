@@ -3942,6 +3942,12 @@ test('permanent group guest link supports private receipt participation and revo
     const parts = page.getByLabel('Ваши части');
     await expect(parts).toHaveValue('0');
     await expect.poll(() => new URL(page.url()).hash).toBe('');
+    // Reopening a valid link in the same tab must revalidate it, even
+    // though its pathname has not changed. The secret is stripped again.
+    await page.goto('/split/group/' + linkId + '#' + secret);
+    await expect.poll(() => new URL(page.url()).hash).toBe('');
+    await expect(parts).toHaveValue('0');
+    await expect(page.getByText('Постороннее блюдо', { exact: true })).toHaveCount(0);
     await parts.fill('1');
     const save = page.getByRole('button', { name: 'Сохранить свои части' });
     for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
@@ -4032,6 +4038,7 @@ test('permanent group guest link supports private receipt participation and revo
     await expect(page.getByText('Общее блюдо', { exact: true })).toHaveCount(0);
     await page.goto('/split/group/' + linkId + '#' + secret);
     await expect(page.getByText('Персональная ссылка недоступна. Обратитесь к владельцу группы.')).toBeVisible();
+    await expect(page.getByText('Общее блюдо', { exact: true })).toHaveCount(0);
     const replacement = await mutate('groups.issueGuestLink', { groupId, userId });
     expect(replacement.linkId).not.toBe(linkId);
     await page.goto('/split/group/' + replacement.linkId + '#' + replacement.secret);

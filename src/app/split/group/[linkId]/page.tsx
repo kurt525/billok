@@ -58,9 +58,17 @@ export default function GroupGuestPage({ params }: { params: Promise<{ linkId: s
         }
       }
     }
+    // Reopening the personal URL on this same path changes only the
+    // fragment. Reinitialize the page rather than reuse a revoked session
+    // or allow an in-flight response from the previous session to win.
+    function reopen() {
+      if (window.location.hash.length > 1) window.location.reload();
+    }
+    window.addEventListener('hashchange', reopen);
     void enter();
     return () => {
       disposed = true;
+      window.removeEventListener('hashchange', reopen);
     };
   }, [linkId, slot]);
   const reload = useCallback(async () => {
