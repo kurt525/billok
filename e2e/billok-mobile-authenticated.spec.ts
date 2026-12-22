@@ -3910,7 +3910,8 @@ test('permanent group guest link supports private receipt participation and revo
       return (await response.json()).result.data.json;
     };
     const guest = await mutate('groups.addPlaceholder', { groupId, name: 'Гость группы' });
-    const userId = guest.user.id;
+    const userId = guest.id;
+    expect(typeof userId).toBe('string');
     const { receiptId } = await mutate('receipts.createManual', { groupId });
     const dish = await mutate('receipts.addItem', {
       receiptId,
@@ -3944,17 +3945,22 @@ test('permanent group guest link supports private receipt participation and revo
     await parts.fill('1');
     const save = page.getByRole('button', { name: 'Сохранить свои части' });
     for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
-      await page.setViewportSize({ width, height: 780 });
+      await page.setViewportSize({ width, height: 300 });
       await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
       await checkPhoneLayout(page, width);
       await auditMobileTarget(save, width, 'Гость сохраняет части');
     }
+    await page.setViewportSize({ width: 720, height: 780 });
     await save.click();
+    await expect
+      .poll(async () => {
+        const stored = await trpcResult(await trpcQuery(group.owner, 'receipts.getReceiptItems', { receiptId }));
+        return stored.items;
+      })
+      .toEqual([
+        expect.objectContaining({ id: dish.id, assignments: [expect.objectContaining({ userId, shareOfItem: 1 })] }),
+      ]);
     await expect(save).toBeDisabled();
-    const stored = await trpcResult(await trpcQuery(group.owner, 'receipts.getReceiptItems', { receiptId }));
-    expect(stored.items).toEqual([
-      expect.objectContaining({ id: dish.id, assignments: [expect.objectContaining({ userId, shareOfItem: 1 })] }),
-    ]);
     await page.reload();
     await expect(page.getByLabel('Ваши части')).toHaveValue('1');
     await mutate('receipts.setParticipants', {
@@ -3979,7 +3985,9 @@ test('permanent group guest link supports private receipt participation and revo
       shares: [{ userId, amount: 49500 }],
     });
     await page.getByRole('button', { name: 'Я оплатил' }).click();
-    await expect(page.getByText('Ожидается подтверждение получателем', { exact: true })).toBeVisible();
+    await expect(
+      page.getByTestId('guest-group-debt-row').getByText('Ожидается подтверждение получателем', { exact: true }),
+    ).toBeVisible();
     expect(await debts()).toEqual([{ from: userId, to: ownerId, amount: 49500 }]);
     const declarations = await trpcResult(await trpcQuery(group.owner, 'settlements.declarations', { groupId }));
     await mutate('settlements.confirm', {
@@ -4001,8 +4009,10 @@ test('permanent group guest link supports private receipt participation and revo
     });
     expect(await debts()).toEqual([{ from: ownerId, to: userId, amount: 20000 }]);
     await mutate('settlements.declare', { groupId, toId: userId, id: crypto.randomUUID() });
-    await expect(page.getByText('Участник сообщил о переводе', { exact: true })).toBeVisible();
-    await page.getByRole('button', { name: 'Подтвердить поступление' }).first().click();
+    await expect(
+      page.getByTestId('guest-group-debt-row').getByText('Участник сообщил о переводе', { exact: true }),
+    ).toBeVisible();
+    await page.getByTestId('guest-group-debt-row').getByRole('button', { name: 'Подтвердить поступление' }).click();
     await page.getByLabel('Фактически полученная сумма (₽)').fill('200');
     await page.getByRole('button', { name: 'Сохранить поступление' }).click();
     await expect(page.getByText('У вас нет задолженностей и ожидаемых поступлений.')).toBeVisible();

@@ -11,8 +11,14 @@ const mockDb = {
   group: { findUnique: vi.fn() },
   groupMember: { findUnique: vi.fn(), findMany: vi.fn(), count: vi.fn() },
   expense: { findMany: vi.fn() },
-  settlement: { findUnique: vi.fn(), findMany: vi.fn(), create: vi.fn(), deleteMany: vi.fn() },
-  groupPaymentDeclaration: { findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
+  settlement: { findUnique: vi.fn(), findMany: vi.fn(), create: vi.fn(), update: vi.fn(), deleteMany: vi.fn() },
+  groupPaymentDeclaration: {
+    findMany: vi.fn(),
+    findFirst: vi.fn(),
+    findUnique: vi.fn(),
+    create: vi.fn(),
+    update: vi.fn(),
+  },
   activityLog: { create: vi.fn() },
   $transaction: vi.fn(),
   $queryRaw: vi.fn(),
@@ -22,9 +28,14 @@ vi.mock('@/server/lib/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
-async function caller(userId: string) {
+async function caller(userId: string, impersonating = false) {
   const { settlementsRouter } = await import('./settlements');
-  const ctx = { session: { user: { id: userId } }, db: mockDb, headers: new Headers(), impersonating: null };
+  const ctx = {
+    session: { user: { id: userId } },
+    db: mockDb,
+    headers: new Headers(),
+    impersonating: impersonating ? { adminId: 'owner' } : null,
+  };
   return settlementsRouter.createCaller(ctx as unknown as Parameters<typeof settlementsRouter.createCaller>[0]);
 }
 
@@ -247,5 +258,108 @@ describe('recipient confirmation route under group lock', () => {
     });
     expect(mockDb.settlement.create).not.toHaveBeenCalled();
     expect(mockDb.groupPaymentDeclaration.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('TASK-BILLOK-027: scoped account payment routes', () => {
+  const id = '00000000-0000-4000-8000-000000000001';
+  const base = { groupId: 'g1', id };
+  beforeEach(() => {
+    asRole('MEMBER', 'bob');
+    mockDb.groupMember.findMany.mockResolvedValue([
+      { userId: 'alice', removedAt: null },
+      { userId: 'bob', removedAt: null },
+    ]);
+    mockDb.expense.findMany.mockResolvedValue([
+      { paidById: 'alice', amount: 505, shares: [{ userId: 'bob', amount: 505 }] },
+    ]);
+    mockDb.settlement.findMany.mockResolvedValue([]);
+    mockDb.groupPaymentDeclaration.create.mockResolvedValue({ ...base, fromId: 'bob', toId: 'alice' });
+  });
+  test('declaration is scoped to the signed in sender, and history query does not expose other pairs', async () => {
+    const api = await caller('bob');
+    await api.declare({ ...base, toId: 'alice' });
+    expect(mockDb.groupPaymentDeclaration.create).toHaveBeenCalledWith({
+      data: { ...base, fromId: 'bob', toId: 'alice' },
+    });
+    mockDb.groupPaymentDeclaration.findMany.mockResolvedValue([]);
+    await expect(api.declarations({ groupId: 'g1' })).resolves.toEqual([]);
+    expect(mockDb.groupPaymentDeclaration.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { groupId: 'g1', OR: [{ fromId: 'bob' }, { toId: 'bob' }] } }),
+    );
+    expect(mockDb.settlement.create).not.toHaveBeenCalled();
+  });
+  test('contact is visible to current debtor only', async () => {
+    mockDb.user.findUnique
+      .mockResolvedValueOnce({ suspendedAt: null })
+      .mockResolvedValueOnce({ name: 'Алиса', sbpPhone: '79991234567', sbpBankId: 'bank' });
+    await expect((await caller('bob')).recipientContact({ groupId: 'g1', toId: 'alice' })).resolves.toEqual({
+      name: 'Алиса',
+      phone: '79991234567',
+      bankId: 'bank',
+      amount: 505,
+    });
+    await expect((await caller('alice')).recipientContact({ groupId: 'g1', toId: 'bob' })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+  });
+  test('confirmation resolves the supplied declaration; correction only by recipient', async () => {
+    const declarationId = '00000000-0000-4000-8000-000000000002';
+    mockDb.settlement.findUnique.mockResolvedValue(null);
+    mockDb.groupPaymentDeclaration.findUnique.mockResolvedValue({
+      id: declarationId,
+      groupId: 'g1',
+      fromId: 'bob',
+      toId: 'alice',
+      settlementId: null,
+    });
+    mockDb.settlement.create.mockResolvedValue({ ...payment, id, recipientConfirmed: true, confirmationRevision: 0 });
+    await (await caller('alice')).confirm({ ...base, fromId: 'bob', amount: 505, declarationId });
+    expect(mockDb.groupPaymentDeclaration.update).toHaveBeenCalledWith({
+      where: { id: declarationId },
+      data: { settlementId: id },
+    });
+    mockDb.settlement.findUnique.mockResolvedValue({ ...payment, recipientConfirmed: true, confirmationRevision: 0 });
+    mockDb.settlement.update.mockResolvedValue({ ...payment, amount: 0, confirmationRevision: 1 });
+    const correction = {
+      groupId: 'g1',
+      settlementId: 's1',
+      expectedRevision: 0,
+      amount: 0,
+      reason: 'Ошибочный перевод',
+    };
+    await expect((await caller('bob')).correct(correction)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await (await caller('alice')).correct(correction);
+    expect(mockDb.settlement.update).toHaveBeenCalledWith({
+      where: { id: 's1' },
+      data: { amount: 0, confirmationRevision: { increment: 1 } },
+    });
+  });
+  test('impersonation never grants financial actions or private contact', async () => {
+    mockDb.user.findUnique.mockResolvedValue({ suspendedAt: null, email: 'bob@qa.billok.ru' });
+    const api = await caller('bob', true);
+    for (const action of [
+      () => api.declare({ ...base, toId: 'alice' }),
+      () => api.confirm({ ...base, fromId: 'alice', amount: 505 }),
+      () => api.correct({ groupId: 'g1', settlementId: 's1', expectedRevision: 0, amount: 0, reason: 'Ошибка' }),
+      () => api.recipientContact({ groupId: 'g1', toId: 'alice' }),
+      () => api.declarations({ groupId: 'g1' }),
+    ])
+      await expect(action()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(mockDb.settlement.create).not.toHaveBeenCalled();
+    expect(mockDb.groupPaymentDeclaration.create).not.toHaveBeenCalled();
+    expect(mockDb.settlement.update).not.toHaveBeenCalled();
+  });
+  test('internal historical transfer is retained even if not marked recipient-confirmed', async () => {
+    mockDb.settlement.findUnique.mockResolvedValue({
+      ...payment,
+      fromId: 'bob',
+      toId: 'bob',
+      recipientConfirmed: false,
+    });
+    await expect((await caller('bob')).delete({ groupId: 'g1', settlementId: 's1' })).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(mockDb.settlement.deleteMany).not.toHaveBeenCalled();
   });
 });

@@ -144,7 +144,11 @@ export default function GroupGuestPage({ params }: { params: Promise<{ linkId: s
             const recipientPhone = details?.phone ? formatSbpPhoneForDisplay(details.phone) : null;
             const recipientDigits = details?.phone ? sbpPhoneForBankInput(details.phone) : null;
             return (
-              <div key={d.from + ':' + d.to} className="space-y-2 rounded-md border p-3 min-w-0">
+              <div
+                key={d.from + ':' + d.to}
+                data-testid="guest-group-debt-row"
+                className="space-y-2 rounded-md border p-3 min-w-0"
+              >
                 <p>
                   {outgoing ? 'Вы должны: ' : 'Вам должны перевести: '}
                   {d.name}

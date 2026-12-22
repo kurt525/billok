@@ -950,7 +950,8 @@ export const receiptsRouter = createTRPCRouter({
         if (receiptGroupsRevision(data.paymentGroups ?? []) !== input.expectedGroupRevision)
           throw new AppError('CONFLICT', 'receiptFinalizationChanged');
         const ids = new Set<string>(receipt.group.members.map((m: { userId: string }) => m.userId));
-        if (!ids.has(input.paidById)) throw new AppError('BAD_REQUEST', 'userNotGroupMember');
+        if (!ids.has(input.paidById))
+          throw new AppError('BAD_REQUEST', 'userNotGroupMember', { userId: input.paidById });
         try {
           consolidateGroupReceiptShares(new Map(), input.groups, input.paidById, ids);
         } catch {

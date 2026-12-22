@@ -886,6 +886,71 @@ describe('removing a placeholder', () => {
   });
 
   // Balance changes take the group's row lock too, so this one is final
+  test('refuses removal while a payment notification involving the guest is pending', async () => {
+    setUp();
+    mockDb.groupPaymentDeclaration.count.mockResolvedValue(1);
+    await expect((await caller()).removeMember({ groupId: 'g1', userId: 'p1' })).rejects.toMatchObject({
+      code: 'PRECONDITION_FAILED',
+    });
+    expectNothingChanged();
+    expect(mockDb.groupGuestLink.deleteMany).not.toHaveBeenCalled();
+  });
+  test('removing a guest before the first claim prunes selected receipt participants and revokes their link', async () => {
+    setUp();
+    mockDb.receipt.findMany.mockResolvedValue([
+      {
+        id: 'r1',
+        extractedData: { currency: 'RUB', tax: 0, tip: 0, participantIds: ['p1', 'owner'] },
+        expense: null,
+        items: [],
+      },
+    ]);
+    await (await caller()).removeMember({ groupId: 'g1', userId: 'p1' });
+    expect(mockDb.receipt.update).toHaveBeenCalledWith({
+      where: { id: 'r1' },
+      data: { extractedData: expect.objectContaining({ participantIds: ['owner'] }) },
+    });
+    expect(mockDb.groupGuestLink.deleteMany).toHaveBeenCalledWith({ where: { membershipId: 'gm-p1' } });
+  });
+  test('guest in a finalized payment group is history even without an expense share', async () => {
+    setUp();
+    mockDb.receipt.findMany.mockResolvedValue([
+      {
+        id: 'r1',
+        extractedData: {
+          currency: 'RUB',
+          tax: 0,
+          tip: 0,
+          paymentGroups: [{ representativeId: 'owner', memberIds: ['p1', 'owner'] }],
+        },
+        expense: { id: 'e1' },
+        items: [],
+      },
+    ]);
+    await (await caller()).removeMember({ groupId: 'g1', userId: 'p1' });
+    expect(mockDb.groupMember.updateMany).toHaveBeenCalled();
+    expect(mockDb.user.delete).not.toHaveBeenCalled();
+  });
+  test('guest in a draft payment group must be explicitly released before removal', async () => {
+    setUp();
+    mockDb.receipt.findMany.mockResolvedValue([
+      {
+        id: 'r1',
+        extractedData: {
+          currency: 'RUB',
+          tax: 0,
+          tip: 0,
+          paymentGroups: [{ representativeId: 'owner', memberIds: ['p1', 'owner'] }],
+        },
+        expense: null,
+        items: [],
+      },
+    ]);
+    await expect((await caller()).removeMember({ groupId: 'g1', userId: 'p1' })).rejects.toMatchObject({
+      code: 'PRECONDITION_FAILED',
+    });
+    expectNothingChanged();
+  });
   test('reads the balance under the group member lock', async () => {
     setUp({ shares: 1 });
     const api = await caller();
@@ -1638,6 +1703,31 @@ describe('merging a placeholder into a member', () => {
     });
   });
 
+  test('merges selected guest identity on a draft even before the guest claims a dish', async () => {
+    mockDb.receipt.findMany.mockResolvedValue([
+      {
+        id: 'unrelated',
+        uploadedById: 'owner',
+        paidById: 'owner',
+        extractedData: { currency: 'RUB', tax: 0, tip: 0 },
+        items: [],
+        expense: null,
+      },
+      {
+        id: 'selected',
+        uploadedById: 'owner',
+        paidById: 'owner',
+        extractedData: { currency: 'RUB', tax: 0, tip: 0, participantIds: ['p1', 'bob'] },
+        items: [],
+        expense: null,
+      },
+    ]);
+    await (await caller()).mergePlaceholder({ groupId: 'g1', placeholderUserId: 'p1', realUserId: 'bob' });
+    expect(mockDb.receipt.update).toHaveBeenCalledExactlyOnceWith({
+      where: { id: 'selected' },
+      data: { extractedData: expect.objectContaining({ participantIds: ['bob'] }) },
+    });
+  });
   test('moves a pending payment when no pair conflict exists', async () => {
     mockDb.groupPaymentDeclaration.findMany.mockResolvedValue([{ fromId: 'p1', toId: 'alice' }]);
     const api = await caller();
@@ -1739,6 +1829,12 @@ describe('archiving a group', () => {
   // group's row lock, which waits for every balance change in flight (each holds
   // the row FOR SHARE) and holds off new ones, so the balances read after it are
   // final, and a refusal throws inside the transaction, undoing the archive.
+  test('zero balance alone does not permit archiving an unconfirmed payment declaration', async () => {
+    mockDb.settlement.findMany.mockResolvedValue([{ fromId: 'bob', toId: 'owner', amount: 500 }]);
+    mockDb.groupPaymentDeclaration.count.mockResolvedValue(1);
+    await expect((await caller()).archive({ groupId: 'g1' })).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
+    expect(mockDb.activityLog.create).not.toHaveBeenCalled();
+  });
   test('archives before reading the balances, all in one transaction', async () => {
     const api = await caller();
     await expect(api.archive({ groupId: 'g1' })).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
