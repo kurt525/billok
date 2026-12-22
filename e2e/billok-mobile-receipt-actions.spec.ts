@@ -661,7 +661,16 @@ test('two registered group members independently save voluntary RUB tips on a mo
     await page.getByRole('alertdialog').getByRole('button', { name: 'Сохранить изменения' }).click();
     await expect(page).toHaveURL(new RegExp('/expenses/' + finalized.id + '$'), { timeout: 20_000 });
     await expect(page.getByTestId('group-finalized-grand-total')).toContainText('17,01');
-    await expect(page.getByText('Дозаказ — кофе', { exact: true })).toBeVisible();
+    // The added dish belongs to Bob, so it must appear both in his personal
+    // share and in the complete receipt, exactly once within each section.
+    const personalReceipt = page.getByTestId('group-personal-receipt');
+    const fullReceipt = page.getByTestId('group-finalized-receipt-items');
+    await expect(personalReceipt.getByText('Дозаказ — кофе', { exact: true })).toBeVisible();
+    const coffee = fullReceipt.getByTestId('group-finalized-receipt-item').filter({
+      has: page.getByText('Дозаказ — кофе', { exact: true }),
+    });
+    await expect(coffee).toHaveCount(1);
+    await expect(coffee.getByTestId('group-finalized-item-total')).toContainText('3,50');
     const afterRevision = await trpcResult(
       await browserAccountQuery(page, 'receipts.getReceiptItems', { receiptId: newReceiptId }),
     );
