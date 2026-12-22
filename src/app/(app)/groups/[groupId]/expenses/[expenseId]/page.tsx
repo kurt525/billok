@@ -195,24 +195,67 @@ export default function ExpenseDetailPage({ params }: { params: Promise<{ groupI
                 {receiptItems.data.items.map((item) => (
                   <div
                     key={item.id}
-                    className="flex min-w-0 flex-wrap items-start justify-between gap-x-3 gap-y-1"
+                    className="min-w-0 space-y-2 border-b pb-3 last:border-b-0 last:pb-0"
                     data-testid="group-finalized-receipt-item"
                   >
-                    <div className="min-w-0 flex-1 basis-24">
-                      <p
-                        className="min-w-0 font-medium [overflow-wrap:anywhere]"
-                        data-testid="group-finalized-item-name"
+                    <div className="flex min-w-0 flex-wrap items-start justify-between gap-x-3 gap-y-1">
+                      <div className="min-w-0 flex-1 basis-24">
+                        <p
+                          className="min-w-0 font-medium [overflow-wrap:anywhere]"
+                          data-testid="group-finalized-item-name"
+                        >
+                          {item.name}
+                        </p>
+                        <p className="text-muted-foreground">{item.quantity} ×</p>
+                      </div>
+                      <span
+                        className="ml-auto min-w-0 max-w-full text-right font-medium tabular-nums [overflow-wrap:anywhere]"
+                        data-testid="group-finalized-item-total"
                       >
-                        {item.name}
-                      </p>
-                      <p className="text-muted-foreground">{item.quantity} ×</p>
+                        {formatCents(item.totalPrice, e.currency, locale)}
+                      </span>
                     </div>
-                    <span
-                      className="ml-auto min-w-0 max-w-full text-right font-medium tabular-nums [overflow-wrap:anywhere]"
-                      data-testid="group-finalized-item-total"
-                    >
-                      {formatCents(item.totalPrice, e.currency, locale)}
-                    </span>
+                    {item.assignments.length === 0 ? (
+                      <p className="text-muted-foreground">{t('detail.itemUnassigned')}</p>
+                    ) : (
+                      <div className="min-w-0 space-y-1.5 pl-2" data-testid="group-finalized-item-allocations">
+                        {[...item.assignments]
+                          .sort((a, b) => personName(a.userId).localeCompare(personName(b.userId), 'ru'))
+                          .map((assignment) => {
+                            const name = personName(assignment.userId);
+                            const share = manualSummary?.itemShares.get(item.id)?.get(assignment.userId);
+                            return (
+                              <div
+                                key={assignment.userId}
+                                className="flex min-w-0 flex-wrap items-start justify-between gap-x-2 gap-y-1"
+                                data-testid="group-finalized-item-allocation"
+                              >
+                                <span className="min-w-0 flex-1 basis-24 [overflow-wrap:anywhere]">
+                                  <span data-testid="group-finalized-allocation-name">{name}</span>
+                                  <sup
+                                    className="relative -top-1 ml-1 inline-flex min-h-5 min-w-5 items-center justify-center rounded-md border border-slate-500 px-1 text-[12px] font-bold leading-none dark:border-slate-300"
+                                    aria-label={t('detail.personalParts', {
+                                      mine: assignment.shareOfItem,
+                                      total: item.assignments.reduce((sum, a) => sum + a.shareOfItem, 0),
+                                    })}
+                                    data-testid="group-finalized-allocation-parts"
+                                  >
+                                    {assignment.shareOfItem}
+                                  </sup>
+                                </span>
+                                <span
+                                  className="ml-auto min-w-0 max-w-full text-right tabular-nums [overflow-wrap:anywhere]"
+                                  data-testid="group-finalized-allocation-amount"
+                                >
+                                  {share === undefined
+                                    ? t('detail.itemShareUnavailable')
+                                    : formatCents(share, e.currency, locale)}
+                                </span>
+                              </div>
+                            );
+                          })}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>

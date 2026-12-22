@@ -70,6 +70,8 @@
     "backToGroup": "К группе",
     "personalReceipt": "Мой чек",
     "personalParts": "Части: {mine} из {total}",
+    "itemUnassigned": "Нет назначенных участников",
+    "itemShareUnavailable": "Сумма доли недоступна",
     "personalFood": "Мои блюда",
     "personalTip": "Мои чаевые",
     "personalTotal": "Моя доля",

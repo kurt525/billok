@@ -595,16 +595,26 @@ test('two registered group members independently save voluntary RUB tips on a mo
     await expect(page.getByTestId('group-finalized-receipt-item')).toHaveCount(1);
     await expect(page.getByTestId('group-finalized-item-name')).toHaveText(longItemName);
     await expect(page.getByTestId('group-finalized-item-total')).toContainText('10,01');
+    const allocations = page.getByTestId('group-finalized-item-allocation');
+    await expect(allocations).toHaveCount(2);
+    for (const name of ['Alice', 'Bob']) {
+      const row = allocations.filter({ has: page.getByText(name, { exact: false }) });
+      await expect(row.getByTestId('group-finalized-allocation-parts')).toHaveText('1');
+      await expect(row.getByTestId('group-finalized-allocation-amount')).toContainText('5,00');
+    }
     await expect(page.getByTestId('expense-detail-payer')).toContainText('Bob');
     await noDocumentOverflow(page);
 
-    for (const width of [320, 360, 430, 480, 600, 720]) {
+    for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
       await page.setViewportSize({ width, height: 380 });
       await page.goto('/groups/' + groupId + '/expenses/' + finalized.id, { waitUntil: 'networkidle' });
       await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
       await expect(page.getByRole('heading', { name: longReceiptTitle })).toBeVisible();
       const dish = page.getByTestId('group-finalized-item-name');
       await expect(dish).toHaveText(longItemName);
+      await expect(allocations).toHaveCount(2);
+      await expect(allocations.nth(0).getByTestId('group-finalized-allocation-amount')).toContainText('5,00');
+      await expect(allocations.nth(1).getByTestId('group-finalized-allocation-amount')).toContainText('5,00');
       const itemSize = await dish.evaluate((element) => ({ client: element.clientWidth, scroll: element.scrollWidth }));
       expect(itemSize.scroll, 'Completed receipt item at ' + width + 'px').toBeLessThanOrEqual(itemSize.client + 1);
       await expect(page.getByTestId('group-finalized-grand-total')).toContainText('11,51');
@@ -671,6 +681,15 @@ test('two registered group members independently save voluntary RUB tips on a mo
     });
     await expect(coffee).toHaveCount(1);
     await expect(coffee.getByTestId('group-finalized-item-total')).toContainText('3,50');
+    await expect(coffee.getByTestId('group-finalized-item-allocation')).toHaveCount(1);
+    await expect(coffee.getByTestId('group-finalized-allocation-name')).toContainText('Bob');
+    await expect(coffee.getByTestId('group-finalized-allocation-parts')).toHaveText('1');
+    await expect(coffee.getByTestId('group-finalized-allocation-amount')).toContainText('3,50');
+    const revisedDish = fullReceipt.getByTestId('group-finalized-receipt-item').filter({
+      has: page.getByText(longItemName, { exact: true }),
+    });
+    await expect(revisedDish.getByTestId('group-finalized-item-allocation')).toHaveCount(2);
+    await expect(revisedDish.getByTestId('group-finalized-item-total')).toContainText('12,01');
     const afterRevision = await trpcResult(
       await browserAccountQuery(page, 'receipts.getReceiptItems', { receiptId: newReceiptId }),
     );
