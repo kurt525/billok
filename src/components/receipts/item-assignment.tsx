@@ -25,7 +25,7 @@ import { Separator } from '@/components/ui/separator';
 import { guestVisualColorStyle } from '@/lib/guest-visual-color';
 import { receiptParticipantChipClass, ReceiptPartsBadge } from './participant-chip';
 import { chipLabels } from '@/lib/avatar';
-import { Check, Users, Pencil, Trash2, Plus, Scissors, Bookmark, Crown, Banknote } from 'lucide-react';
+import { Check, Users, Pencil, Trash2, Plus, Scissors, Bookmark, Crown, Banknote, ListChecks } from 'lucide-react';
 import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { localizedTrpcError } from '@/lib/localized-trpc-error';
@@ -50,6 +50,7 @@ export function ItemAssignment({
   const locale = useLocale();
   const t = useTranslations('expenses.receipt');
   const tc = useTranslations('common');
+  const tp = useTranslations('split.claim');
   const receiptData = trpc.receipts.getReceiptItems.useQuery(
     { receiptId },
     {
@@ -86,6 +87,7 @@ export function ItemAssignment({
   // This field is tied to the authenticated member, never the selected payer.
   const [personalTipDraft, setPersonalTipDraft] = useState<string | null>(null);
   const [editingItem, setEditingItem] = useState<string | null>(null);
+  const [openPartsEditors, setOpenPartsEditors] = useState<Set<string>>(() => new Set());
   const [editValues, setEditValues] = useState<{ name: string; quantity: string; totalPrice: string }>({
     name: '',
     quantity: '',
@@ -309,26 +311,38 @@ export function ItemAssignment({
   // duplicated from split/page.tsx. This component uses Record<string, Set<string>>
   // (id-based) while split/page uses Record<number, Set<number>> (index-based).
   // The different key types make a shared abstraction more complex than the duplication.
-  function toggleAssignment(itemId: string, userId: string) {
+  function setItemPart(itemId: string, userId: string, parts: number) {
     if (isParticipant) {
-      if (userId === currentUserId) changeOwnPart(itemId, !assignments[itemId]?.has(userId), 1);
+      if (userId === currentUserId) changeOwnPart(itemId, parts !== 0, parts);
       return;
     }
+    if (!isManualCreator && userId !== currentUserId) return;
     setClaimsDirty(true);
     setApprovedPartsSnapshot(null);
     setPartsByItem((prev) => ({
       ...prev,
-      [itemId]: { ...prev[itemId], [userId]: 1 },
+      [itemId]: { ...prev[itemId], [userId]: parts },
     }));
     setAssignments((prev) => {
-      const next = { ...prev };
-      const current = new Set(next[itemId] ?? []);
-      if (current.has(userId)) {
-        current.delete(userId);
-      } else {
-        current.add(userId);
-      }
-      next[itemId] = current;
+      const current = new Set(prev[itemId] ?? []);
+      if (parts === 0) current.delete(userId);
+      else current.add(userId);
+      return { ...prev, [itemId]: current };
+    });
+  }
+
+  function toggleAssignment(itemId: string, userId: string) {
+    const current = assignments[itemId]?.has(userId) ? (partsByItem[itemId]?.[userId] ?? 1) : 0;
+    // Like a standalone receipt, multiple parts are edited explicitly, not erased by a tap.
+    if (current > 1) return;
+    setItemPart(itemId, userId, current === 0 ? 1 : 0);
+  }
+
+  function togglePartsEditor(itemId: string) {
+    setOpenPartsEditors((previous) => {
+      const next = new Set(previous);
+      if (next.has(itemId)) next.delete(itemId);
+      else next.add(itemId);
       return next;
     });
   }
@@ -875,6 +889,7 @@ export function ItemAssignment({
         <Label>{t('assignItems', { assigned: assignedItemCount, total: items.length })}</Label>
         {items.map((item) => {
           const assigned = assignments[item.id] ?? new Set();
+          const partsOpen = openPartsEditors.has(item.id);
           const isEditing = editingItem === item.id;
           const consumedParts = [...assigned].map((userId) => partsByItem[item.id]?.[userId] ?? 1);
           const validConsumedParts = consumedParts.every(
@@ -994,6 +1009,19 @@ export function ItemAssignment({
                           )}
                         </>
                       )}
+                      {receipt?.isManual && (isManualCreator || isParticipant) && (
+                        <button
+                          type="button"
+                          className="flex size-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground"
+                          aria-label={tp('partsForPeople')}
+                          aria-expanded={partsOpen}
+                          aria-controls={`group-parts-editor-${item.id}`}
+                          data-testid={`group-parts-open-${item.id}`}
+                          onClick={() => togglePartsEditor(item.id)}
+                        >
+                          <ListChecks className="size-4" aria-hidden="true" />
+                        </button>
+                      )}
                     </div>
                     <span className="font-semibold">
                       {formatCents(item.totalPrice, safeExtracted.currency, locale)}
@@ -1050,6 +1078,7 @@ export function ItemAssignment({
                 <div className="flex flex-wrap gap-1.5">
                   {members.map((m) => {
                     const isAssigned = assigned.has(m.id);
+                    const parts = isAssigned ? (partsByItem[item.id]?.[m.id] ?? 1) : 0;
                     const share = perPersonAllocation.itemShares?.get(item.id)?.get(m.id);
                     return (
                       <div
@@ -1060,7 +1089,7 @@ export function ItemAssignment({
                         <button
                           type="button"
                           onClick={() => toggleAssignment(item.id, m.id)}
-                          disabled={!isManualCreator && m.id !== currentUserId}
+                          disabled={(!isManualCreator && m.id !== currentUserId) || parts > 1}
                           aria-pressed={isAssigned}
                           data-testid={`member-toggle-${m.id}`}
                           style={guestVisualColorStyle({ id: m.id })}
@@ -1081,10 +1110,7 @@ export function ItemAssignment({
                           )}
                           {isAssigned && (
                             <>
-                              <ReceiptPartsBadge
-                                parts={partsByItem[item.id]?.[m.id] ?? 1}
-                                testId="group-draft-allocation-parts"
-                              />
+                              <ReceiptPartsBadge parts={parts} testId="group-draft-allocation-parts" />
                               <Check
                                 className="size-4 shrink-0"
                                 aria-hidden="true"
@@ -1105,144 +1131,128 @@ export function ItemAssignment({
                     );
                   })}
                 </div>
-                {canSetTotalParts && (
+                {receipt?.isManual && (partsOpen || savedTotalParts !== null || !validConsumedParts) && (
                   <div
-                    className="mt-3 min-w-0 space-y-2 rounded-lg border p-3"
-                    data-testid={'item-total-parts-' + item.id}
-                  >
-                    <Label htmlFor={'total-parts-' + item.id} className="text-sm">
-                      {t('totalPartsLabel')}
-                    </Label>
-                    <p className="text-xs text-muted-foreground">{t('totalPartsHint')}</p>
-                    <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      <Input
-                        id={'total-parts-' + item.id}
-                        data-testid={'item-total-parts-input-' + item.id}
-                        type="number"
-                        inputMode="numeric"
-                        min={1}
-                        max={10000}
-                        step={1}
-                        value={enteredTotalParts}
-                        onChange={(event) =>
-                          setTotalPartsDrafts((drafts) => ({ ...drafts, [item.id]: event.target.value }))
-                        }
-                        disabled={setTotalParts.isPending}
-                        className="h-11 w-24 min-w-0 text-base"
-                        placeholder={t('totalPartsOptional')}
-                      />
-                      <Button
-                        type="button"
-                        size="sm"
-                        className="min-h-11 min-w-11"
-                        data-testid={'item-total-parts-save-' + item.id}
-                        disabled={setTotalParts.isPending || !totalPartsValid || parsedTotalParts === savedTotalParts}
-                        onClick={() => persistTotalParts(item.id, parsedTotalParts)}
-                      >
-                        {t('save')}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        className="min-h-11 min-w-11"
-                        data-testid={'item-total-parts-clear-' + item.id}
-                        disabled={setTotalParts.isPending || (savedTotalParts === null && enteredTotalParts === '')}
-                        onClick={() =>
-                          savedTotalParts === null
-                            ? setTotalPartsDrafts((drafts) => {
-                                const next = { ...drafts };
-                                delete next[item.id];
-                                return next;
-                              })
-                            : persistTotalParts(item.id, null)
-                        }
-                      >
-                        {t('totalPartsClear')}
-                      </Button>
-                    </div>
-                    <div data-testid={'item-total-parts-progress-' + item.id} className="space-y-1 text-xs">
-                      <p>
-                        {consumedCount === null
-                          ? t('totalPartsInvalidConsumed')
-                          : t('totalPartsCounted', { count: consumedCount })}
-                      </p>
-                      <p
-                        className={
-                          remainingParts !== null && remainingParts < 0 ? 'text-destructive' : 'text-muted-foreground'
-                        }
-                      >
-                        {remainingParts === null
-                          ? t('totalPartsUnknown')
-                          : remainingParts < 0
-                            ? t('totalPartsOverclaimed', { count: -remainingParts })
-                            : t('totalPartsRemaining', { count: remainingParts })}
-                      </p>
-                    </div>
-                  </div>
-                )}
-                {receipt?.isManual && !canSetTotalParts && (
-                  <div
-                    className="mt-2 space-y-1 text-xs text-muted-foreground"
-                    data-testid={'item-consumed-parts-progress-' + item.id}
+                    data-testid={
+                      (canSetTotalParts ? 'item-total-parts-progress-' : 'item-consumed-parts-progress-') + item.id
+                    }
+                    className="space-y-1 text-xs"
                   >
                     <p>
                       {consumedCount === null
                         ? t('totalPartsInvalidConsumed')
                         : t('totalPartsCounted', { count: consumedCount })}
                     </p>
-                    {savedTotalParts === null ? (
-                      <p>{t('totalPartsUnknown')}</p>
-                    ) : (
-                      <p className={remainingParts !== null && remainingParts < 0 ? 'text-destructive' : ''}>
-                        {remainingParts !== null && remainingParts < 0
+                    <p
+                      className={
+                        remainingParts !== null && remainingParts < 0 ? 'text-destructive' : 'text-muted-foreground'
+                      }
+                    >
+                      {remainingParts === null
+                        ? t('totalPartsUnknown')
+                        : remainingParts < 0
                           ? t('totalPartsOverclaimed', { count: -remainingParts })
-                          : t('totalPartsRemaining', { count: remainingParts ?? 0 })}
-                      </p>
-                    )}
+                          : t('totalPartsRemaining', { count: remainingParts })}
+                    </p>
                   </div>
                 )}
-                {receipt?.isManual && assigned.size > 0 && (
-                  <div className="mt-3 space-y-2" data-testid={'portions-for-' + item.id}>
-                    <p className="text-xs text-muted-foreground">{t('partsHint')}</p>
-                    <div className="grid grid-cols-2 gap-2">
-                      {members
-                        .filter((m) => assigned.has(m.id))
-                        .map((m) => (
-                          <div key={m.id} className="min-w-0 space-y-1">
-                            <Label htmlFor={'parts-' + item.id + '-' + m.id} className="text-xs">
-                              {t('partsFor', { name: m.name ?? t('unnamed') })}
-                            </Label>
-                            <Input
-                              id={'parts-' + item.id + '-' + m.id}
-                              data-testid={'item-parts-' + item.id + '-' + m.id}
-                              type="number"
-                              inputMode="numeric"
-                              min={1}
-                              max={10000}
-                              step={1}
-                              className="h-11 min-w-0"
-                              value={partsByItem[item.id]?.[m.id] ?? 1}
-                              disabled={!isManualCreator && m.id !== currentUserId}
-                              onChange={(e) => {
-                                if (isParticipant) {
-                                  changeOwnPart(item.id, true, e.target.value === '' ? 0 : Number(e.target.value));
-                                  return;
-                                }
-                                setClaimsDirty(true);
-                                setApprovedPartsSnapshot(null);
-                                setPartsByItem((prev) => ({
-                                  ...prev,
-                                  [item.id]: {
-                                    ...prev[item.id],
-                                    [m.id]: e.target.value === '' ? 0 : Number(e.target.value),
-                                  },
-                                }));
-                              }}
-                            />
-                          </div>
-                        ))}
+                {receipt?.isManual && partsOpen && (
+                  <div
+                    id={`group-parts-editor-${item.id}`}
+                    className="mt-3 min-w-0 space-y-3 rounded-lg border p-3"
+                    data-testid={`portions-for-${item.id}`}
+                  >
+                    <p className="text-sm font-semibold">{tp('partsForPeople')}</p>
+                    <div className="space-y-2">
+                      {members.map((m) => (
+                        <div key={m.id} className="flex min-w-0 items-center gap-2">
+                          <Label
+                            htmlFor={'parts-' + item.id + '-' + m.id}
+                            className="min-w-0 flex-1 text-sm [overflow-wrap:anywhere]"
+                          >
+                            {t('partsFor', { name: m.name ?? t('unnamed') })}
+                          </Label>
+                          <Input
+                            id={'parts-' + item.id + '-' + m.id}
+                            data-testid={'item-parts-' + item.id + '-' + m.id}
+                            type="number"
+                            inputMode="numeric"
+                            min={0}
+                            max={10000}
+                            step={1}
+                            className="h-11 w-24 min-w-0 shrink-0 text-base"
+                            value={assigned.has(m.id) ? (partsByItem[item.id]?.[m.id] ?? 1) : 0}
+                            disabled={!isManualCreator && m.id !== currentUserId}
+                            onChange={(e) => setItemPart(item.id, m.id, Number(e.target.value))}
+                          />
+                        </div>
+                      ))}
                     </div>
+                    {canSetTotalParts && (
+                      <div className="min-w-0 space-y-2 border-t pt-3" data-testid={'item-total-parts-' + item.id}>
+                        <Label htmlFor={'total-parts-' + item.id} className="text-sm">
+                          {t('totalPartsLabel')}
+                        </Label>
+                        <p className="text-xs text-muted-foreground">{t('totalPartsHint')}</p>
+                        <div className="flex min-w-0 flex-wrap items-center gap-2">
+                          <Input
+                            id={'total-parts-' + item.id}
+                            data-testid={'item-total-parts-input-' + item.id}
+                            type="number"
+                            inputMode="numeric"
+                            min={1}
+                            max={10000}
+                            step={1}
+                            value={enteredTotalParts}
+                            onChange={(event) =>
+                              setTotalPartsDrafts((drafts) => ({ ...drafts, [item.id]: event.target.value }))
+                            }
+                            disabled={setTotalParts.isPending}
+                            className="h-11 w-24 min-w-0 text-base"
+                            placeholder={t('totalPartsOptional')}
+                          />
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="min-h-11 min-w-11"
+                            data-testid={'item-total-parts-save-' + item.id}
+                            disabled={
+                              setTotalParts.isPending || !totalPartsValid || parsedTotalParts === savedTotalParts
+                            }
+                            onClick={() => persistTotalParts(item.id, parsedTotalParts)}
+                          >
+                            {t('save')}
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="min-h-11 min-w-11"
+                            data-testid={'item-total-parts-clear-' + item.id}
+                            disabled={setTotalParts.isPending || (savedTotalParts === null && enteredTotalParts === '')}
+                            onClick={() =>
+                              savedTotalParts === null
+                                ? setTotalPartsDrafts((drafts) => {
+                                    const next = { ...drafts };
+                                    delete next[item.id];
+                                    return next;
+                                  })
+                                : persistTotalParts(item.id, null)
+                            }
+                          >
+                            {t('totalPartsClear')}
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="min-h-11 w-full"
+                      onClick={() => togglePartsEditor(item.id)}
+                    >
+                      {tc('actions.close')}
+                    </Button>
                   </div>
                 )}
               </CardContent>
