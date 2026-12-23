@@ -5,6 +5,7 @@ import { verifyGroupGuestRequest, lockVerifiedGroupGuest } from '@/server/lib/ve
 import { groupGuestOverview } from '@/server/lib/group-guest-overview';
 import {
   declareGroupPayment,
+  revokeGroupPayment,
   confirmGroupPayment,
   correctGroupPayment,
   groupPaymentContact,
@@ -32,6 +33,7 @@ const schema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('tip'), receiptId: userId, tipCents: money }),
   z.strictObject({ action: z.literal('contact'), toId: userId }),
   z.strictObject({ action: z.literal('declare'), toId: userId, id }),
+  z.strictObject({ action: z.literal('revoke'), toId: userId, id }),
   z.strictObject({
     action: z.literal('confirm'),
     fromId: userId,
@@ -86,6 +88,9 @@ export async function POST(request: Request) {
           return groupPaymentContact(tx, { groupId, toId: input.toId }, actorId);
         case 'declare':
           await declareGroupPayment(tx, { groupId, fromId: actorId, toId: input.toId, id: input.id }, actorId);
+          break;
+        case 'revoke':
+          await revokeGroupPayment(tx, { groupId, fromId: actorId, toId: input.toId, id: input.id }, actorId);
           break;
         case 'confirm':
           await confirmGroupPayment(

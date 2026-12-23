@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Prisma } from '@/generated/prisma/client';
 import { AppError } from './app-error';
 import { loadGroupBalances, lockGroupMembers } from './group-balances';
@@ -38,6 +39,17 @@ export async function declareGroupPayment(tx: Tx, input: Pair & { id: string }, 
     if (!matches(existing, input)) throw new AppError('CONFLICT');
     return existing;
   }
+  // A delayed retry of a withdrawn declaration must never recreate it.
+  const withdrawn = await tx.activityLog.findFirst({
+    where: {
+      groupId: input.groupId,
+      entityId: input.id,
+      type: 'SETTLEMENT_DELETED',
+      metadata: { path: ['declarationRevoked'], equals: true },
+    },
+    select: { id: true },
+  });
+  if (withdrawn) throw new AppError('CONFLICT', 'groupPaymentDeclarationWithdrawn');
   if (members.some((m) => m.removedAt)) throw new AppError('BAD_REQUEST', 'settlementPartiesNotMembers');
   const pending = await tx.groupPaymentDeclaration.findFirst({
     where: { groupId: input.groupId, fromId: input.fromId, toId: input.toId, settlementId: null },
@@ -50,6 +62,41 @@ export async function declareGroupPayment(tx: Tx, input: Pair & { id: string }, 
   return tx.groupPaymentDeclaration.create({
     data: { id: input.id, groupId: input.groupId, fromId: input.fromId, toId: input.toId },
   });
+}
+
+/** Withdrawal is not a ledger operation. The audit entry also retires the
+ * request ID, so a delayed declare retry cannot resurrect the notification. */
+export async function revokeGroupPayment(tx: Tx, input: Pair & { id: string }, actorId: string) {
+  if (input.fromId !== actorId) throw new AppError('FORBIDDEN');
+  await lockPaymentPair(tx, input, actorId);
+  const declaration = await tx.groupPaymentDeclaration.findUnique({ where: { id: input.id } });
+  if (!declaration) {
+    const withdrawn = await tx.activityLog.findFirst({
+      where: {
+        groupId: input.groupId,
+        entityId: input.id,
+        userId: actorId,
+        type: 'SETTLEMENT_DELETED',
+        metadata: { path: ['declarationRevoked'], equals: true },
+      },
+      select: { id: true },
+    });
+    if (withdrawn) return { success: true };
+    throw new AppError('NOT_FOUND');
+  }
+  if (!matches(declaration, input)) throw new AppError('FORBIDDEN');
+  if (declaration.settlementId) throw new AppError('CONFLICT', 'paymentAlreadyVerified');
+  await tx.groupPaymentDeclaration.delete({ where: { id: declaration.id } });
+  await tx.activityLog.create({
+    data: {
+      groupId: input.groupId,
+      userId: actorId,
+      type: 'SETTLEMENT_DELETED',
+      entityId: declaration.id,
+      metadata: { declarationRevoked: true, fromId: input.fromId, toId: input.toId },
+    },
+  });
+  return { success: true };
 }
 
 export async function confirmGroupPayment(
@@ -144,10 +191,41 @@ export async function correctGroupPayment(
   )
     throw new AppError('BAD_REQUEST');
   if (current.amount === input.amount) return current;
+  // A cancelled record is history only; re-confirm via the current declaration
+  // (or a new actual receipt), never reactivate a zeroed historical transfer.
+  if (current.amount === 0) throw new AppError('CONFLICT', 'receiptFinalizationChanged');
   const updated = await tx.settlement.update({
     where: { id: current.id },
     data: { amount: input.amount, confirmationRevision: { increment: 1 } },
   });
+  let reopenedDeclarationId: string | null = null;
+  if (input.amount === 0) {
+    const original = await tx.groupPaymentDeclaration.findUnique({ where: { settlementId: current.id } });
+    if (original) {
+      // Preserve the original settled declaration and its history; a fresh key
+      // prevents delayed confirmation requests from confirming the reopened state.
+      // An existing newer pending declaration already represents the same pair.
+      const pending = await tx.groupPaymentDeclaration.findFirst({
+        where: { groupId: current.groupId, fromId: current.fromId, toId: current.toId, settlementId: null },
+      });
+      const reopened =
+        pending ??
+        (await tx.groupPaymentDeclaration.create({
+          data: {
+            id: randomUUID(),
+            groupId: current.groupId,
+            fromId: current.fromId,
+            toId: current.toId,
+            createdAt: original.createdAt,
+            originalFromId: original.originalFromId,
+            originalFromName: original.originalFromName,
+            originalToId: original.originalToId,
+            originalToName: original.originalToName,
+          },
+        }));
+      reopenedDeclarationId = reopened.id;
+    }
+  }
   await tx.activityLog.create({
     data: {
       groupId: input.groupId,
@@ -162,6 +240,7 @@ export async function correctGroupPayment(
         amount: input.amount,
         reason: input.reason.trim(),
         revision: updated.confirmationRevision,
+        ...(input.amount === 0 ? { confirmationRevoked: true, reopenedDeclarationId } : {}),
       },
     },
   });

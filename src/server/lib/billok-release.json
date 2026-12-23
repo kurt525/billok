@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "2.4.0",
-  "taskId": "TASK-BILLOK-027",
-  "taskTitle": "Унификация функциональности обычных чеков и чеков постоянных групп",
-  "pullRequest": 76
+  "version": "2.4.1",
+  "taskId": "TASK-BILLOK-028",
+  "taskTitle": "Исправление подтверждения и отзыва оплаты во взаиморасчётах групп",
+  "pullRequest": 79
 }

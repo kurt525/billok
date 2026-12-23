@@ -21,6 +21,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { OwnIncomingPayment, WithdrawGroupPaymentButton } from './group-payment-actions';
 
 type Debt = { from: string; to: string; amount: number };
 type Member = { id: string; name: string | null; email: string };
@@ -50,7 +51,6 @@ export function GroupSettlements({
   const pending = (declarations.data ?? []).filter((d) => !d.settlementId);
   const [dialog, setDialog] = useState<Confirmation | null>(null);
   const [amount, setAmount] = useState('');
-  const [directSender, setDirectSender] = useState('');
   const name = (id: string) =>
     members.find((m) => m.id === id)?.name ?? members.find((m) => m.id === id)?.email ?? t('detail.unknown');
   const active = new Set(activeIds);
@@ -73,6 +73,22 @@ export function GroupSettlements({
     },
     onError: (err) => toast.error(localizedTrpcError(err, tc('errors.generic'))),
   });
+  const revoke = trpc.settlements.revoke.useMutation({
+    onSuccess: async () => {
+      toast.success(t('mutual.withdrawn'));
+      await refresh();
+    },
+    onError: (err) => {
+      toast.error(localizedTrpcError(err, tc('errors.generic')));
+      void refresh();
+    },
+  });
+  const withdraw = (d: Declaration) => (
+    <WithdrawGroupPaymentButton
+      busy={revoke.isPending}
+      onWithdraw={() => revoke.mutate({ groupId, id: d.id, toId: d.toId })}
+    />
+  );
   const start = (id: string, declaration?: Declaration) => {
     setAmount('');
     setDialog({ id: crypto.randomUUID(), fromId: id, ...(declaration ? { declarationId: declaration.id } : {}) });
@@ -120,7 +136,10 @@ export function GroupSettlements({
                   </span>
                 </div>
                 {pendingFor(myId, d.to) ? (
-                  <p className="text-sm text-muted-foreground">{t('mutual.awaiting')}</p>
+                  <>
+                    <p className="text-sm text-muted-foreground">{t('mutual.awaiting')}</p>
+                    {!archived && withdraw(pendingFor(myId, d.to)!)}
+                  </>
                 ) : !archived && active.has(d.to) ? (
                   <OutgoingPayment groupId={groupId} toId={d.to} amount={d.amount} refresh={refresh} />
                 ) : !archived ? (
@@ -193,6 +212,7 @@ export function GroupSettlements({
                     : t('mutual.pendingTo', { name: name(p.toId) })}
                 </p>
                 <p className="text-sm text-muted-foreground">{t('mutual.changed')}</p>
+                {!archived && p.fromId === myId && withdraw(p)}
                 {!archived && p.toId === myId && (
                   <Button
                     className="min-h-11 w-full whitespace-normal"
@@ -206,34 +226,14 @@ export function GroupSettlements({
             ))}
           </section>
         )}
-        {!archived && activeIds.some((id) => id !== myId) && (
-          <div className="min-w-0 space-y-2 border-t pt-3">
-            <Label htmlFor="group-direct-sender">{t('mutual.direct')}</Label>
-            <select
-              id="group-direct-sender"
-              value={directSender}
-              onChange={(e) => setDirectSender(e.target.value)}
-              className="min-h-11 w-full min-w-0 rounded-md border bg-background p-2"
-            >
-              <option value="">{t('settle.selectMember')}</option>
-              {activeIds
-                .filter((id) => id !== myId)
-                .map((id) => (
-                  <option key={id} value={id}>
-                    {name(id)}
-                  </option>
-                ))}
-            </select>
-            <Button
-              type="button"
-              variant="outline"
-              className="min-h-11 w-full whitespace-normal"
-              disabled={!active.has(directSender) || directSender === myId}
-              onClick={() => start(directSender, pendingFor(directSender, myId))}
-            >
-              {t('mutual.confirm')}
-            </Button>
-          </div>
+        {!archived && (
+          <OwnIncomingPayment
+            members={activeIds
+              .filter((id) => id !== myId && !incoming.some((d) => d.from === id) && !pendingFor(id, myId))
+              .map((id) => ({ id, name: name(id) }))}
+            busy={confirmation.isPending}
+            onSelect={(id) => start(id)}
+          />
         )}
         <Dialog
           open={dialog !== null}
