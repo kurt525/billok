@@ -3874,8 +3874,9 @@ test('group mutual payments use actual recipient confirmation at all supported m
     const incoming = recipient.getByTestId('group-debt-row');
     await expect(incoming).toContainText('Участник сообщил о переводе');
     for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
-      await page.setViewportSize({ width, height: 780 });
+      await page.setViewportSize({ width, height: 300 });
       await checkPhoneLayout(page, width);
+      await auditMobileViewport(page, width, 'Отзыв сообщения об оплате');
       await auditMobileTarget(outgoing.getByTestId('group-withdraw-payment'), width, 'Отзыв сообщения об оплате');
     }
     await outgoing.getByTestId('group-withdraw-payment').click();
@@ -3905,8 +3906,9 @@ test('group mutual payments use actual recipient confirmation at all supported m
     expect(history.items[0]).toMatchObject({ fromId: from, toId: to, amount: 30025, recipientConfirmed: true });
     await expect(page.getByTestId('group-cancel-confirmation')).toHaveCount(0);
     for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
-      await recipient.setViewportSize({ width, height: 780 });
+      await recipient.setViewportSize({ width, height: 300 });
       await checkPhoneLayout(recipient, width);
+      await auditMobileViewport(recipient, width, 'Отмена подтверждения');
       await auditMobileTarget(recipient.getByTestId('group-cancel-confirmation'), width, 'Отмена подтверждения');
     }
     await recipient.getByTestId('group-cancel-confirmation').click();
