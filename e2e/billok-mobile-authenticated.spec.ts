@@ -3856,6 +3856,8 @@ test('group mutual payments use actual recipient confirmation at all supported m
     const outgoing = page.getByTestId('group-debt-row');
     await expect(outgoing).toHaveCount(1);
     await expect(outgoing.getByRole('button', { name: 'Перевести через СБП' })).toBeVisible();
+    await expect(outgoing.getByRole('button', { name: 'Подтвердить поступление' })).toHaveCount(0);
+    await expect(page.getByLabel('Кто перевёл деньги вам?')).not.toBeVisible();
     for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
       await page.setViewportSize({ width, height: 300 });
       await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
@@ -3871,6 +3873,17 @@ test('group mutual payments use actual recipient confirmation at all supported m
     await recipient.goto('/groups/' + groupId);
     const incoming = recipient.getByTestId('group-debt-row');
     await expect(incoming).toContainText('Участник сообщил о переводе');
+    for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
+      await page.setViewportSize({ width, height: 780 });
+      await checkPhoneLayout(page, width);
+      await auditMobileTarget(outgoing.getByTestId('group-withdraw-payment'), width, 'Отзыв сообщения об оплате');
+    }
+    await outgoing.getByTestId('group-withdraw-payment').click();
+    await expect(outgoing.getByRole('button', { name: 'Я оплатил' })).toBeVisible();
+    await expect(incoming).not.toContainText('Участник сообщил о переводе', { timeout: 15_000 });
+    expect(await debts()).toEqual([{ from, to, amount: 49500 }]);
+    await outgoing.getByRole('button', { name: 'Я оплатил' }).click();
+    await expect(incoming).toContainText('Участник сообщил о переводе', { timeout: 15_000 });
     await incoming.getByRole('button', { name: 'Подтвердить поступление' }).click();
     const dialog = recipient.getByRole('dialog');
     const amount = dialog.getByLabel('Полученная сумма (₽)');
@@ -3890,6 +3903,37 @@ test('group mutual payments use actual recipient confirmation at all supported m
     const history = await trpcResult(await trpcQuery(group.owner, 'settlements.list', { groupId }));
     expect(history.items).toHaveLength(1);
     expect(history.items[0]).toMatchObject({ fromId: from, toId: to, amount: 30025, recipientConfirmed: true });
+    await expect(page.getByTestId('group-cancel-confirmation')).toHaveCount(0);
+    for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
+      await recipient.setViewportSize({ width, height: 780 });
+      await checkPhoneLayout(recipient, width);
+      await auditMobileTarget(recipient.getByTestId('group-cancel-confirmation'), width, 'Отмена подтверждения');
+    }
+    await recipient.getByTestId('group-cancel-confirmation').click();
+    await recipient.getByRole('dialog').getByRole('button', { name: 'Отменить подтверждение', exact: true }).click();
+    await expect(recipient.getByRole('dialog')).toHaveCount(0);
+    await expect.poll(debts).toEqual([{ from, to, amount: 49500 }]);
+    await expect(outgoing).toContainText('Ожидается подтверждение получателем', { timeout: 15_000 });
+    await expect(outgoing.getByTestId('group-withdraw-payment')).toBeVisible();
+    const cancelled = await trpcResult(await trpcQuery(group.owner, 'settlements.list', { groupId }));
+    expect(cancelled.items[0]).toMatchObject({ amount: 0, confirmationRevision: 1, recipientConfirmed: true });
+    // Actual competing transactions from separately authenticated sender and recipient.
+    const reopened = (await trpcResult(await trpcQuery(group.owner, 'settlements.declarations', { groupId }))).find(
+      (d: { settlementId: string | null }) => !d.settlementId,
+    );
+    expect(reopened).toBeTruthy();
+    const [withdrawResult, confirmResult] = await Promise.all([
+      browserAccountMutation(page, 'settlements.revoke', { groupId, id: reopened.id, toId: to }),
+      trpcMutation(group.owner, 'settlements.confirm', {
+        groupId,
+        id: crypto.randomUUID(),
+        fromId: from,
+        amount: 123,
+        declarationId: reopened.id,
+      }),
+    ]);
+    expect(Number(withdrawResult.ok()) + Number(confirmResult.ok())).toBe(1);
+    expect(await debts()).toEqual([{ from, to, amount: confirmResult.ok() ? 49377 : 49500 }]);
   } finally {
     await recipientContext.close();
     await group.dispose();
@@ -3995,6 +4039,11 @@ test('permanent group guest link supports private receipt participation and revo
       page.getByTestId('guest-group-debt-row').getByText('Ожидается подтверждение получателем', { exact: true }),
     ).toBeVisible();
     expect(await debts()).toEqual([{ from: userId, to: ownerId, amount: 49500 }]);
+    await page.getByTestId('group-withdraw-payment').click();
+    await expect(page.getByRole('button', { name: 'Я оплатил' })).toBeVisible();
+    expect(await debts()).toEqual([{ from: userId, to: ownerId, amount: 49500 }]);
+    await page.getByRole('button', { name: 'Я оплатил' }).click();
+    await expect(page.getByTestId('group-withdraw-payment')).toBeVisible();
     const declarations = await trpcResult(await trpcQuery(group.owner, 'settlements.declarations', { groupId }));
     await mutate('settlements.confirm', {
       groupId,
@@ -4031,6 +4080,19 @@ test('permanent group guest link supports private receipt participation and revo
         expect.objectContaining({ fromId: ownerId, toId: userId, amount: 20000, recipientConfirmed: true }),
       ]),
     );
+    await page.getByTestId('group-cancel-confirmation').click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Отменить подтверждение', exact: true }).click();
+    await expect(
+      page.getByTestId('guest-group-debt-row').getByText('Участник сообщил о переводе', { exact: true }),
+    ).toBeVisible();
+    expect(await debts()).toEqual([{ from: ownerId, to: userId, amount: 20000 }]);
+    await mutate('settlements.revoke', {
+      groupId,
+      toId: userId,
+      id: (await trpcResult(await trpcQuery(group.owner, 'settlements.declarations', { groupId }))).find(
+        (d: { settlementId: string | null }) => !d.settlementId,
+      ).id,
+    });
     await mutate('groups.revokeGuestLink', { groupId, userId });
     await expect(page.getByText('Гостевой доступ недоступен. Обратитесь к владельцу группы.')).toBeVisible({
       timeout: 15000,

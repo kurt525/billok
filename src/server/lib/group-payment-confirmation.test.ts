@@ -2,6 +2,7 @@ import { describe, test, expect, vi, beforeEach } from 'vitest';
 import type { Prisma } from '@/generated/prisma/client';
 import {
   declareGroupPayment,
+  revokeGroupPayment,
   confirmGroupPayment,
   correctGroupPayment,
   groupPaymentContact,
@@ -18,8 +19,14 @@ const db = {
   groupMember: { findMany: vi.fn() },
   expense: { findMany: vi.fn() },
   settlement: { findMany: vi.fn(), findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
-  groupPaymentDeclaration: { findUnique: vi.fn(), findFirst: vi.fn(), create: vi.fn(), update: vi.fn() },
-  activityLog: { create: vi.fn() },
+  groupPaymentDeclaration: {
+    findUnique: vi.fn(),
+    findFirst: vi.fn(),
+    create: vi.fn(),
+    update: vi.fn(),
+    delete: vi.fn(),
+  },
+  activityLog: { create: vi.fn(), findFirst: vi.fn() },
   user: { findUnique: vi.fn() },
 };
 const tx = db as unknown as Prisma.TransactionClient;
@@ -142,6 +149,76 @@ describe('group actual incoming payment', () => {
       data: expect.objectContaining({
         type: 'SETTLEMENT_CORRECTED',
         metadata: expect.objectContaining({ previousAmount: 1000, amount: 0, reason: 'Ошибочная запись' }),
+      }),
+    });
+  });
+  test('sender withdraws an unconfirmed declaration even if debts changed, with a durable replay guard', async () => {
+    db.groupPaymentDeclaration.findUnique.mockResolvedValue({ ...request, settlementId: null });
+    await expect(revokeGroupPayment(tx, request, 'b')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(revokeGroupPayment(tx, request, 'a')).resolves.toEqual({ success: true });
+    expect(db.groupPaymentDeclaration.delete).toHaveBeenCalledWith({ where: { id: 'd1' } });
+    expect(db.activityLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        entityId: 'd1',
+        metadata: { declarationRevoked: true, fromId: 'a', toId: 'b' },
+      }),
+    });
+    expect(db.expense.findMany).not.toHaveBeenCalled();
+    expect(db.settlement.create).not.toHaveBeenCalled();
+    db.groupPaymentDeclaration.findUnique.mockResolvedValue(null);
+    db.activityLog.findFirst.mockResolvedValue({ id: 'audit' });
+    await expect(revokeGroupPayment(tx, request, 'a')).resolves.toEqual({ success: true });
+    await expect(declareGroupPayment(tx, request, 'a')).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(confirmGroupPayment(tx, confirmation, 'b')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(db.groupPaymentDeclaration.delete).toHaveBeenCalledOnce();
+    expect(db.groupPaymentDeclaration.create).not.toHaveBeenCalled();
+  });
+  test('already confirmed and cross-group declarations cannot be withdrawn', async () => {
+    db.groupPaymentDeclaration.findUnique.mockResolvedValue({ ...request, settlementId: 's1' });
+    await expect(revokeGroupPayment(tx, request, 'a')).rejects.toMatchObject({ code: 'CONFLICT' });
+    db.groupPaymentDeclaration.findUnique.mockResolvedValue({ ...request, groupId: 'other', settlementId: null });
+    await expect(revokeGroupPayment(tx, request, 'a')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(db.groupPaymentDeclaration.delete).not.toHaveBeenCalled();
+  });
+  test('cancellation retains confirmed history and reopens original declaration with a fresh key', async () => {
+    db.settlement.findUnique.mockResolvedValue(settlement);
+    db.settlement.update.mockResolvedValue({ ...settlement, amount: 0, confirmationRevision: 1 });
+    db.groupPaymentDeclaration.findUnique.mockResolvedValue({ ...request, settlementId: 's1', createdAt: new Date(0) });
+    db.groupPaymentDeclaration.create.mockResolvedValue({ id: 'fresh' });
+    const correction = { groupId: 'g1', settlementId: 's1', expectedRevision: 0, amount: 0, reason: 'Отмена' };
+    await correctGroupPayment(tx, correction, 'b');
+    expect(db.groupPaymentDeclaration.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        ...pair,
+        createdAt: new Date(0),
+        id: expect.any(String),
+      }),
+    });
+    expect(db.groupPaymentDeclaration.create.mock.calls[0]![0].data.id).not.toBe('d1');
+    expect(db.groupPaymentDeclaration.update).not.toHaveBeenCalled();
+    expect(db.activityLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        metadata: expect.objectContaining({ confirmationRevoked: true, reopenedDeclarationId: 'fresh' }),
+      }),
+    });
+    db.settlement.findUnique.mockResolvedValue({ ...settlement, amount: 0, confirmationRevision: 1 });
+    await expect(
+      correctGroupPayment(tx, { ...correction, expectedRevision: 1, amount: 1000 }, 'b'),
+    ).rejects.toMatchObject({ code: 'CONFLICT' });
+  });
+  test('cancellation never invents a declaration or duplicates a newer pending one', async () => {
+    db.settlement.findUnique.mockResolvedValue(settlement);
+    db.settlement.update.mockResolvedValue({ ...settlement, amount: 0, confirmationRevision: 1 });
+    const correction = { groupId: 'g1', settlementId: 's1', expectedRevision: 0, amount: 0, reason: 'Отмена' };
+    await correctGroupPayment(tx, correction, 'b');
+    expect(db.groupPaymentDeclaration.create).not.toHaveBeenCalled();
+    db.groupPaymentDeclaration.findUnique.mockResolvedValue({ ...request, settlementId: 's1' });
+    db.groupPaymentDeclaration.findFirst.mockResolvedValue({ ...request, id: 'newer', settlementId: null });
+    await correctGroupPayment(tx, correction, 'b');
+    expect(db.groupPaymentDeclaration.create).not.toHaveBeenCalled();
+    expect(db.activityLog.create).toHaveBeenLastCalledWith({
+      data: expect.objectContaining({
+        metadata: expect.objectContaining({ reopenedDeclarationId: 'newer' }),
       }),
     });
   });

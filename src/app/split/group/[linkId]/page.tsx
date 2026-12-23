@@ -4,6 +4,13 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { useTranslations } from 'use-intl';
+import {
+  OwnIncomingPayment,
+  WithdrawGroupPaymentButton,
+  CancelGroupConfirmationButton,
+  useGroupPaymentCancellationNotice,
+} from '@/components/groups/group-payment-actions';
 import { GroupGuestReceiptEditor } from '@/components/receipts/group-guest-receipt-editor';
 import { SbpBankLogo } from '@/components/sbp-bank-logo';
 import {
@@ -28,7 +35,7 @@ export default function GroupGuestPage({ params }: { params: Promise<{ linkId: s
   const [contact, setContact] = useState<{ toId: string; details: Contact } | null>(null);
   const [incoming, setIncoming] = useState<Incoming | null>(null);
   const [amount, setAmount] = useState('');
-  const [sender, setSender] = useState('');
+  const paymentsText = useTranslations('groups.payments');
   const [busy, setBusy] = useState(false);
   const [phone, setPhone] = useState('');
   const [bank, setBank] = useState('');
@@ -123,6 +130,7 @@ export default function GroupGuestPage({ params }: { params: Promise<{ linkId: s
     if (await copyToClipboard(value)) toast.success('Скопировано.');
     else toast.error('Не удалось скопировать.');
   };
+  useGroupPaymentCancellationNotice(linkId, data?.me.id, data?.payments);
   if (!data) return <p role="status">{error || 'Загрузка персонального участия…'}</p>;
   const me = data.me.id;
   const cents = parseToCents(amount);
@@ -165,6 +173,14 @@ export default function GroupGuestPage({ params }: { params: Promise<{ linkId: s
                   {formatCents(d.amount)}
                 </p>
                 {pending && <p>{outgoing ? 'Ожидается подтверждение получателем' : 'Участник сообщил о переводе'}</p>}
+                {!data.archived && outgoing && pending && (
+                  <WithdrawGroupPaymentButton
+                    busy={busy}
+                    onWithdraw={() =>
+                      void act({ action: 'revoke', toId: pending.toId, id: pending.id }, 'Сообщение об оплате отозвано')
+                    }
+                  />
+                )}
                 {!data.archived && outgoing && !pending && (
                   <>
                     <Button
@@ -239,6 +255,14 @@ export default function GroupGuestPage({ params }: { params: Promise<{ linkId: s
             .map((p) => (
               <div key={p.id} className="border rounded-md p-3 space-y-2">
                 <p>Перевод: {p.name}. Ожидается подтверждение.</p>
+                {!data.archived && p.fromId === me && (
+                  <WithdrawGroupPaymentButton
+                    busy={busy}
+                    onWithdraw={() =>
+                      void act({ action: 'revoke', toId: p.toId, id: p.id }, 'Сообщение об оплате отозвано')
+                    }
+                  />
+                )}
                 {!data.archived && p.toId === me && (
                   <Button className="w-full min-h-11 whitespace-normal" onClick={() => begin(p.fromId, p.id)}>
                     Подтвердить поступление
@@ -247,33 +271,27 @@ export default function GroupGuestPage({ params }: { params: Promise<{ linkId: s
               </div>
             ))}
           {!data.archived && (
-            <div className="border-t pt-3 space-y-2">
-              <Label htmlFor="guest-sender">Поступление без предварительной отметки</Label>
-              <select
-                id="guest-sender"
-                className="w-full min-w-0 min-h-11 rounded-md border bg-background p-2"
-                value={sender}
-                onChange={(e) => setSender(e.target.value)}
-              >
-                <option value="">Выберите отправителя</option>
-                {data.activeMembers.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-              <Button
-                className="w-full min-h-11 whitespace-normal"
-                variant="outline"
-                disabled={!sender}
-                onClick={() => begin(sender, data.pending.find((p) => p.fromId === sender && p.toId === me)?.id)}
-              >
-                Подтвердить поступление
-              </Button>
-            </div>
+            <OwnIncomingPayment
+              members={data.activeMembers.filter(
+                (m) =>
+                  !data.debts.some((d) => d.from === m.id && d.to === me) &&
+                  !data.pending.some((p) => p.fromId === m.id && p.toId === me),
+              )}
+              busy={busy}
+              onSelect={(id) => begin(id)}
+            />
           )}
           {!data.archived && (incoming || correction) && (
             <div className="border rounded-md p-3 space-y-2">
+              {incoming && (
+                <p>
+                  Поступление от:{' '}
+                  {data.activeMembers.find((m) => m.id === incoming.fromId)?.name ??
+                    data.pending.find((p) => p.fromId === incoming.fromId && p.toId === me)?.name ??
+                    data.debts.find((d) => d.from === incoming.fromId && d.to === me)?.name ??
+                    'Участник'}
+                </p>
+              )}
               <Label htmlFor="guest-actual">Фактически полученная сумма (₽)</Label>
               <Input id="guest-actual" value={amount} inputMode="decimal" onChange={(e) => setAmount(e.target.value)} />
               {correction && (
@@ -414,11 +432,28 @@ export default function GroupGuestPage({ params }: { params: Promise<{ linkId: s
               <p>
                 {p.recipientConfirmed
                   ? p.amount === 0
-                    ? 'Отменено корректировкой'
+                    ? paymentsText('cancelled')
                     : 'Подтверждено получателем'
                   : 'Записано ранее'}
               </p>
-              {!data.archived && p.recipientConfirmed && p.toId === me && p.fromId !== me && (
+              {!data.archived && p.recipientConfirmed && p.amount > 0 && p.toId === me && p.fromId !== me && (
+                <CancelGroupConfirmationButton
+                  busy={busy}
+                  onCancel={() =>
+                    act(
+                      {
+                        action: 'correct',
+                        settlementId: p.id,
+                        expectedRevision: p.confirmationRevision,
+                        amount: 0,
+                        reason: paymentsText('cancelReason'),
+                      },
+                      paymentsText('cancelled'),
+                    )
+                  }
+                />
+              )}
+              {!data.archived && p.recipientConfirmed && p.amount > 0 && p.toId === me && p.fromId !== me && (
                 <Button
                   variant="outline"
                   className="w-full min-h-11 whitespace-normal"

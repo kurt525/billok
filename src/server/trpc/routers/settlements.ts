@@ -4,6 +4,7 @@ import { createTRPCRouter, groupMemberProcedure } from '../init';
 import { MAX_MONEY_CENTS } from '@/lib/money';
 import {
   declareGroupPayment,
+  revokeGroupPayment,
   confirmGroupPayment,
   correctGroupPayment,
   groupPaymentContact,
@@ -30,6 +31,12 @@ export const settlementsRouter = createTRPCRouter({
     .mutation(({ ctx, input }) => {
       if (ctx.impersonating) throw new AppError('FORBIDDEN');
       return ctx.db.$transaction((tx) => declareGroupPayment(tx, { ...input, fromId: ctx.user.id }, ctx.user.id));
+    }),
+  revoke: groupMemberProcedure
+    .input(z.strictObject({ groupId: z.string(), toId: z.string(), id: z.string().uuid() }))
+    .mutation(({ ctx, input }) => {
+      if (ctx.impersonating) throw new AppError('FORBIDDEN');
+      return ctx.db.$transaction((tx) => revokeGroupPayment(tx, { ...input, fromId: ctx.user.id }, ctx.user.id));
     }),
   confirm: groupMemberProcedure
     .input(

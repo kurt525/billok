@@ -19,6 +19,7 @@ import {
 import { Handshake, Trash2, Pencil } from 'lucide-react';
 import { toast } from 'sonner';
 import { localizedTrpcError } from '@/lib/localized-trpc-error';
+import { CancelGroupConfirmationButton, useGroupPaymentCancellationNotice } from './group-payment-actions';
 
 type PendingDelete = { id: string; from: string; to: string; amount: string; date: string };
 
@@ -91,6 +92,7 @@ export function PaymentsList({
   });
 
   const items = payments.data?.pages.flatMap((page) => page.items) ?? [];
+  useGroupPaymentCancellationNotice(groupId, currentUserId, payments.data ? items : undefined);
   if (items.length === 0) return null;
 
   return (
@@ -106,7 +108,7 @@ export function PaymentsList({
           const internal = p.fromId === p.toId;
           const canDelete =
             !archived && !internal && !p.recipientConfirmed && (isOwnerOrAdmin || p.fromId === currentUserId);
-          const canCorrect = !archived && !internal && p.recipientConfirmed && p.toId === currentUserId;
+          const canCorrect = !archived && !internal && p.recipientConfirmed && p.amount > 0 && p.toId === currentUserId;
           return (
             <div
               key={p.id}
@@ -143,6 +145,25 @@ export function PaymentsList({
                 >
                   {amount}
                 </p>
+                {canCorrect && (
+                  <CancelGroupConfirmationButton
+                    busy={correct.isPending}
+                    onCancel={async () => {
+                      try {
+                        await correct.mutateAsync({
+                          groupId,
+                          settlementId: p.id,
+                          expectedRevision: p.confirmationRevision,
+                          amount: 0,
+                          reason: t('payments.cancelReason'),
+                        });
+                        return true;
+                      } catch {
+                        return false;
+                      }
+                    }}
+                  />
+                )}
                 {canCorrect && (
                   <Button
                     variant="ghost"

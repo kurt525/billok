@@ -18,8 +18,9 @@ const mockDb = {
     findUnique: vi.fn(),
     create: vi.fn(),
     update: vi.fn(),
+    delete: vi.fn(),
   },
-  activityLog: { create: vi.fn() },
+  activityLog: { create: vi.fn(), findFirst: vi.fn() },
   $transaction: vi.fn(),
   $queryRaw: vi.fn(),
 };
@@ -289,6 +290,21 @@ describe('TASK-BILLOK-027: scoped account payment routes', () => {
     );
     expect(mockDb.settlement.create).not.toHaveBeenCalled();
   });
+  test('withdrawal uses the session sender and rejects even a group owner acting for someone else', async () => {
+    mockDb.groupPaymentDeclaration.findUnique.mockResolvedValue({
+      ...base,
+      fromId: 'bob',
+      toId: 'alice',
+      settlementId: null,
+    });
+    await expect((await caller('alice')).revoke({ ...base, toId: 'bob' })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(
+      (await caller('bob')).revoke({ ...base, toId: 'alice', fromId: 'alice' } as never),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    expect(mockDb.groupPaymentDeclaration.delete).not.toHaveBeenCalled();
+    await expect((await caller('bob')).revoke({ ...base, toId: 'alice' })).resolves.toEqual({ success: true });
+    expect(mockDb.groupPaymentDeclaration.delete).toHaveBeenCalledWith({ where: { id } });
+  });
   test('contact is visible to current debtor only', async () => {
     mockDb.user.findUnique
       .mockResolvedValueOnce({ suspendedAt: null })
@@ -340,6 +356,7 @@ describe('TASK-BILLOK-027: scoped account payment routes', () => {
     const api = await caller('bob', true);
     for (const action of [
       () => api.declare({ ...base, toId: 'alice' }),
+      () => api.revoke({ ...base, toId: 'alice' }),
       () => api.confirm({ ...base, fromId: 'alice', amount: 505 }),
       () => api.correct({ groupId: 'g1', settlementId: 's1', expectedRevision: 0, amount: 0, reason: 'Ошибка' }),
       () => api.recipientContact({ groupId: 'g1', toId: 'alice' }),
