@@ -3862,7 +3862,14 @@ test('group mutual payments use actual recipient confirmation at all supported m
       await page.setViewportSize({ width, height: 300 });
       await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
       await checkPhoneLayout(page, width);
-      await auditMobileTarget(outgoing.getByRole('button', { name: 'Я оплатил' }), width, 'Заявление о переводе');
+      const target = outgoing.getByRole('button', { name: 'Я оплатил' });
+      // A fully intersecting button may still be behind the sticky header after resizing.
+      // Scroll like a user before checking its actual hit target and touch geometry.
+      await target.evaluate((element) =>
+        element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }),
+      );
+      await auditMobileTarget(target, width, 'Заявление о переводе');
+      await target.click({ trial: true });
     }
     await outgoing.getByRole('button', { name: 'Я оплатил' }).click();
     await expect(outgoing).toContainText('Ожидается подтверждение получателем');
@@ -3877,7 +3884,14 @@ test('group mutual payments use actual recipient confirmation at all supported m
       await page.setViewportSize({ width, height: 300 });
       await checkPhoneLayout(page, width);
       await auditMobileViewport(page, width, 'Отзыв сообщения об оплате');
-      await auditMobileTarget(outgoing.getByTestId('group-withdraw-payment'), width, 'Отзыв сообщения об оплате');
+      const target = outgoing.getByTestId('group-withdraw-payment');
+      // A fully intersecting button may still be behind the sticky header after resizing.
+      // Scroll like a user before checking its actual hit target and touch geometry.
+      await target.evaluate((element) =>
+        element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }),
+      );
+      await auditMobileTarget(target, width, 'Отзыв сообщения об оплате');
+      await target.click({ trial: true });
     }
     await outgoing.getByTestId('group-withdraw-payment').click();
     await expect(outgoing.getByRole('button', { name: 'Я оплатил' })).toBeVisible();
@@ -3909,7 +3923,14 @@ test('group mutual payments use actual recipient confirmation at all supported m
       await recipient.setViewportSize({ width, height: 300 });
       await checkPhoneLayout(recipient, width);
       await auditMobileViewport(recipient, width, 'Отмена подтверждения');
-      await auditMobileTarget(recipient.getByTestId('group-cancel-confirmation'), width, 'Отмена подтверждения');
+      const target = recipient.getByTestId('group-cancel-confirmation');
+      // A fully intersecting button may still be behind the sticky header after resizing.
+      // Scroll like a user before checking its actual hit target and touch geometry.
+      await target.evaluate((element) =>
+        element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }),
+      );
+      await auditMobileTarget(target, width, 'Отмена подтверждения');
+      await target.click({ trial: true });
     }
     await recipient.getByTestId('group-cancel-confirmation').click();
     await recipient.getByRole('dialog').getByRole('button', { name: 'Отменить подтверждение', exact: true }).click();
