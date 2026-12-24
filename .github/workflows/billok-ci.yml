@@ -503,6 +503,9 @@ jobs:
           # requires it, so install the matching test-only plugin in the
           # temporary baseline, not in BillOK's production dependencies.
           ( cd "$baseline_dir" && npm install --no-save --legacy-peer-deps --ignore-scripts --prefer-offline --no-audit --no-fund @vitest/coverage-v8@4.1.11 )
+          # Restore only the locked PostgreSQL binary package's native library
+          # symlinks. Keep other baseline dependency lifecycle scripts disabled.
+          ( cd "$baseline_dir" && npm rebuild @embedded-postgres/linux-x64 --ignore-scripts=false )
           # Same coverage scope/config for both branches, even if main has older config.
           cp "$GITHUB_WORKSPACE/vitest.config.ts" "$baseline_dir/vitest.config.ts"
           echo "COVERAGE_BASE_SHA=$(git rev-parse origin/main)" >> "$GITHUB_ENV"
