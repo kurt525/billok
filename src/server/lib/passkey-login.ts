@@ -153,8 +153,8 @@ export async function finishPasskeyLogin(input: {
     // The User row is locked FIRST, before the credential. Recovery and
     // targeted revocation also lock User first, so the operations serialize
     // without a lock-order inversion and stale session tickets cannot win.
-    await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', passkey.user.id);
-    await tx.$queryRawUnsafe('SELECT id FROM "PasskeyCredential" WHERE id = $1 FOR UPDATE', passkey.id);
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${passkey.user.id} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM "PasskeyCredential" WHERE id = ${passkey.id} FOR UPDATE`;
     const current = await tx.passkeyCredential.findUnique({
       where: { id: passkey.id },
       include: {
@@ -240,7 +240,7 @@ export async function consumePasskeyLoginTicket(input: {
       return null;
     // A concurrent key revoke/recovery must not invalidate the account
     // between ticket redemption and Auth.js JWT creation.
-    await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', proof.userId);
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${proof.userId} FOR UPDATE`;
     const user = await tx.user.findUnique({
       where: { id: proof.userId },
       select: {

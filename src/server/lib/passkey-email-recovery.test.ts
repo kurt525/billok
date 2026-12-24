@@ -118,7 +118,7 @@ function fixture() {
     session: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
     browserSession: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
     adminAuditLog: { create: vi.fn().mockResolvedValue({ id: 'audit' }) },
-    $queryRawUnsafe: vi.fn().mockResolvedValue([{ id: account.id }]),
+    $queryRaw: vi.fn().mockResolvedValue([{ id: account.id }]),
     $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) => callback(db)),
   };
   return { db, recovery, webauthn };
@@ -320,7 +320,7 @@ describe('Issue #1 6.8.1.3: email recovery must never become a login', () => {
     expect(await requestPasskeyRecovery({ db: client(db), email: account.email, env, now })).toEqual({
       requested: true,
     });
-    expect(db.$queryRawUnsafe).toHaveBeenCalledWith('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', account.id);
+    expect(db.$queryRaw).toHaveBeenCalledWith(['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], account.id);
     expect(db.passkeyRecoveryRequest.create).not.toHaveBeenCalled();
     expect(sendRussianPasskeyRecoveryEmail).not.toHaveBeenCalled();
   });

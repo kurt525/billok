@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "2.4.1",
-  "taskId": "TASK-BILLOK-028",
-  "taskTitle": "Исправление подтверждения и отзыва оплаты во взаиморасчётах групп",
-  "pullRequest": 79
+  "version": "2.4.2",
+  "taskId": "TASK-BILLOK-029",
+  "taskTitle": "Аудит и защита от SQL-инъекций",
+  "pullRequest": 82
 }

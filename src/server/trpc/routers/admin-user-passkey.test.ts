@@ -27,7 +27,7 @@ function fixture() {
   const owner = { id: 'owner-1', email: 'owner@mail.ru' };
   const target = { id: 'user-1', email: 'member@mail.ru', isPlaceholder: false };
   const tx = {
-    $queryRawUnsafe: vi.fn(async (_sql: string, userId: string) => {
+    $queryRaw: vi.fn(async (_sql: TemplateStringsArray, userId: string) => {
       events.push('lock:' + userId);
       return [{ id: userId }];
     }),

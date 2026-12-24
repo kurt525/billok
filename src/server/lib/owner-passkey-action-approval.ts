@@ -170,7 +170,7 @@ export async function beginOwnerPasskeyActionApproval(input: {
   const bindingHash = validateBinding(input.sessionHash, input.bindingSecret);
   return input.db.$transaction(async (tx) => {
     await lockOwnerApprovalSession(tx, input, isUpstreamApproval(input.action));
-    await tx.$queryRawUnsafe('SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE');
+    await tx.$queryRaw`SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE`;
     const { keys } = await ownerStatus(tx, input.userId);
     const signers = allowedSigners(keys, input.action, targetId);
     const rp = readBillokWebAuthnRelyingParty(input.env ?? process.env);
@@ -294,11 +294,11 @@ export async function finishOwnerPasskeyActionApproval(input: {
   }
   const approvalToken = randomBytes(32).toString('base64url');
   await input.db.$transaction(async (tx) => {
-    await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', input.userId);
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${input.userId} FOR UPDATE`;
     await lockOwnerApprovalSession(tx, { ...input, sessionHash }, isUpstreamApproval(challenge.ownerActionType));
     // Lock the SINGLE owner identity while checking the signature and writing
     // the grant; a concurrent bootstrap/identity edit cannot interleave.
-    await tx.$queryRawUnsafe('SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE');
+    await tx.$queryRaw`SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE`;
     const { user, keys } = await ownerStatus(tx, input.userId);
     const targetId = isCredentialAction(challenge.ownerActionType!)
       ? challenge.targetCredentialRowId
@@ -418,7 +418,7 @@ export async function consumeOwnerPasskeyActionProof(
     throw new AppError('FORBIDDEN');
   }
   await lockOwnerApprovalSession(tx, input, isUpstreamApproval(input.action));
-  await tx.$queryRawUnsafe('SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE');
+  await tx.$queryRaw`SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE`;
   const now = input.now ?? new Date();
   const proof = await tx.ownerPasskeyActionProof.findUnique({
     where: { tokenHash: digest(input.approvalToken) },

@@ -37,7 +37,7 @@ export async function renameOwnerPasskey(input: {
   return input.db.$transaction(async (tx) => {
     // Lock the user before consuming the one-time proof; recovery, revocation
     // and additional enrollment use the same lock order.
-    await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', input.userId);
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${input.userId} FOR UPDATE`;
     const key = await tx.passkeyCredential.findUnique({ where: { id: input.targetId } });
     if (!key || key.userId !== input.userId || key.revokedAt) throw new AppError('FORBIDDEN');
     await consumeOwnerPasskeyActionProof(tx, {
@@ -76,7 +76,7 @@ export async function revokeApprovedOwnerPasskey(input: {
 }): Promise<{ revoked: true; activeRemaining: number }> {
   validateInput(input);
   return input.db.$transaction(async (tx) => {
-    await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', input.userId);
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${input.userId} FOR UPDATE`;
     const [target, activeCount] = await Promise.all([
       tx.passkeyCredential.findUnique({ where: { id: input.targetId } }),
       tx.passkeyCredential.count({ where: { userId: input.userId, revokedAt: null } }),

@@ -60,8 +60,8 @@ async function performAuditedOwnerPost(req: Request, session: Session | null) {
   try {
     const { sessionHash, account } = await verifiedOwnerApproval(db, req, session.user.id);
     targetUser = await db.$transaction(async (tx) => {
-      await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', session.user.id);
-      await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', targetUserId);
+      await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${session.user.id} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${targetUserId} FOR UPDATE`;
       await requireOwner(tx, session.user.id);
       const selected = await tx.user.findUnique({
         where: { id: targetUserId },

@@ -47,20 +47,16 @@ async function main(): Promise<void> {
         // duplicate supplied ID without overwriting the existing account.
         // Recover the test transaction with a SAVEPOINT, then roll back ALL
         // synthetic rows at the end as before.
-        await tx.$executeRawUnsafe('SAVEPOINT billok_uuid_collision_qa');
+        await tx.$executeRaw`SAVEPOINT billok_uuid_collision_qa`;
         let conflictRejected = false;
         try {
-          await tx.$executeRawUnsafe(
-            'INSERT INTO "User" (id, email, "updatedAt") VALUES ($1, $2, now())',
-            firstId,
-            'uuid4-attempt-to-overwrite@qa.billok.ru',
-          );
+          await tx.$executeRaw`INSERT INTO "User" (id, email, "updatedAt") VALUES (${firstId}, ${'uuid4-attempt-to-overwrite@qa.billok.ru'}, now())`;
         } catch {
           conflictRejected = true;
-          await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT billok_uuid_collision_qa');
+          await tx.$executeRaw`ROLLBACK TO SAVEPOINT billok_uuid_collision_qa`;
         }
         assert.ok(conflictRejected, 'PostgreSQL accepted a duplicate User.id');
-        await tx.$executeRawUnsafe('RELEASE SAVEPOINT billok_uuid_collision_qa');
+        await tx.$executeRaw`RELEASE SAVEPOINT billok_uuid_collision_qa`;
         const original = await tx.user.findUniqueOrThrow({
           where: { id: firstId },
           select: { email: true },

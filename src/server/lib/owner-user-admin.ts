@@ -104,8 +104,8 @@ export async function changeRegisteredUserSuspension(input: {
   return input.db.$transaction(async (tx) => {
     // Serialize owner privilege/proof checks and target mutations. All paths
     // lock owner first, target second, to avoid opposite-order deadlocks.
-    await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', input.ownerId);
-    await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', input.userId);
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${input.ownerId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${input.userId} FOR UPDATE`;
     const [bootstrap, actor, target] = await Promise.all([
       tx.ownerBootstrap.findUnique({ where: { id: 1 }, select: { userId: true, completedAt: true } }),
       tx.user.findUnique({

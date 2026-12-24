@@ -115,8 +115,14 @@ try {
   );
   await sql('UPDATE "GroupPaymentDeclaration" SET "settlementId"=$1 WHERE "id"=$2', [old, decl]);
   await sql('DELETE FROM "Group" WHERE "id"=$1', [g]);
-  for (const table of ['GroupGuestLink', 'GroupGuestBrowserSession', 'GroupPaymentDeclaration', 'Settlement'])
-    assert.equal((await sql('SELECT count(*)::int AS n FROM "' + table + '"')).rows[0].n, 0);
+  const remaining = await sql(`
+    SELECT
+      (SELECT count(*)::int FROM "GroupGuestLink") AS links,
+      (SELECT count(*)::int FROM "GroupGuestBrowserSession") AS sessions,
+      (SELECT count(*)::int FROM "GroupPaymentDeclaration") AS declarations,
+      (SELECT count(*)::int FROM "Settlement") AS settlements
+  `);
+  assert.deepEqual(remaining.rows[0], { links: 0, sessions: 0, declarations: 0, settlements: 0 });
   console.log('TASK-BILLOK-027: миграции, исторический перевод, уникальность и каскад удаления — PASS');
 } finally {
   if (client) await client.end();

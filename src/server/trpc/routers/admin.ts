@@ -393,8 +393,8 @@ export const adminRouter = createTRPCRouter({
 
       const { sessionHash, account } = await verifiedOwnerApproval(ctx.db, ctx.request, ctx.user.id);
       await ctx.db.$transaction(async (tx) => {
-        await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', ctx.user.id);
-        await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', input.userId);
+        await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${ctx.user.id} FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${input.userId} FOR UPDATE`;
         // Double-check the immutable owner and account under the row lock.
         await requireOwner(tx, ctx.user.id);
         const bootstrap = await tx.ownerBootstrap.findUnique({ where: { id: 1 }, select: { userId: true } });
@@ -623,7 +623,7 @@ export const adminRouter = createTRPCRouter({
     .mutation(async ({ ctx, input }) => {
       const { sessionHash, account } = await verifiedOwnerApproval(ctx.db, ctx.request, ctx.user.id);
       return ctx.db.$transaction(async (tx) => {
-        await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', ctx.user.id);
+        await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${ctx.user.id} FOR UPDATE`;
         await requireOwner(tx, ctx.user.id);
         await consumeOwnerPasskeyActionProof(tx, {
           userId: ctx.user.id,
@@ -663,7 +663,7 @@ export const adminRouter = createTRPCRouter({
       // bearer code itself: it is returned only to the authenticated admin for
       // manual delivery and can be viewed later in that admin's invite list.
       const invite = await ctx.db.$transaction(async (tx) => {
-        await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', ctx.user.id);
+        await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${ctx.user.id} FOR UPDATE`;
         await requireOwner(tx, ctx.user.id);
         await consumeOwnerPasskeyActionProof(tx, {
           userId: ctx.user.id,
@@ -744,8 +744,8 @@ export const adminRouter = createTRPCRouter({
     .mutation(async ({ ctx, input }) => {
       const { sessionHash, account } = await verifiedOwnerApproval(ctx.db, ctx.request, ctx.user.id);
       return ctx.db.$transaction(async (tx) => {
-        await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', ctx.user.id);
-        await tx.$queryRawUnsafe('SELECT id FROM "SystemInvite" WHERE id = $1 FOR UPDATE', input.inviteId);
+        await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${ctx.user.id} FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM "SystemInvite" WHERE id = ${input.inviteId} FOR UPDATE`;
         await requireOwner(tx, ctx.user.id);
         const invite = await tx.systemInvite.findUnique({
           where: { id: input.inviteId },
@@ -817,7 +817,7 @@ export const adminRouter = createTRPCRouter({
       const targetId = await announcementApprovalTarget(message);
       const { sessionHash, account } = await verifiedOwnerApproval(ctx.db, ctx.request, ctx.user.id);
       return ctx.db.$transaction(async (tx) => {
-        await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', ctx.user.id);
+        await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${ctx.user.id} FOR UPDATE`;
         await requireOwner(tx, ctx.user.id);
         await consumeOwnerPasskeyActionProof(tx, {
           userId: ctx.user.id,
