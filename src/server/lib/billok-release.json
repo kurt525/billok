@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "2.4.2",
-  "taskId": "TASK-BILLOK-029",
-  "taskTitle": "Аудит и защита от SQL-инъекций",
-  "pullRequest": 82
+  "version": "2.4.3",
+  "taskId": "TASK-BILLOK-030",
+  "taskTitle": "Исправление редактора групповых чеков",
+  "pullRequest": 83
 }

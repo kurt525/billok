@@ -6,8 +6,11 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import type { inferRouterOutputs } from '@trpc/server';
 import type { AppRouter } from '@/server/trpc/router';
-import { guestVisualColorStyle } from '@/lib/guest-visual-color';
-import { receiptParticipantChipClass, ReceiptPartsBadge } from './participant-chip';
+import { GroupReceiptPaymentGroupsEditor } from './group-receipt-payment-groups';
+import { receiptGroupsRevision } from '@/lib/receipt-payment-groups';
+import { consolidateGroupReceiptShares } from '@/lib/group-receipt-payment-groups';
+import { ReceiptItemAllocations } from '@/components/guest-item-allocations';
+import { calculateManualReceiptAllocation } from '@/lib/manual-receipt-split';
 import { trpc } from '@/lib/trpc';
 import { centsToDecimal, formatCents, isValidMoneyInput, MAX_MONEY_CENTS, parseToCents } from '@/lib/money';
 import { parseReceiptQuantity } from '@/lib/receipt-quantity';
@@ -19,7 +22,7 @@ import { Label } from '@/components/ui/label';
 import { LoadingSpinner } from '@/components/ui/loading-spinner';
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { localizedTrpcError } from '@/lib/localized-trpc-error';
-import { ArrowLeft, Plus } from 'lucide-react';
+import { ArrowLeft, Plus, Pencil, Crown, Banknote } from 'lucide-react';
 
 type Outputs = inferRouterOutputs<AppRouter>;
 type ReceiptData = Outputs['receipts']['getReceiptItems'];
@@ -110,6 +113,7 @@ function RevisionForm({
 }) {
   const t = useTranslations('expenses');
   const tc = useTranslations('common');
+  const tp = useTranslations('split.claim');
   const router = useRouter();
   const utils = trpc.useUtils();
   const [initial] = useState(data);
@@ -123,8 +127,11 @@ function RevisionForm({
     })),
   );
   const [added, setAdded] = useState<Draft[]>([]);
+  const [paymentGroups, setPaymentGroups] = useState(initial.receipt.extractedData?.paymentGroups ?? []);
   const [sequence, setSequence] = useState(0);
   const [confirm, setConfirm] = useState(false);
+  const [allocationEditorId, setAllocationEditorId] = useState<string | null>(null);
+  const [partsDraftDirty, setPartsDraftDirty] = useState(false);
   const mutation = trpc.receipts.reviseFinalized.useMutation({
     onSuccess: async () => {
       await Promise.all([
@@ -144,15 +151,24 @@ function RevisionForm({
     totalPrice: item.totalPrice,
     people: item.assignments.map((a) => ({ userId: a.userId, parts: a.shareOfItem })),
   }));
-  const changes = existing.map(readDraft);
+  function parsePeople(item: Draft) {
+    return Object.entries(item.parts)
+      .filter(([, value]) => value !== '' && value !== '0')
+      .map(([userId, value]) => ({ userId, parts: /^[1-9]\d*$/.test(value) ? Number(value) : NaN }));
+  }
+  function samePeople(a: { userId: string; parts: number }[], b: { userId: string; parts: number }[]) {
+    return a.length === b.length && a.every((p) => b.some((q) => p.userId === q.userId && p.parts === q.parts));
+  }
+  const changes = existing.map((item, index) => {
+    const parsed = readDraft(item);
+    const people = parsePeople(item);
+    return parsed && people.every((p) => Number.isSafeInteger(p.parts) && p.parts <= 10000)
+      ? { ...parsed, ...(!samePeople(people, original[index]!.people) ? { people } : {}) }
+      : null;
+  });
   const additions = added.map((item) => {
     const parsed = readDraft(item);
-    const people = Object.entries(item.parts)
-      .filter(([, value]) => value !== '' && value !== '0')
-      .map(([userId, value]) => ({
-        userId,
-        parts: /^[1-9]\d*$/.test(value) ? Number(value) : NaN,
-      }));
+    const people = parsePeople(item);
     return parsed && people.length && people.every((p) => Number.isSafeInteger(p.parts) && p.parts <= 10000)
       ? { ...parsed, people }
       : null;
@@ -173,7 +189,28 @@ function RevisionForm({
       /* The same calculation is validated again on the server. */
     }
   }
+  const groupsDirty =
+    receiptGroupsRevision(paymentGroups) !== receiptGroupsRevision(initial.receipt.extractedData?.paymentGroups ?? []);
+  let validGroups = true;
+  if (preview && initial.receipt.paidById) {
+    try {
+      consolidateGroupReceiptShares(
+        preview.userTotals,
+        paymentGroups,
+        initial.receipt.paidById,
+        new Set([
+          initial.receipt.paidById,
+          ...members.map((m) => m.id),
+          ...preview.userTotals.keys(),
+          ...(initial.receipt.extractedData?.paymentGroups ?? []).flatMap((g) => g.memberIds),
+        ]),
+      );
+    } catch {
+      validGroups = false;
+    }
+  }
   const dirty =
+    groupsDirty ||
     added.length > 0 ||
     existing.some((item, index) => {
       const saved = original[index];
@@ -183,7 +220,8 @@ function RevisionForm({
         !parsed ||
         saved.name !== parsed.name ||
         saved.quantity !== parsed.quantity ||
-        saved.totalPrice !== parsed.totalPrice
+        saved.totalPrice !== parsed.totalPrice ||
+        !samePeople(parsePeople(item), saved.people)
       );
     });
   const stale = initial.finalizationRevision !== data.finalizationRevision;
@@ -191,6 +229,8 @@ function RevisionForm({
     if (
       !preview ||
       !dirty ||
+      !validGroups ||
+      partsDraftDirty ||
       stale ||
       mutation.isPending ||
       !changes.every((item) => item !== null) ||
@@ -201,11 +241,13 @@ function RevisionForm({
       groupId,
       receiptId: initial.receipt.id,
       expectedRevision: initial.finalizationRevision,
+      ...(groupsDirty ? { paymentGroups } : {}),
       changes: changes.filter(
         (item, index) =>
           item.name !== original[index]?.name ||
           item.quantity !== original[index]?.quantity ||
-          item.totalPrice !== original[index]?.totalPrice,
+          item.totalPrice !== original[index]?.totalPrice ||
+          item.people !== undefined,
       ),
       additions: additions.map(({ id: _id, ...item }) => {
         void _id;
@@ -215,6 +257,18 @@ function RevisionForm({
   }
   function update(set: typeof setExisting, id: string, patch: Partial<Draft>) {
     set((items) => items.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+  }
+  const itemShares = preview
+    ? calculateManualReceiptAllocation({
+        items: preview.items,
+        assignments: preview.items.map((item) => ({ receiptItemId: item.id, people: item.people })),
+        creatorId: initial.receipt.creatorId!,
+        includeItemShares: true,
+      }).itemShares
+    : undefined;
+  function openAllocationEditor(id: string | null) {
+    setAllocationEditorId(id);
+    setPartsDraftDirty(false);
   }
   function fields(item: Draft, set: typeof setExisting, index: number, isNew: boolean) {
     const prefix = isNew ? 'new' : 'existing';
@@ -258,56 +312,81 @@ function RevisionForm({
               />
             </div>
           </div>
-          {isNew ? (
-            <div className="space-y-2">
-              <p className="text-sm text-muted-foreground">{t('receipt.partsHint')}</p>
-              {members.map((member, memberIndex) => (
-                <div key={member.id} className="flex min-w-0 items-center gap-2">
-                  <Label
-                    htmlFor={`new-parts-${index}-${memberIndex}`}
-                    className={receiptParticipantChipClass}
-                    style={guestVisualColorStyle({ id: member.id })}
-                  >
-                    <span className="min-w-0 [overflow-wrap:anywhere]">
-                      {t('receipt.partsFor', { name: member.name })}
-                    </span>
-                  </Label>
-                  <Input
-                    id={`new-parts-${index}-${memberIndex}`}
-                    className="min-h-11 w-20 shrink-0"
-                    inputMode="numeric"
-                    placeholder="0"
-                    value={item.parts[member.id] ?? ''}
-                    onChange={(e) => update(set, item.id, { parts: { ...item.parts, [member.id]: e.target.value } })}
-                  />
-                </div>
-              ))}
-              <Button
-                type="button"
-                variant="outline"
-                className="min-h-11 w-full"
-                onClick={() => setAdded((items) => items.filter((entry) => entry.id !== item.id))}
-              >
-                {t('receipt.remove')}
-              </Button>
-            </div>
-          ) : (
-            <div className="space-y-1 text-sm">
-              <p className="text-muted-foreground">{t('revision.savedParts')}</p>
-              <div className="flex min-w-0 flex-wrap gap-2">
-                {Object.entries(item.parts).map(([id, parts]) => (
-                  <span
-                    key={id}
-                    className={receiptParticipantChipClass}
-                    style={guestVisualColorStyle({ id })}
-                    data-testid="group-revision-allocation-chip"
-                  >
-                    <span className="min-w-0 [overflow-wrap:anywhere]">{names[id] ?? t('detail.unknown')}</span>
-                    <ReceiptPartsBadge parts={parts} />
-                  </span>
-                ))}
-              </div>
-            </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-sm text-muted-foreground">{tp('partsForPeople')}</span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-11 shrink-0"
+              aria-label={tp('partsForPeople')}
+              aria-expanded={allocationEditorId === item.id}
+              aria-controls={`group-parts-editor-${item.id}`}
+              data-testid={`group-parts-open-${item.id}`}
+              disabled={mutation.isPending || stale || (partsDraftDirty && allocationEditorId !== item.id)}
+              onClick={() => openAllocationEditor(allocationEditorId === item.id ? null : item.id)}
+            >
+              <Pencil className="size-4" aria-hidden="true" />
+            </Button>
+          </div>
+          <ReceiptItemAllocations
+            group
+            itemIndex={item.id}
+            people={[
+              ...members,
+              ...Object.keys(item.parts)
+                .filter((id) => !members.some((m) => m.id === id))
+                .map((id) => ({ id, name: names[id] ?? t('detail.unknown') })),
+            ].map((person) => {
+              const amount = itemShares?.get(item.id)?.get(person.id);
+              return {
+                ...person,
+                roleIcons: (
+                  <>
+                    {person.id === initial.receipt.creatorId && (
+                      <Crown className="size-4 shrink-0" role="img" aria-label={t('receipt.authorRole')} />
+                    )}
+                    {person.id === initial.receipt.paidById && (
+                      <Banknote className="size-4 shrink-0" role="img" aria-label={t('receipt.payerRole')} />
+                    )}
+                  </>
+                ),
+                ...(amount !== undefined ? { amount: formatCents(amount) } : {}),
+              };
+            })}
+            currentCount={(person) => Number(item.parts[person.id] ?? 0)}
+            canEdit={(person) => members.some((member) => member.id === person.id)}
+            knownParts={initial.receipt.extractedData?.declaredTotalPartsByItem?.[item.id] ?? null}
+            blocked={mutation.isPending || stale || (partsDraftDirty && allocationEditorId !== item.id)}
+            saving={false}
+            open={allocationEditorId === item.id}
+            onOpenChange={(open) => openAllocationEditor(open ? item.id : null)}
+            onDraftChange={setPartsDraftDirty}
+            onSave={(portionChanges) => {
+              const next = { ...item.parts };
+              for (const { personId, parts } of portionChanges) {
+                if (parts === 0) delete next[personId];
+                else next[personId] = String(parts);
+              }
+              const known = initial.receipt.extractedData?.declaredTotalPartsByItem?.[item.id];
+              if (known !== undefined && Object.values(next).reduce((sum, n) => sum + Number(n), 0) > known) return;
+              update(set, item.id, { parts: next });
+              openAllocationEditor(null);
+            }}
+          />
+          {isNew && (
+            <Button
+              type="button"
+              variant="outline"
+              className="min-h-11 w-full"
+              disabled={partsDraftDirty}
+              onClick={() => {
+                setAdded((items) => items.filter((entry) => entry.id !== item.id));
+                if (allocationEditorId === item.id) openAllocationEditor(null);
+              }}
+            >
+              {t('receipt.remove')}
+            </Button>
           )}
         </CardContent>
       </Card>
@@ -332,6 +411,16 @@ function RevisionForm({
         </div>
       </div>
       <p className="text-sm text-muted-foreground">{t('revision.hint')}</p>
+      <GroupReceiptPaymentGroupsEditor
+        groupId={groupId}
+        receiptId={initial.receipt.id}
+        payerId={initial.receipt.paidById ?? ''}
+        members={members}
+        groups={paymentGroups}
+        editable
+        disabled={stale || mutation.isPending || partsDraftDirty}
+        onChange={setPaymentGroups}
+      />
       {existing.map((item, index) => fields(item, setExisting, index, false))}
       {added.map((item, index) => fields(item, setAdded, index, true))}
       <Button
@@ -369,7 +458,7 @@ function RevisionForm({
           </CardContent>
         </Card>
       )}
-      {!preview && (
+      {(!preview || !validGroups) && (
         <p role="status" className="text-sm text-destructive">
           {t('revision.invalid')}
         </p>
@@ -387,7 +476,7 @@ function RevisionForm({
       <Button
         type="button"
         className="min-h-11 w-full whitespace-normal"
-        disabled={!dirty || !preview || stale || mutation.isPending}
+        disabled={!dirty || !preview || !validGroups || stale || mutation.isPending || partsDraftDirty}
         onClick={() => setConfirm(true)}
         data-testid="group-revision-save"
       >

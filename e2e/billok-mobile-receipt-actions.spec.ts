@@ -744,7 +744,10 @@ test('two registered group members independently save voluntary RUB tips on a mo
     await page.goto(expenseUrl + '/edit', { waitUntil: 'networkidle' });
     await expect(page.getByTestId('group-revision-editor')).toBeVisible();
     for (const name of ['Alice', 'Bob']) {
-      const chip = page.getByTestId('group-revision-allocation-chip').filter({ hasText: name });
+      const chip = page
+        .getByTestId('group-revision-existing-0')
+        .locator('[data-testid^="member-toggle-"]')
+        .filter({ hasText: name });
       await expect(chip).toHaveCSS('background-color', draftColors.get(name)!);
       await expect(chip.locator('sup')).toHaveText('1');
     }
@@ -755,12 +758,31 @@ test('two registered group members independently save voluntary RUB tips on a mo
       await touchTarget(page.getByRole('button', { name: 'Добавить позицию' }));
     }
     await page.setViewportSize({ width: 320, height: 800 });
+    const existing = page.getByTestId('group-revision-existing-0');
+    await openParts(existing);
+    await existing.getByLabel('Количество частей для Bob').fill('3');
+    await existing.getByRole('button', { name: 'Отмена', exact: true }).click();
+    await expect(
+      existing.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }).locator('sup'),
+    ).toHaveText('1');
+    await openParts(existing);
+    await existing.getByLabel('Количество частей для Bob').fill('3');
+    await saveParts(existing);
+    await expect(
+      existing.locator('[data-testid^="member-toggle-"]').filter({ hasText: 'Bob' }).locator('sup'),
+    ).toHaveText('3');
+    await expect(existing.getByTestId('group-draft-allocation-amount').first()).toBeVisible();
+    await openParts(existing);
+    await existing.getByLabel('Количество частей для Bob').fill('1');
+    await saveParts(existing);
     await page.getByTestId('group-revision-existing-0').getByLabel('Стоимость позиции, ₽').fill('12,01');
     await page.getByRole('button', { name: 'Добавить позицию' }).click();
     const added = page.getByTestId('group-revision-new-0');
     await added.getByLabel('Название позиции').fill('Дозаказ — кофе');
     await added.getByLabel('Стоимость позиции, ₽').fill('3,50');
-    await added.getByLabel('Частей: Bob').fill('1');
+    await openParts(added);
+    await added.getByLabel('Количество частей для Bob').fill('1');
+    await saveParts(added);
     await expect(page.getByTestId('group-revision-total')).toContainText('17,01');
     await noDocumentOverflow(page);
     await page.getByTestId('group-revision-save').click();
@@ -799,6 +821,33 @@ test('two registered group members independently save voluntary RUB tips on a mo
     expect(revised).toHaveLength(1);
     expect(revised[0].id).toBe(finalized.id);
     expect(revised[0].amount).toBe(1701);
+    // Commit a real 400 RUB 1:3 revision, while preserving the original item and receipt.
+    await page.goto(expenseUrl + '/edit', { waitUntil: 'networkidle' });
+    const changed = page.getByTestId('group-revision-existing-0');
+    await changed.getByLabel('Стоимость позиции, ₽').fill('400');
+    await openParts(changed);
+    await changed.getByLabel('Количество частей для Bob').fill('3');
+    await saveParts(changed);
+    await expect(changed.getByTestId('group-draft-allocation').filter({ hasText: 'Alice' })).toContainText('100,00');
+    await expect(changed.getByTestId('group-draft-allocation').filter({ hasText: 'Bob' })).toContainText('300,00');
+    await page.getByTestId('group-revision-save').click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Сохранить изменения' }).click();
+    await expect(page).toHaveURL(new RegExp('/expenses/' + finalized.id + '$'), { timeout: 20_000 });
+    await expect(revisedDish.getByTestId('group-finalized-item-allocation').filter({ hasText: 'Alice' })).toContainText(
+      '100,00',
+    );
+    await expect(revisedDish.getByTestId('group-finalized-item-allocation').filter({ hasText: 'Bob' })).toContainText(
+      '300,00',
+    );
+    const changedReceipt = await trpcResult(
+      await browserAccountQuery(page, 'receipts.getReceiptItems', { receiptId: newReceiptId }),
+    );
+    const changedDish = changedReceipt.items.find((entry: { id: string }) => entry.id === savedItem.id);
+    expect(changedDish.totalPrice).toBe(40000);
+    expect(changedDish.assignments.map((entry: { shareOfItem: number }) => entry.shareOfItem).sort()).toEqual([1, 3]);
+    expect(changedReceipt.receipt.extractedData.personalTips).toEqual(
+      beforeRevision.receipt.extractedData.personalTips,
+    );
   } finally {
     await aliceContext.close();
   }

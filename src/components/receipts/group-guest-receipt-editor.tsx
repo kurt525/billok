@@ -1,10 +1,27 @@
 'use client';
 import { useState } from 'react';
+import { useTranslations } from 'use-intl';
+import { Pencil, Crown, Banknote } from 'lucide-react';
+import { ReceiptItemAllocations } from '@/components/guest-item-allocations';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { formatCents, centsToDecimal, parseToCents, isValidMoneyInput, MAX_MONEY_CENTS } from '@/lib/money';
-type Item = { id: string; name: string; totalPrice: number; parts: number; limit: number | null };
+type Item = {
+  id: string;
+  name: string;
+  totalPrice: number;
+  knownParts: number | null;
+  people: {
+    id: string;
+    name: string;
+    parts: number;
+    canEdit: boolean;
+    amount: number | null;
+    creator: boolean;
+    payer: boolean;
+  }[];
+};
 export function GroupGuestReceiptEditor({
   receiptId,
   items,
@@ -18,7 +35,9 @@ export function GroupGuestReceiptEditor({
   busy: boolean;
   act: (payload: unknown, success?: string) => Promise<boolean>;
 }) {
-  const [draft, setDraft] = useState<Record<string, { expectedParts: number; value: string }>>({});
+  const t = useTranslations('split.claim');
+  const e = useTranslations('expenses.receipt');
+  const [open, setOpen] = useState<{ id: string; expected: Record<string, number> } | null>(null);
   const [tipDraft, setTipDraft] = useState<string | null>(null);
   const tipValue = tipDraft ?? centsToDecimal(tip);
   const cents = parseToCents(tipValue);
@@ -28,66 +47,82 @@ export function GroupGuestReceiptEditor({
     Number.isSafeInteger(cents) &&
     cents >= 0 &&
     cents <= MAX_MONEY_CENTS;
-  const changes = items.flatMap((item) => {
-    const d = draft[item.id];
-    return d ? [{ itemId: item.id, expectedParts: d.expectedParts, parts: Number(d.value) }] : [];
-  });
-  const valid = changes.every((c) => {
-    const item = items.find((i) => i.id === c.itemId)!;
-    return (
-      /^\d{1,5}$/.test(draft[c.itemId]!.value) &&
-      Number.isSafeInteger(c.parts) &&
-      c.parts >= 0 &&
-      c.parts <= 10000 &&
-      (item.limit === null || c.parts <= item.limit)
-    );
-  });
-  const changed = changes.some((c) => c.parts !== c.expectedParts);
   return (
     <div className="space-y-3">
-      <p className="text-sm text-muted-foreground">Укажите только свои части. Ноль — не участвовали в этой позиции.</p>
-      {items.map((item) => (
-        <div key={item.id} className="min-w-0 rounded-md border p-2 space-y-1">
-          <p className="font-medium [overflow-wrap:anywhere]">{item.name}</p>
-          <p className="text-sm">Стоимость всей позиции: {formatCents(item.totalPrice)}</p>
-          <Label htmlFor={'guest-parts-' + item.id}>
-            Ваши части{item.limit !== null ? ' (доступно ' + item.limit + ')' : ''}
-          </Label>
-          <Input
-            id={'guest-parts-' + item.id}
-            inputMode="numeric"
-            value={draft[item.id]?.value ?? String(item.parts)}
-            onChange={(e) => {
-              if (/^\d{0,5}$/.test(e.target.value))
-                setDraft((old) => ({
-                  ...old,
-                  [item.id]: { expectedParts: old[item.id]?.expectedParts ?? item.parts, value: e.target.value },
-                }));
-            }}
-          />
-        </div>
-      ))}
-      <Button
-        className="w-full min-h-11 whitespace-normal"
-        type="button"
-        disabled={busy || !changed || !valid}
-        onClick={async () => {
-          if (
-            await act(
-              { action: 'parts', receiptId, changes: changes.filter((c) => c.parts !== c.expectedParts) },
-              'Ваши части сохранены',
-            )
-          )
-            setDraft({});
-        }}
-      >
-        Сохранить свои части
-      </Button>
-      {!!Object.keys(draft).length && (
-        <Button type="button" variant="ghost" className="w-full min-h-11" onClick={() => setDraft({})}>
-          Отменить изменения частей
-        </Button>
-      )}
+      {items.map((item) => {
+        const isOpen = open?.id === item.id;
+        const changeOpen = (next: boolean) =>
+          setOpen(next ? { id: item.id, expected: Object.fromEntries(item.people.map((p) => [p.id, p.parts])) } : null);
+        return (
+          <div
+            key={item.id}
+            className="min-w-0 rounded-md border p-3 space-y-1"
+            data-testid={'guest-group-dish-' + item.id}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <p className="min-w-0 font-medium [overflow-wrap:anywhere]">{item.name}</p>
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                className="size-11 shrink-0"
+                aria-label={t('partsForPeople')}
+                aria-expanded={isOpen}
+                aria-controls={'group-parts-editor-' + item.id}
+                disabled={busy}
+                onClick={() => changeOpen(!isOpen)}
+                data-testid={'group-parts-open-' + item.id}
+              >
+                <Pencil className="size-4" aria-hidden="true" />
+              </Button>
+            </div>
+            <p className="text-sm">Стоимость всей позиции: {formatCents(item.totalPrice)}</p>
+            <ReceiptItemAllocations
+              group
+              itemIndex={item.id}
+              people={item.people.map((person) => ({
+                id: person.id,
+                name: person.name,
+                roleIcons: (
+                  <>
+                    {person.creator && <Crown className="size-4 shrink-0" role="img" aria-label={e('authorRole')} />}
+                    {person.payer && <Banknote className="size-4 shrink-0" role="img" aria-label={e('payerRole')} />}
+                  </>
+                ),
+                ...(person.amount !== null ? { amount: formatCents(person.amount) } : {}),
+              }))}
+              currentCount={(person) => item.people.find((p) => p.id === person.id)?.parts ?? 0}
+              canEdit={(person) => item.people.some((p) => p.id === person.id && p.canEdit)}
+              knownParts={item.knownParts}
+              blocked={busy}
+              saving={busy}
+              open={isOpen}
+              onOpenChange={changeOpen}
+              onSave={async (changes) => {
+                if (
+                  await act(
+                    {
+                      action: 'parts',
+                      receiptId,
+                      changes: changes.map((change) => ({
+                        itemId: item.id,
+                        personId: change.personId,
+                        parts: change.parts,
+                        expectedParts:
+                          (isOpen ? open.expected[change.personId] : undefined) ??
+                          item.people.find((p) => p.id === change.personId)?.parts ??
+                          0,
+                      })),
+                    },
+                    'Части сохранены',
+                  )
+                )
+                  setOpen(null);
+              }}
+            />
+          </div>
+        );
+      })}
       <Label htmlFor={'guest-tip-' + receiptId}>Добровольные чаевые (₽)</Label>
       <Input
         id={'guest-tip-' + receiptId}

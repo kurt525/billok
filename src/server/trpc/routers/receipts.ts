@@ -765,9 +765,14 @@ export const receiptsRouter = createTRPCRouter({
               name: z.string().trim().min(1).max(200),
               quantity: z.number().int().positive().max(MAX_MONEY_CENTS),
               totalPrice: z.number().int().nonnegative().max(MAX_MONEY_CENTS),
+              people: z
+                .array(z.object({ userId: z.string(), parts: z.number().int().min(1).max(10000) }))
+                .max(100)
+                .optional(),
             }),
           )
           .max(200),
+        paymentGroups: groupReceiptPaymentGroupsSchema.optional(),
         additions: z
           .array(
             z.object({
@@ -846,6 +851,33 @@ export const receiptsRouter = createTRPCRouter({
           if (!(error instanceof RangeError)) throw error;
           throw new AppError('BAD_REQUEST', 'receiptNotReady', undefined, { cause: error });
         }
+        const paymentGroups = input.paymentGroups ?? data.paymentGroups;
+        const activeIds = new Set(members.map((member) => member.userId));
+        // Preserve historical groups when omitted. Any explicitly changed
+        // group may contain only active members and never the payer.
+        if (input.paymentGroups) {
+          const previous = new Set((data.paymentGroups ?? []).map((group) => receiptGroupsRevision([group])));
+          if (
+            input.paymentGroups.some(
+              (group) =>
+                !previous.has(receiptGroupsRevision([group])) && group.memberIds.some((id) => !activeIds.has(id)),
+            )
+          )
+            throw new AppError('BAD_REQUEST', 'assigneeNotMember');
+        }
+        const eligible = new Set([
+          expense.paidById,
+          ...activeIds,
+          ...plan.userTotals.keys(),
+          ...(data.paymentGroups ?? []).flatMap((g) => g.memberIds),
+        ]);
+        let revisedShares;
+        try {
+          revisedShares = consolidateGroupReceiptShares(plan.userTotals, paymentGroups, expense.paidById, eligible);
+        } catch (error) {
+          if (!(error instanceof RangeError)) throw error;
+          throw new AppError('BAD_REQUEST', 'receiptNotReady', undefined, { cause: error });
+        }
         for (const item of input.changes) {
           await tx.receiptItem.update({
             where: { id: item.id },
@@ -856,6 +888,25 @@ export const receiptsRouter = createTRPCRouter({
               unitPrice: Math.round(item.totalPrice / item.quantity),
             },
           });
+        }
+        // Update only explicitly changed assignments. Unchanged rows retain
+        // their original IDs. The receipt and group locks cover the entire revision.
+        for (const change of input.changes) {
+          if (!change.people) continue;
+          const before = receipt.items.find((item) => item.id === change.id)!.assignments;
+          const next = new Map(change.people.map((person) => [person.userId, person.parts]));
+          const removed = before.filter((person) => !next.has(person.userId)).map((person) => person.userId);
+          if (removed.length) {
+            await tx.receiptItemAssignment.deleteMany({ where: { receiptItemId: change.id, userId: { in: removed } } });
+          }
+          for (const [userId, parts] of next) {
+            if (before.some((person) => person.userId === userId && person.shareOfItem === parts)) continue;
+            await tx.receiptItemAssignment.upsert({
+              where: { receiptItemId_userId: { receiptItemId: change.id, userId } },
+              create: { receiptItemId: change.id, userId, shareOfItem: parts },
+              update: { shareOfItem: parts },
+            });
+          }
         }
         let sortOrder = Math.max(0, ...receipt.items.map((item) => item.sortOrder));
         for (const item of additions) {
@@ -875,21 +926,14 @@ export const receiptsRouter = createTRPCRouter({
         await tx.receipt.update({
           where: { id: receipt.id },
           data: {
-            extractedData: { ...data, subtotal: plan.itemTotal, total: plan.itemTotal } as Prisma.InputJsonValue,
+            extractedData: {
+              ...data,
+              subtotal: plan.itemTotal,
+              total: plan.itemTotal,
+              ...(input.paymentGroups !== undefined ? { paymentGroups: input.paymentGroups } : {}),
+            } as Prisma.InputJsonValue,
           },
         });
-        const eligible = new Set([
-          expense.paidById,
-          ...members.map((m) => m.userId),
-          ...plan.userTotals.keys(),
-          ...(data.paymentGroups ?? []).flatMap((g) => g.memberIds),
-        ]);
-        const revisedShares = consolidateGroupReceiptShares(
-          plan.userTotals,
-          data.paymentGroups,
-          expense.paidById,
-          eligible,
-        );
         await tx.expenseShare.deleteMany({ where: { expenseId: expense.id } });
         await tx.expenseShare.createMany({
           data: [...revisedShares].map(([userId, amount]) => ({ expenseId: expense.id, userId, amount })),

@@ -47,6 +47,49 @@ describe('shared group receipt participation', () => {
       data: [{ receiptItemId: 'dish', userId: 'guest', shareOfItem: 1 }],
     });
   });
+  test('representative can save own and represented parts but cannot authorize another recipient', async () => {
+    const { db, tx, receipt } = fixture();
+    Object.assign(receipt.extractedData, {
+      paymentGroups: [{ representativeId: 'guest', memberIds: ['guest', 'other'] }],
+      declaredTotalPartsByItem: { dish: 4 },
+    });
+    const combined = {
+      ...input,
+      changes: [
+        { itemId: 'dish', personId: 'guest', expectedParts: 0, parts: 1 },
+        { itemId: 'dish', personId: 'other', expectedParts: 0, parts: 1 },
+      ],
+    };
+    await expect(saveGroupReceiptOwnParts(tx, combined, 'other', false)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(
+      saveGroupReceiptOwnParts(
+        tx,
+        { ...input, changes: [{ ...combined.changes[0]!, personId: 'owner' }] },
+        'guest',
+        true,
+      ),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(
+      saveGroupReceiptOwnParts(
+        tx,
+        { ...combined, changes: [combined.changes[1]!, combined.changes[1]!] },
+        'guest',
+        true,
+      ),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    expect(db.receiptItemAssignment.deleteMany).not.toHaveBeenCalled();
+    await expect(saveGroupReceiptOwnParts(tx, combined, 'guest', true)).resolves.toEqual({ success: true });
+    expect(db.receiptItemAssignment.createMany).toHaveBeenCalledWith({
+      data: [
+        { receiptItemId: 'dish', userId: 'guest', shareOfItem: 1 },
+        { receiptItemId: 'dish', userId: 'other', shareOfItem: 1 },
+      ],
+    });
+    db.receiptItemAssignment.deleteMany.mockClear();
+    receipt.group.members = receipt.group.members.filter((member) => member.userId !== 'other');
+    await expect(saveGroupReceiptOwnParts(tx, combined, 'guest', true)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(db.receiptItemAssignment.deleteMany).not.toHaveBeenCalled();
+  });
   test('unselected guest or account cannot claim selected receipt', async () => {
     const { db, tx } = fixture();
     for (const guest of [true, false])

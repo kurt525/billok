@@ -5,6 +5,8 @@ import { parseExtractedData } from './json-schemas';
 import { manualExpenseBreakdown } from '@/lib/manual-expense-breakdown';
 import { isReceiptParticipant } from './group-receipt-participation';
 import { MAX_MONEY_CENTS } from '@/lib/money';
+import { canEditGroupReceiptPart } from '@/lib/group-receipt-payment-groups';
+import { calculateManualReceiptAllocation } from '@/lib/manual-receipt-split';
 
 export async function groupGuestOverview(tx: Prisma.TransactionClient, groupId: string, userId: string) {
   const [group, profile, memberships, balances, declarations, payments, expenses, receipts] = await Promise.all([
@@ -59,6 +61,7 @@ export async function groupGuestOverview(tx: Prisma.TransactionClient, groupId: 
         paidById: true,
         status: true,
         items: {
+          orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
           select: {
             id: true,
             name: true,
@@ -110,30 +113,83 @@ export async function groupGuestOverview(tx: Prisma.TransactionClient, groupId: 
         })
       : null;
     const tip = tips?.[userId] ?? 0;
+    const editable = !group.archivedAt && !receipt.expense && receipt.status === 'COMPLETED' && participates;
+    const activeIds = memberships.filter((member) => !member.removedAt).map((member) => member.userId);
+    // Only participants of this particular receipt (never unrelated members'
+    // private bills), and only display names/allocations, not payment data.
+    const receiptPeople = [
+      ...new Set(
+        [
+          userId,
+          receipt.uploadedById,
+          receipt.paidById,
+          ...(data.participantIds ?? []),
+          ...(data.paymentGroups ?? []).flatMap((g) => g.memberIds),
+          ...receipt.items.flatMap((item) => item.assignments.map((a) => a.userId)),
+        ].filter((id): id is string => !!id && names.has(id)),
+      ),
+    ];
+    let allocation: ReturnType<typeof calculateManualReceiptAllocation> | undefined;
+    if (editable && receipt.uploadedById) {
+      try {
+        allocation = calculateManualReceiptAllocation({
+          items: receipt.items,
+          assignments: receipt.items
+            .filter((item) => item.assignments.length)
+            .map((item) => ({
+              receiptItemId: item.id,
+              people: item.assignments.map((a) => ({ userId: a.userId, parts: a.shareOfItem })),
+            })),
+          creatorId: receipt.uploadedById,
+          includeItemShares: true,
+        });
+      } catch {
+        /* Do not invent amounts when the saved allocation is invalid. */
+      }
+    }
     return [
       {
         id: receipt.id,
         title: receipt.expense?.title ?? data.merchantName ?? 'Чек',
         date: receipt.expense?.expenseDate ?? receipt.createdAt,
         finalized: Boolean(receipt.expense),
-        editable: !group.archivedAt && !receipt.expense && receipt.status === 'COMPLETED' && participates,
-        editableItems:
-          !group.archivedAt && !receipt.expense && receipt.status === 'COMPLETED' && participates
-            ? receipt.items
-                .map((item) => {
-                  const own = item.assignments.find((a) => a.userId === userId)?.shareOfItem ?? 0;
-                  const others = item.assignments
-                    .filter((a) => a.userId !== userId)
-                    .reduce((sum, a) => sum + a.shareOfItem, 0);
-                  const declared = (data.declaredTotalPartsByItem as Record<string, unknown> | undefined)?.[item.id];
-                  const limit =
-                    typeof declared === 'number' && Number.isSafeInteger(declared) && declared > 0
-                      ? Math.max(0, declared - others)
-                      : null;
-                  return { id: item.id, name: item.name, totalPrice: item.totalPrice, parts: own, limit };
-                })
-                .sort((a, b) => a.name.localeCompare(b.name, 'ru'))
-            : [],
+        editable,
+        editableItems: editable
+          ? receipt.items
+              .map((item) => {
+                const rawDeclared = data.declaredTotalPartsByItem;
+                const value =
+                  rawDeclared && typeof rawDeclared === 'object' && !Array.isArray(rawDeclared)
+                    ? (rawDeclared as Record<string, unknown>)[item.id]
+                    : undefined;
+                const declared = typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
+                const people = receiptPeople.map((id) => ({
+                  id,
+                  name: names.get(id) ?? 'Участник',
+                  parts: item.assignments.find((a) => a.userId === id)?.shareOfItem ?? 0,
+                  canEdit: canEditGroupReceiptPart(activeIds, data.paymentGroups ?? [], userId, false, id),
+                  amount: allocation?.itemShares?.get(item.id)?.get(id) ?? null,
+                  creator: id === receipt.uploadedById,
+                  payer: id === receipt.paidById,
+                }));
+                // If a legacy row no longer has a membership, keep its claimed
+                // parts in the limit calculation but do not grant any access.
+                for (const assignment of item.assignments) {
+                  if (!people.some((person) => person.id === assignment.userId))
+                    people.push({
+                      id: assignment.userId,
+                      name: 'Участник',
+                      parts: assignment.shareOfItem,
+                      canEdit: false,
+                      amount: null,
+                      creator: false,
+                      payer: false,
+                    });
+                }
+                return { id: item.id, name: item.name, totalPrice: item.totalPrice, knownParts: declared, people };
+              })
+              .sort((a, b) => a.name.localeCompare(b.name, 'ru'))
+          : [],
 
         paidBy: receipt.expense?.paidById === userId || receipt.paidById === userId,
         personalAmount: breakdown?.personalTotals.get(userId) ?? null,

@@ -192,7 +192,7 @@ export function ReceiptItemAllocations({
               data-testid={group ? 'member-toggle-' + person.id : 'dish-person-' + itemIndex + '-' + index}
               aria-label={person.name + ', ' + parts + ' ' + t('allocatedPartsUnit')}
               aria-pressed={parts > 0}
-              style={editable || group ? guestVisualColorStyle(person, index) : undefined}
+              style={editable ? guestVisualColorStyle(person, index) : undefined}
               disabled={blocked || !editable || parts > 1}
               onClick={() => save([{ personId: person.id, parts: parts === 0 ? 1 : 0 }])}
               className={

@@ -15,6 +15,7 @@ export type GroupReceiptItemChange = {
   name: string;
   quantity: number;
   totalPrice: number;
+  people?: Part[] | undefined;
 };
 
 /** Plan a correction of a finalized group receipt without replacing its existing positions or portions.
@@ -49,7 +50,25 @@ export function planGroupReceiptRevision(input: {
     }
     ids.add(item.id);
   }
-  const items = [...input.original.map((item) => ({ ...item, ...changes.get(item.id) })), ...input.additions];
+  // Historical claims of departed members are immutable; the creator can
+  // correct only active participants' portions. Never drop unrelated claims.
+  for (const change of input.changes) {
+    if (!change.people) continue;
+    const before = new Map(originals.get(change.id)!.people.map((p) => [p.userId, p.parts]));
+    const after = new Map(change.people.map((p) => [p.userId, p.parts]));
+    if (after.size !== change.people.length) throw new RangeError('Duplicated portion participant');
+    for (const id of new Set([...before.keys(), ...after.keys()])) {
+      if (!input.activeMemberIds.has(id) && before.get(id) !== after.get(id))
+        throw new RangeError('Cannot change a departed or foreign participant');
+    }
+  }
+  const items = [
+    ...input.original.map((item) => {
+      const change = changes.get(item.id);
+      return change ? { ...item, ...change, people: change.people ?? item.people } : item;
+    }),
+    ...input.additions,
+  ];
   for (const item of items) {
     if (
       !item.name.trim() ||
