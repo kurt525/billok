@@ -23,7 +23,7 @@ const { authMock, ownerCheck, cookiesMock, fingerprint, proof, lock, writeAudit,
     const lock = vi.fn().mockResolvedValue([{ id: 'owner' }]);
     const tx = {
       ...models,
-      $queryRawUnsafe: lock,
+      $queryRaw: lock,
       adminAuditLog: { findMany: vi.fn().mockResolvedValue([]), create: writeAudit },
     };
     return {
@@ -111,7 +111,7 @@ describe('Issue 6.12.4.5: each administrative JSON export needs an exact one-tim
     expect(result.headers.get('cache-control')).toContain('no-store');
     expect(result.headers.get('content-disposition')).toMatch(/^attachment; filename="billok-export-/u);
     expect(transaction).toHaveBeenCalledTimes(1);
-    expect(lock).toHaveBeenCalledWith('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', 'owner');
+    expect(lock).toHaveBeenCalledWith(['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], 'owner');
     expect(proof).toHaveBeenCalledWith(tx, {
       userId: 'owner',
       action: 'ADMIN_EXPORT',

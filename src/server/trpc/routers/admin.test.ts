@@ -35,8 +35,7 @@ vi.mock('@/server/auth', () => ({
 
 // Mock Prisma client
 const mockDb = {
-  $queryRaw: vi.fn(),
-  $queryRawUnsafe: vi.fn().mockResolvedValue([]),
+  $queryRaw: vi.fn().mockResolvedValue([]),
   ownerBootstrap: {
     findUnique: vi.fn().mockResolvedValue({ userId: 'admin-1', completedAt: new Date() }),
   },
@@ -673,7 +672,7 @@ describe('registration mode', () => {
     const api = await callerAs(adminSession);
     await api.setRegistrationMode({ mode: 'closed', approvalToken: 'b'.repeat(43) });
     expect(mockDb.$transaction).toHaveBeenCalledTimes(1);
-    expect(mockDb.$queryRawUnsafe).toHaveBeenCalledWith('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', 'admin-1');
+    expect(mockDb.$queryRaw).toHaveBeenCalledWith(['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], 'admin-1');
     expect(proofConfirmation).toHaveBeenCalledWith(
       mockDb,
       expect.objectContaining({
@@ -1099,7 +1098,7 @@ describe('Issue #1 6.2: seven-day admin invitations, revocation and usage histor
         approvalToken,
       }),
     );
-    const createLockOrder = mockDb.$queryRawUnsafe.mock.invocationCallOrder[0]!;
+    const createLockOrder = mockDb.$queryRaw.mock.invocationCallOrder[0]!;
     const proofOrder = proofConfirmation.mock.invocationCallOrder[0]!;
     const createOrder = mockDb.systemInvite.create.mock.invocationCallOrder[0]!;
     expect(createLockOrder).toBeLessThan(proofOrder);
@@ -1117,8 +1116,8 @@ describe('Issue #1 6.2: seven-day admin invitations, revocation and usage histor
         approvalToken,
       }),
     );
-    expect(mockDb.$queryRawUnsafe).toHaveBeenCalledWith(
-      'SELECT id FROM "SystemInvite" WHERE id = $1 FOR UPDATE',
+    expect(mockDb.$queryRaw).toHaveBeenCalledWith(
+      ['SELECT id FROM "SystemInvite" WHERE id = ', ' FOR UPDATE'],
       invite.id,
     );
   });

@@ -1,6 +1,6 @@
 {
   "name": "billok",
-  "version": "2.4.1",
+  "version": "2.4.2",
   "description": "BillOK — ручное разделение общих чеков и расходов без OCR и AI",
   "author": "Carlos Cristobal",
   "license": "MIT",
@@ -23,7 +23,7 @@
     "dev:full": "node scripts/dev.mjs",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint --max-warnings 0",
+    "lint": "eslint --max-warnings 0 && tsx scripts/check-sql-safety.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "pr:create": "node scripts/pr-create.mjs",

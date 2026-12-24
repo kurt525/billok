@@ -169,7 +169,7 @@ function fixture(n = 2, action: OwnerPasskeyAction = 'REVOKE') {
       }),
     },
     adminAuditLog: { create: vi.fn().mockResolvedValue({ id: 'audit-owner-approval' }) },
-    $queryRawUnsafe: vi.fn().mockResolvedValue([{ id: 'owner' }]),
+    $queryRaw: vi.fn().mockResolvedValue([{ id: 'owner' }]),
     $transaction: vi.fn(async (callback: (tx: unknown) => Promise<unknown>) => callback(db)),
   };
   return { db, owner, user, keys, challengeRow, proof };
@@ -314,7 +314,7 @@ describe('Issue #1 6.10.2.2: fresh owner WebAuthn approval', () => {
     const result = await finish(db);
     expect(result.expiresInSeconds).toBe(120);
     expect(result.approvalToken).toMatch(/^[A-Za-z0-9_-]{43}$/u);
-    expect(db.$queryRawUnsafe).toHaveBeenCalledWith('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', 'owner');
+    expect(db.$queryRaw).toHaveBeenCalledWith(['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], 'owner');
     const args = vi.mocked(verifyAuthenticationResponse).mock.calls[0]![0];
     expect(args).toMatchObject({
       expectedOrigin: 'https://billok.ru',
@@ -480,14 +480,14 @@ describe('Issue #1 6.10.2.2: fresh owner WebAuthn approval', () => {
   it('6.12.8: locks platform owner identity while issuing and redeeming every signed action', async () => {
     const { db } = fixture();
     const ticket = (await finish(db)).approvalToken;
-    const bootstrapLock = 'SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE';
-    const ownerLock = 'SELECT id FROM "User" WHERE id = $1 FOR UPDATE';
-    expect(db.$queryRawUnsafe).toHaveBeenCalledWith(bootstrapLock);
-    expect(db.$queryRawUnsafe.mock.calls[0]).toEqual([ownerLock, 'owner']);
-    expect(db.$queryRawUnsafe.mock.invocationCallOrder[1]!).toBeLessThan(
+    const bootstrapLock = ['SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE'];
+    const ownerLock = ['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'];
+    expect(db.$queryRaw).toHaveBeenCalledWith(bootstrapLock);
+    expect(db.$queryRaw.mock.calls[0]).toEqual([ownerLock, 'owner']);
+    expect(db.$queryRaw.mock.invocationCallOrder[1]!).toBeLessThan(
       db.ownerPasskeyActionProof.create.mock.invocationCallOrder[0]!,
     );
-    db.$queryRawUnsafe.mockClear();
+    db.$queryRaw.mockClear();
     await consumeOwnerPasskeyActionProof(asTx(db), {
       userId: 'owner',
       action: 'REVOKE',
@@ -497,8 +497,8 @@ describe('Issue #1 6.10.2.2: fresh owner WebAuthn approval', () => {
       approvalToken: ticket,
       now,
     });
-    expect(db.$queryRawUnsafe).toHaveBeenCalledWith(bootstrapLock);
-    expect(db.$queryRawUnsafe.mock.invocationCallOrder[0]!).toBeLessThan(
+    expect(db.$queryRaw).toHaveBeenCalledWith(bootstrapLock);
+    expect(db.$queryRaw.mock.invocationCallOrder[0]!).toBeLessThan(
       db.ownerPasskeyActionProof.updateMany.mock.invocationCallOrder[0]!,
     );
   });

@@ -24,7 +24,7 @@ export async function revokeAccountAuthenticationStateInTransaction(
   if (!userId.trim()) throw new AppError('FORBIDDEN');
 
   // Locks the user row, ordering recovery operations for this account.
-  await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', userId);
+  await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
   const changed = await tx.user.updateMany({
     where: { id: userId },
     data: { sessionSecurityVersion: { increment: 1 } },

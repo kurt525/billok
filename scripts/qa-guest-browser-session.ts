@@ -68,9 +68,9 @@ export async function qaGuestBrowserSession(input: {
   process.env.DATABASE_URL = url.href;
   const { db } = await import('@/server/db');
   try {
-    const actual = await db.$queryRawUnsafe<{ name: string; usr: string; socket: boolean }[]>(
-      'SELECT current_database() AS name, current_user AS usr, inet_server_addr() IS NULL AS socket',
-    );
+    const actual = await db.$queryRaw<
+      { name: string; usr: string; socket: boolean }[]
+    >`SELECT current_database() AS name, current_user AS usr, inet_server_addr() IS NULL AS socket`;
     assert.deepEqual(actual, [{ name: 'billokqa', usr: 'billokqa', socket: true }]);
     const { POST: exchange } = await import('@/app/api/guest/session/exchange/route');
     const { POST: resume } = await import('@/app/api/guest/session/resume/route');
@@ -215,11 +215,8 @@ export async function qaGuestBrowserSession(input: {
           data: { updatedAt: receipt.updatedAt },
           select: { id: true },
         });
-        const count = await tx.$executeRawUnsafe(
-          'UPDATE "GuestSplit" SET people=jsonb_set(people,\'{1,personToken}\',to_jsonb($1::text)) WHERE id=$2',
-          rotated,
-          cloneId,
-        );
+        const count =
+          await tx.$executeRaw`UPDATE "GuestSplit" SET people=jsonb_set(people,'{1,personToken}',to_jsonb(${rotated}::text)) WHERE id=${cloneId}`;
         assert.equal(count, 1);
         await revokeGuestBrowserSessions(tx, cloneId, input.personId);
       });

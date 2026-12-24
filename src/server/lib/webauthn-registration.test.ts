@@ -81,7 +81,7 @@ function fakeDb() {
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
     },
     adminAuditLog: { create: vi.fn().mockResolvedValue({ id: 'owner-audit-1' }) },
-    $queryRawUnsafe: vi.fn().mockResolvedValue([{ id: user.id }]),
+    $queryRaw: vi.fn().mockResolvedValue([{ id: user.id }]),
     $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(db)),
   };
   return { db, entry };
@@ -295,7 +295,7 @@ describe('Issue #1 6.3.2: first WebAuthn credential requires confirmed email and
         backedUp: true,
       }),
     });
-    expect(db.$queryRawUnsafe).toHaveBeenCalledWith('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', user.id);
+    expect(db.$queryRaw).toHaveBeenCalledWith(['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], user.id);
   });
 
   it('completes initial owner bootstrap with ONE verified Passkey in the same transaction', async () => {

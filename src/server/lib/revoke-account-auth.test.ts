@@ -4,7 +4,7 @@ import { revokeAccountAuthenticationState } from './revoke-account-auth';
 
 function fixture(count = 1) {
   const tx = {
-    $queryRawUnsafe: vi.fn().mockResolvedValue([{ id: 'user-1' }]),
+    $queryRaw: vi.fn().mockResolvedValue([{ id: 'user-1' }]),
     user: { updateMany: vi.fn().mockResolvedValue({ count }) },
     webAuthnChallenge: { deleteMany: vi.fn().mockResolvedValue({ count: 2 }) },
     passkeyLoginTicket: { deleteMany: vi.fn().mockResolvedValue({ count: 3 }) },
@@ -23,7 +23,7 @@ describe('Issue #1 6.8.1.1 — internal account recovery revocation', () => {
   it('atomically increments the JWT security version and deletes prior one-time auth state', async () => {
     const { db, tx } = fixture();
     expect(await revokeAccountAuthenticationState({ db, userId: 'user-1' })).toEqual({ revoked: true });
-    expect(tx.$queryRawUnsafe).toHaveBeenCalledWith('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', 'user-1');
+    expect(tx.$queryRaw).toHaveBeenCalledWith(['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], 'user-1');
     expect(tx.user.updateMany).toHaveBeenCalledWith({
       where: { id: 'user-1' },
       data: { sessionSecurityVersion: { increment: 1 } },

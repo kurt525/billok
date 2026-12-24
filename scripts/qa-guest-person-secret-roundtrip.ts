@@ -29,10 +29,7 @@ async function main() {
       },
     });
     assert.equal((original.people as { personToken?: string }[])[0]!.personToken, personToken);
-    const stored = await db.$queryRawUnsafe<{ people: unknown }[]>(
-      'SELECT people FROM "GuestSplit" WHERE id = $1',
-      rowId,
-    );
+    const stored = await db.$queryRaw<{ people: unknown }[]>`SELECT people FROM "GuestSplit" WHERE id = ${rowId}`;
     const disk = JSON.stringify(stored[0]?.people);
     assert(!disk.includes(personToken), 'Plain bearer must never be stored in DB');
     assert(disk.includes('v1.'), 'Missing authenticated ciphertext');
@@ -50,10 +47,7 @@ async function main() {
     const actual = await db.guestSplit.findUniqueOrThrow({ where: { id: rowId }, select: { people: true } });
     assert.equal((actual.people as { personToken?: string }[])[0]!.personToken, rotated);
     assert.notEqual((actual.people as { personToken?: string }[])[0]!.personToken, personToken);
-    const persisted = await db.$queryRawUnsafe<{ people: unknown }[]>(
-      'SELECT people FROM "GuestSplit" WHERE id = $1',
-      rowId,
-    );
+    const persisted = await db.$queryRaw<{ people: unknown }[]>`SELECT people FROM "GuestSplit" WHERE id = ${rowId}`;
     assert(!JSON.stringify(persisted[0]?.people).includes(rotated), 'Rotation bearer persisted as cleartext');
     console.log('GUEST_PERSON_SECRET_PRISMA_ROUNDTRIP=PASS');
   } finally {

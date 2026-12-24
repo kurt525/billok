@@ -88,7 +88,7 @@ function fixture(count = 3, action: 'RENAME' | 'REVOKE' = 'RENAME') {
     passkeyLoginTicket: { deleteMany: vi.fn().mockResolvedValue({ count: 2 }) },
     session: { deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
     browserSession: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
-    $queryRawUnsafe: vi.fn().mockResolvedValue([{ id: 'owner' }]),
+    $queryRaw: vi.fn().mockResolvedValue([{ id: 'owner' }]),
     $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(db)),
   };
   return { db, keys, proof, user, owner };
@@ -130,7 +130,7 @@ describe('Issue #1 6.10.2.4: targeted signed Passkey management', () => {
   it('renames only the selected owner label; consumes matching proof and audits without changing sessions', async () => {
     const { db, keys } = fixture();
     expect(await rename(db)).toEqual({ renamed: true, label: 'Телефон' });
-    expect(db.$queryRawUnsafe).toHaveBeenCalledWith('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', 'owner');
+    expect(db.$queryRaw).toHaveBeenCalledWith(['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], 'owner');
     expect(keys.map((key) => key.label)).toEqual(['Телефон', 'Сохраняемый', 'Резервный']);
     expect(db.ownerPasskeyActionProof.updateMany).toHaveBeenCalledTimes(1);
     expect(db.passkeyCredential.updateMany).toHaveBeenCalledWith({

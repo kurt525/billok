@@ -53,7 +53,7 @@ export async function beginAdditionalOwnerPasskey(input: {
   const bindingHash = hashWebAuthnBinding(input.bindingSecret);
   return input.db.$transaction(async (tx) => {
     await lockOwnerApprovalSession(tx, input, false);
-    await tx.$queryRawUnsafe('SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE');
+    await tx.$queryRaw`SELECT id FROM "OwnerBootstrap" WHERE id = 1 FOR SHARE`;
     const now = input.now ?? new Date();
     const proof = await tx.ownerPasskeyActionProof.findUnique({
       where: { tokenHash },

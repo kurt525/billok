@@ -110,7 +110,7 @@ function fixture(keyCount = 1) {
       }),
     },
     adminAuditLog: { create: vi.fn().mockResolvedValue({ id: 'audit-1' }) },
-    $queryRawUnsafe: vi.fn().mockResolvedValue([{ id: 'owner-id' }]),
+    $queryRaw: vi.fn().mockResolvedValue([{ id: 'owner-id' }]),
     $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(db)),
   };
   return { db, owner, user, keys, proof, challengeRow };
@@ -281,7 +281,7 @@ describe('Issue #1 6.10.2.3: independent owner key must consume signed ADD appro
     if (typeof checked.expectedChallenge !== 'function') throw new Error('missing challenge validator');
     expect(await checked.expectedChallenge(challenge)).toBe(true);
     expect(await checked.expectedChallenge('z'.repeat(43))).toBe(false);
-    expect(db.$queryRawUnsafe).toHaveBeenCalledWith('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', 'owner-id');
+    expect(db.$queryRaw).toHaveBeenCalledWith(['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], 'owner-id');
     expect(db.ownerPasskeyActionProof.updateMany).toHaveBeenCalledOnce();
     expect(db.webAuthnChallenge.updateMany).toHaveBeenCalledOnce();
     expect(db.passkeyCredential.create).toHaveBeenCalledWith({

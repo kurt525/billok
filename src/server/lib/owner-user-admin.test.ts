@@ -79,7 +79,7 @@ function fixture() {
     session: { deleteMany: vi.fn().mockResolvedValue({ count: 3 }) },
     browserSession: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
     adminAuditLog: { create: vi.fn().mockResolvedValue({ id: 'audit' }) },
-    $queryRawUnsafe: vi.fn().mockResolvedValue([{ id: 'member-id' }]),
+    $queryRaw: vi.fn().mockResolvedValue([{ id: 'member-id' }]),
     $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(db)),
   };
   return { db, bootstrap, actor, target, rows };
@@ -179,7 +179,7 @@ describe('Issue #1 6.11: registered user management is owner-only', () => {
     const { db, target } = fixture();
     expect(await mutation(db, true)).toEqual({ suspended: true, userId: 'member-id' });
     expect(target.suspendedAt).toEqual(now);
-    expect(db.$queryRawUnsafe).toHaveBeenCalledWith('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', 'member-id');
+    expect(db.$queryRaw).toHaveBeenCalledWith(['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], 'member-id');
     expect(db.user.updateMany).toHaveBeenCalledWith({
       where: { id: 'member-id', isPlaceholder: false, suspendedAt: null },
       data: { suspendedAt: now },
@@ -260,9 +260,9 @@ describe('Issue 6.12.4.2: WebAuthn proof is mandatory and atomic for user suspen
     const { db } = fixture();
     vi.mocked(consumeOwnerPasskeyActionProof).mockClear();
     await mutation(db, true);
-    expect(db.$queryRawUnsafe.mock.calls.slice(0, 2)).toEqual([
-      ['SELECT id FROM "User" WHERE id = $1 FOR UPDATE', 'owner-id'],
-      ['SELECT id FROM "User" WHERE id = $1 FOR UPDATE', 'member-id'],
+    expect(db.$queryRaw.mock.calls.slice(0, 2)).toEqual([
+      [['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], 'owner-id'],
+      [['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], 'member-id'],
     ]);
     expect(consumeOwnerPasskeyActionProof).toHaveBeenCalledWith(
       db,

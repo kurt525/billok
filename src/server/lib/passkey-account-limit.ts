@@ -21,10 +21,7 @@ export async function assertPasskeyEnrollmentCapacity(
   purpose: 'FIRST' | 'OWNER_ADDITIONAL',
 ): Promise<{ maxActive: 1 | 3; activeCount: number }> {
   if (!userId.trim()) throw new AppError('FORBIDDEN');
-  const locked = await tx.$queryRawUnsafe<Array<{ id: string }>>(
-    'SELECT id FROM "User" WHERE id = $1 FOR UPDATE',
-    userId,
-  );
+  const locked = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
   if (locked.length !== 1) throw new AppError('FORBIDDEN');
 
   const owner = await tx.ownerBootstrap.findUnique({

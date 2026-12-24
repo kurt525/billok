@@ -34,7 +34,7 @@ vi.mock('@/server/lib/verified-account-request', () => ({
 }));
 const txMock = {
   user: { findUnique: findUser },
-  $queryRawUnsafe: lock,
+  $queryRaw: lock,
   adminAuditLog: { create: writeAudit },
 };
 vi.mock('@/server/db', () => ({
@@ -207,8 +207,8 @@ describe('Issue 6.12.3: privileged impersonation REST boundary', () => {
     }
     expect(writeAudit).not.toHaveBeenCalled();
     expect(lock.mock.calls.slice(0, 2)).toEqual([
-      ['SELECT id FROM "User" WHERE id = $1 FOR UPDATE', owner],
-      ['SELECT id FROM "User" WHERE id = $1 FOR UPDATE', target],
+      [['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], owner],
+      [['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], target],
     ]);
   });
 
@@ -235,7 +235,7 @@ describe('Issue 6.12.3: privileged impersonation REST boundary', () => {
     }
     expect(proof).not.toHaveBeenCalled();
     expect(writeAudit).not.toHaveBeenCalled();
-    expect(lock).toHaveBeenCalledWith('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', target);
+    expect(lock).toHaveBeenCalledWith(['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], target);
   });
 
   test('6.12.8: owner demotion AFTER JWT precheck cannot generate impersonation cookie', async () => {

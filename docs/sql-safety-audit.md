@@ -12,20 +12,20 @@ queryRawUnsafe получали значения отдельно от стат�
 инъекции в этих вызовах не обнаружено. Они заменены на параметризованные теги без
 изменения условий, порядка блокировок и транзакций.
 
-| Файл (относительно src/) | Исходных unsafe | Происхождение параметров |
-| --- | ---: | --- |
-| server/trpc/routers/admin.ts | 7 | Идентификаторы пользователей и действия администратора |
-| server/lib/owner-passkey-action-approval.ts | 4 | Идентификаторы владельца и сохранённых запросов |
-| server/lib/passkey-email-recovery.ts | 3 | Нормализованный email, идентификаторы из БД |
-| server/lib/passkey-login.ts | 3 | Идентификаторы пользователя и сессии |
-| server/lib/owner-passkey-management.ts | 2 | Владелец и учётные данные |
-| server/lib/owner-user-admin.ts | 2 | Идентификаторы управляемого пользователя |
-| app/api/admin/impersonate/route.ts | 2 | Идентификаторы проверенной сессии и пользователя |
-| app/api/admin/export/route.ts | 1 | Идентификатор владельца |
-| app/api/guest/[token]/events/route.ts | 1 | Проверенный гостевой контекст, идентификатор |
-| server/lib/owner-passkey-add.ts | 1 | Идентификатор владельца |
-| server/lib/passkey-account-limit.ts | 1 | Идентификатор пользователя |
-| server/lib/revoke-account-auth.ts | 1 | Идентификатор пользователя |
+| Файл (относительно src/)                    | Исходных unsafe | Происхождение параметров                               |
+| ------------------------------------------- | --------------: | ------------------------------------------------------ |
+| server/trpc/routers/admin.ts                |               7 | Идентификаторы пользователей и действия администратора |
+| server/lib/owner-passkey-action-approval.ts |               4 | Идентификаторы владельца и сохранённых запросов        |
+| server/lib/passkey-email-recovery.ts        |               3 | Нормализованный email, идентификаторы из БД            |
+| server/lib/passkey-login.ts                 |               3 | Идентификаторы пользователя и сессии                   |
+| server/lib/owner-passkey-management.ts      |               2 | Владелец и учётные данные                              |
+| server/lib/owner-user-admin.ts              |               2 | Идентификаторы управляемого пользователя               |
+| app/api/admin/impersonate/route.ts          |               2 | Идентификаторы проверенной сессии и пользователя       |
+| app/api/admin/export/route.ts               |               1 | Идентификатор владельца                                |
+| app/api/guest/[token]/events/route.ts       |               1 | Проверенный гостевой контекст, идентификатор           |
+| server/lib/owner-passkey-add.ts             |               1 | Идентификатор владельца                                |
+| server/lib/passkey-account-limit.ts         |               1 | Идентификатор пользователя                             |
+| server/lib/revoke-account-auth.ts           |               1 | Идентификатор пользователя                             |
 
 Остальные raw-пути: app/api/health/route.ts; server/lib/account-session-binding.ts,
 browser-enrollment.ts, browser-request-proof.ts, browser-session-maintenance.ts,
@@ -50,21 +50,21 @@ unusedReceipts(cutoff) возвращает Prisma.sql с фиксированн
 
 ## 2. Служебные и тестовые исключения
 
-| Путь | Классификация и граница доверия |
-| --- | --- |
-| scripts/ops/session-security-cutover.ts | Имена таблиц и фильтры из фиксированных списков; quoted проверяет формат имён; DDL из утверждённого файла, проверяемого хешем, значения маркера параметризованы. Закреплённый файл. |
-| scripts/ops/billok-db-privileges.py | Закрытые фазы prod/test, фиксированные роли; динамический DDL для каталожных идентификаторов через format %I, для литералов через %L. Административный переход, не HTTP. |
-| scripts/ops/upstream_release_migration.py, upstream_implementation_migration.py | Проверка идентификаторов БД/ролей, утверждённые имена объектов, точные хеши миграций, транзакции. Не изменены. |
-| scripts/ops/upstream_implementation_pg_ci.py | Изолированная QA-БД, снимки таблиц из закрытого списка. Закреплённый файл. |
-| scripts/qa-db-privileges.py | SQL доверенного модуля ролей и фиксированных фаз, имена таблиц получены через quote_ident из каталога изолированной БД. |
-| scripts/qa-group-receipt-migration.mjs | Параметры pg, статический SQL для проверки каскада вместо склейки имён из фиксированного списка. |
-| scripts/qa-upstream-flow.test.ts | Закреплённый QA-файл: DDL из фиксированной миграции upstream_review_implementation.sql и статические CREATE/DROP тестовых триггеров/функций на одноразовой БД. Исполнение DDL через unsafe API не допускает HTTP-значений, не переносить в приложение. |
-| scripts/qa-guest-browser-session.ts, qa-guest-person-secret-roundtrip.ts, qa-user-uuidv4-postgres.ts | Raw-вызовы заменены на теги (включая статические SAVEPOINT); тестовые значения параметризованы. |
-| scripts/qa-email-change-postgres.ts, qa-fresh-session-security.ts, qa-browser-view-run.mts, qa-private-proxy-smoke.mts, qa-session-security-cutover.mts, qa-implementation-migration.mjs, qa-upstream-release-migration.mjs | Изолированные тестовые БД, фиксированный DDL/миграции, значение отдельно от текста запросов или доверенная тестовая конфигурация. |
-| scripts/ops/upstream_release_patch.py, upstream_release_pg_qa.sh, upstream_release_migration_test.py | Утверждённые источники миграций и тестовые обёртки; не пользовательский SQL. |
-| scripts/ops/billok-data-backup.py, scripts/docker-smoke.sh, scripts/test_billok_container_isolation.py, ops/ci-runner/billok-qa-resources.py | Фиксированные служебные запросы и аргументы команд; SQL для проверки метаданных или тестового состояния. Восстановление обрабатывает доверенный архив, не пользовательский ввод. |
-| prisma/migrations, prisma/after-push, SQL-фикстуры | Исторические и статические DDL/DML, триггеры EXECUTE FUNCTION; не изменены. |
-| Docker, CI workflow | Штатные миграционные/QA-команды; закреплённые файлы и исторические переходы не изменены. |
+| Путь                                                                                                                                                                                                                        | Классификация и граница доверия                                                                                                                                                                                                                        |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| scripts/ops/session-security-cutover.ts                                                                                                                                                                                     | Имена таблиц и фильтры из фиксированных списков; quoted проверяет формат имён; DDL из утверждённого файла, проверяемого хешем, значения маркера параметризованы. Закреплённый файл.                                                                    |
+| scripts/ops/billok-db-privileges.py                                                                                                                                                                                         | Закрытые фазы prod/test, фиксированные роли; динамический DDL для каталожных идентификаторов через format %I, для литералов через %L. Административный переход, не HTTP.                                                                               |
+| scripts/ops/upstream_release_migration.py, upstream_implementation_migration.py                                                                                                                                             | Проверка идентификаторов БД/ролей, утверждённые имена объектов, точные хеши миграций, транзакции. Не изменены.                                                                                                                                         |
+| scripts/ops/upstream_implementation_pg_ci.py                                                                                                                                                                                | Изолированная QA-БД, снимки таблиц из закрытого списка. Закреплённый файл.                                                                                                                                                                             |
+| scripts/qa-db-privileges.py                                                                                                                                                                                                 | SQL доверенного модуля ролей и фиксированных фаз, имена таблиц получены через quote_ident из каталога изолированной БД.                                                                                                                                |
+| scripts/qa-group-receipt-migration.mjs                                                                                                                                                                                      | Параметры pg, статический SQL для проверки каскада вместо склейки имён из фиксированного списка.                                                                                                                                                       |
+| scripts/qa-upstream-flow.test.ts                                                                                                                                                                                            | Закреплённый QA-файл: DDL из фиксированной миграции upstream_review_implementation.sql и статические CREATE/DROP тестовых триггеров/функций на одноразовой БД. Исполнение DDL через unsafe API не допускает HTTP-значений, не переносить в приложение. |
+| scripts/qa-guest-browser-session.ts, qa-guest-person-secret-roundtrip.ts, qa-user-uuidv4-postgres.ts                                                                                                                        | Raw-вызовы заменены на теги (включая статические SAVEPOINT); тестовые значения параметризованы.                                                                                                                                                        |
+| scripts/qa-email-change-postgres.ts, qa-fresh-session-security.ts, qa-browser-view-run.mts, qa-private-proxy-smoke.mts, qa-session-security-cutover.mts, qa-implementation-migration.mjs, qa-upstream-release-migration.mjs | Изолированные тестовые БД, фиксированный DDL/миграции, значение отдельно от текста запросов или доверенная тестовая конфигурация.                                                                                                                      |
+| scripts/ops/upstream_release_patch.py, upstream_release_pg_qa.sh, upstream_release_migration_test.py                                                                                                                        | Утверждённые источники миграций и тестовые обёртки; не пользовательский SQL.                                                                                                                                                                           |
+| scripts/ops/billok-data-backup.py, scripts/docker-smoke.sh, scripts/test_billok_container_isolation.py, ops/ci-runner/billok-qa-resources.py                                                                                | Фиксированные служебные запросы и аргументы команд; SQL для проверки метаданных или тестового состояния. Восстановление обрабатывает доверенный архив, не пользовательский ввод.                                                                       |
+| prisma/migrations, prisma/after-push, SQL-фикстуры                                                                                                                                                                          | Исторические и статические DDL/DML, триггеры EXECUTE FUNCTION; не изменены.                                                                                                                                                                            |
+| Docker, CI workflow                                                                                                                                                                                                         | Штатные миграционные/QA-команды; закреплённые файлы и исторические переходы не изменены.                                                                                                                                                               |
 
 При появлении динамического идентификатора его источник должен быть ограничен
 закрытым отображением на константы либо безопасным API идентификаторов.

@@ -5,7 +5,7 @@ import { assertPasskeyEnrollmentCapacity, OWNER_PASSKEY_LIMIT, REGULAR_PASSKEY_L
 function fixture(input?: { ownerId?: string; completed?: boolean; active?: number; accountExists?: boolean }) {
   const sequence: string[] = [];
   const tx = {
-    $queryRawUnsafe: vi.fn().mockImplementation(async () => {
+    $queryRaw: vi.fn().mockImplementation(async () => {
       sequence.push('lock');
       return input?.accountExists === false ? [] : [{ id: 'user-1' }];
     }),
@@ -32,7 +32,7 @@ describe('Issue #1 6.8.1.2: one active Passkey for regular accounts', () => {
       activeCount: 0,
       maxActive: REGULAR_PASSKEY_LIMIT,
     });
-    expect(tx.$queryRawUnsafe).toHaveBeenCalledWith('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', 'user-1');
+    expect(tx.$queryRaw).toHaveBeenCalledWith(['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], 'user-1');
     expect(tx.passkeyCredential.count).toHaveBeenCalledWith({
       where: { userId: 'user-1', revokedAt: null },
     });
@@ -97,7 +97,7 @@ describe('Issue #1 6.8.1.2: one active Passkey for regular accounts', () => {
   it('fails closed for a missing user ID or a row deleted before locking', async () => {
     const { db, tx } = fixture();
     await expect(assertPasskeyEnrollmentCapacity(db, ' ', 'FIRST')).rejects.toMatchObject({ code: 'FORBIDDEN' });
-    expect(tx.$queryRawUnsafe).not.toHaveBeenCalled();
+    expect(tx.$queryRaw).not.toHaveBeenCalled();
     const missing = fixture({ accountExists: false });
     await expect(assertPasskeyEnrollmentCapacity(missing.db, 'user-1', 'FIRST')).rejects.toMatchObject({
       code: 'FORBIDDEN',

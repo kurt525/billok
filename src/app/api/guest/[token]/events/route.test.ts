@@ -8,7 +8,7 @@ const { queryRaw, account, accountLive, guest, guestLive, rate } = vi.hoisted(()
   guestLive: vi.fn(),
   rate: vi.fn(),
 }));
-vi.mock('@/server/db', () => ({ db: { $queryRawUnsafe: queryRaw } }));
+vi.mock('@/server/db', () => ({ db: { $queryRaw: queryRaw } }));
 vi.mock('@/server/lib/verified-account-request', () => ({
   verifiedAccountRequest: account,
   recheckVerifiedAccountRequest: accountLive,

@@ -17,10 +17,9 @@ const streamsPerToken = new Map<string, number>();
 let allStreams = 0;
 type Snapshot = { id: string; version: string; expiresAt: Date; userId: string | null };
 async function sessionRevision(digest: string): Promise<Snapshot | null> {
-  const rows = await db.$queryRawUnsafe<Snapshot[]>(
-    'SELECT id, xmin::text AS "version", "expiresAt", "userId" FROM "GuestSplit" WHERE "shareToken" = $1 LIMIT 1',
-    digest,
-  );
+  const rows = await db.$queryRaw<
+    Snapshot[]
+  >`SELECT id, xmin::text AS "version", "expiresAt", "userId" FROM "GuestSplit" WHERE "shareToken" = ${digest} LIMIT 1`;
   return rows[0] ?? null;
 }
 const denied = () => new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store, private' } });

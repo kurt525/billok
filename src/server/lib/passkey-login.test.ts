@@ -108,7 +108,7 @@ function fixture() {
         .mockResolvedValue({ protocolVersion: 2, migrationId: randomUUID(), invariantHash: 'a'.repeat(64) }),
     },
     browserSession: { create: vi.fn().mockResolvedValue({}) },
-    $queryRawUnsafe: vi.fn().mockResolvedValue([{ id: passkey.id }]),
+    $queryRaw: vi.fn().mockResolvedValue([{ id: passkey.id }]),
     $transaction: vi.fn(async (cb: (tx: unknown) => Promise<unknown>) => cb(db)),
   };
   return { db, user, passkey, request, proof };
@@ -314,9 +314,9 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
       },
     });
     expect(JSON.stringify(db.passkeyLoginTicket.create.mock.calls)).not.toContain(result.loginTicket);
-    expect(db.$queryRawUnsafe.mock.calls).toEqual([
-      ['SELECT id FROM "User" WHERE id = $1 FOR UPDATE', passkey.user.id],
-      ['SELECT id FROM "PasskeyCredential" WHERE id = $1 FOR UPDATE', passkey.id],
+    expect(db.$queryRaw.mock.calls).toEqual([
+      [['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], passkey.user.id],
+      [['SELECT id FROM "PasskeyCredential" WHERE id = ', ' FOR UPDATE'], passkey.id],
     ]);
   });
 
@@ -374,7 +374,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
     });
     expect(redeemed).not.toHaveProperty('locale');
     expect(db.user.findUnique.mock.calls[0]![0].select).not.toHaveProperty('locale');
-    expect(db.$queryRawUnsafe).toHaveBeenCalledWith('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', proof.userId);
+    expect(db.$queryRaw).toHaveBeenCalledWith(['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], proof.userId);
     expect(db.passkeyLoginTicket.updateMany).toHaveBeenCalledWith({
       where: {
         id: proof.id,
@@ -442,7 +442,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
 
   it('rechecks the account after taking the User lock before credential lock', async () => {
     const { db, passkey, user } = fixture();
-    db.$queryRawUnsafe.mockImplementationOnce(async () => {
+    db.$queryRaw.mockImplementationOnce(async () => {
       Object.assign(user, { suspendedAt: now });
       return [{ id: user.id }];
     });
@@ -456,7 +456,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
         env,
       }),
     ).rejects.toMatchObject({ code: 'FORBIDDEN' });
-    expect(db.$queryRawUnsafe.mock.calls[0]).toEqual(['SELECT id FROM "User" WHERE id = $1 FOR UPDATE', user.id]);
+    expect(db.$queryRaw.mock.calls[0]).toEqual([['SELECT id FROM "User" WHERE id = ', ' FOR UPDATE'], user.id]);
     expect(db.passkeyLoginTicket.create).not.toHaveBeenCalled();
     expect(db.webAuthnChallenge.updateMany).not.toHaveBeenCalled();
     expect(passkey.revokedAt).toBeNull();
@@ -466,7 +466,7 @@ describe('Issue #1 6.3.2.2: browser-bound passkey authentication', () => {
     const { db, user, proof } = fixture();
     const token = 'y'.repeat(43);
     proof.tokenHash = hash(token);
-    db.$queryRawUnsafe.mockImplementationOnce(async () => {
+    db.$queryRaw.mockImplementationOnce(async () => {
       Object.assign(user, { suspendedAt: now });
       return [{ id: user.id }];
     });

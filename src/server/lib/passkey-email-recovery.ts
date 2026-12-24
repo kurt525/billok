@@ -95,7 +95,7 @@ export async function requestPasskeyRecovery(input: {
   url.searchParams.set('token', token);
   // A new request invalidates older outstanding recovery links for this user.
   const created = await input.db.$transaction(async (tx) => {
-    await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', user.id);
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${user.id} FOR UPDATE`;
     // An account's email, owner binding, verification or key count may have
     // changed since the public lookup. Revalidate AFTER the user row lock,
     // before minting any token or deciding where to send the email.
@@ -242,7 +242,7 @@ export async function beginPasskeyRecovery(input: {
   });
   const bindingHash = hashWebAuthnBinding(input.bindingSecret);
   await input.db.$transaction(async (tx) => {
-    await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', request.userId);
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${request.userId} FOR UPDATE`;
     const current = await tx.passkeyRecoveryRequest.findUnique({ where: { id: request.id } });
     if (
       !current ||
@@ -339,7 +339,7 @@ export async function finishPasskeyRecovery(input: {
   let ownerRecovered = false;
   try {
     await input.db.$transaction(async (tx) => {
-      await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', request.userId);
+      await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${request.userId} FOR UPDATE`;
       const current = await tx.passkeyRecoveryRequest.findUnique({
         where: { id: request.id },
         include: { user: { select: { email: true, emailVerified: true, suspendedAt: true, isPlaceholder: true } } },

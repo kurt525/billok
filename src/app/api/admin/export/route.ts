@@ -45,7 +45,7 @@ async function performAuditedOwnerPost(req: Request, session: Session | null) {
     const { sessionHash, account } = await verifiedOwnerApproval(db, req, session.user.id);
     const exportData = await db.$transaction(
       async (tx) => {
-        await tx.$queryRawUnsafe('SELECT id FROM "User" WHERE id = $1 FOR UPDATE', session.user.id);
+        await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${session.user.id} FOR UPDATE`;
         await requireOwner(tx, session.user.id);
         await consumeOwnerPasskeyActionProof(tx, {
           userId: session.user.id,
