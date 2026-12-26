@@ -2,6 +2,7 @@
 
 import { GroupReceiptParticipantPicker } from '@/components/receipts/group-receipt-participant-picker';
 
+import { canEditGroupReceiptPart } from '@/lib/group-receipt-payment-groups';
 import { GroupReceiptPaymentGroupsEditor } from './group-receipt-payment-groups';
 
 import { useState, useEffect, useMemo } from 'react';
@@ -68,9 +69,9 @@ export function ItemAssignment({
   const [localAssignments, setAssignments] = useState<Assignments>({});
   const [claimsDirty, setClaimsDirty] = useState(false);
   const [savedAssignmentsRevision, setSavedAssignmentsRevision] = useState('');
-  const [ownDraft, setOwnDraft] = useState<Record<string, { expectedParts: number; parts: number; selected: boolean }>>(
-    {},
-  );
+  const [ownDraft, setOwnDraft] = useState<
+    Record<string, Record<string, { expectedParts: number; parts: number; selected: boolean }>>
+  >({});
   // A changed item, consumer or portion invalidates a previous confirmation.
   const [approvedPartsSnapshot, setApprovedPartsSnapshot] = useState<{
     parts: string;
@@ -247,29 +248,40 @@ export function ItemAssignment({
     for (const item of items) {
       selected[item.id] = new Set(item.assignments.map((a) => a.userId));
       counts[item.id] = Object.fromEntries(item.assignments.map((a) => [a.userId, a.shareOfItem]));
-      const draft = ownDraft[item.id];
-      if (currentUserId && draft) {
+      for (const [personId, draft] of Object.entries(ownDraft[item.id] ?? {})) {
         if (draft.selected) {
-          selected[item.id]!.add(currentUserId);
-          counts[item.id]![currentUserId] = draft.parts;
+          selected[item.id]!.add(personId);
+          counts[item.id]![personId] = draft.parts;
         } else {
-          selected[item.id]!.delete(currentUserId);
-          delete counts[item.id]![currentUserId];
+          selected[item.id]!.delete(personId);
+          delete counts[item.id]![personId];
         }
       }
     }
     return { selected, counts };
-  }, [items, ownDraft, currentUserId]);
+  }, [items, ownDraft]);
   const assignments = isParticipant ? participantClaims.selected : localAssignments;
   const partsByItem = isParticipant ? participantClaims.counts : localPartsByItem;
 
-  function changeOwnPart(itemId: string, selected: boolean, parts: number) {
-    if (!currentUserId || !isParticipant) return;
+  function canEditPart(personId: string) {
+    return canEditGroupReceiptPart(
+      members.map((member) => member.id),
+      extracted?.paymentGroups ?? [],
+      currentUserId ?? null,
+      isManualCreator,
+      personId,
+    );
+  }
+  function changeOwnPart(itemId: string, personId: string, selected: boolean, parts: number) {
+    if (!currentUserId || !isParticipant || !canEditPart(personId)) return;
     const saved =
-      items.find((item) => item.id === itemId)?.assignments.find((a) => a.userId === currentUserId)?.shareOfItem ?? 0;
+      items.find((item) => item.id === itemId)?.assignments.find((a) => a.userId === personId)?.shareOfItem ?? 0;
     setOwnDraft((previous) => ({
       ...previous,
-      [itemId]: { expectedParts: previous[itemId]?.expectedParts ?? saved, selected, parts },
+      [itemId]: {
+        ...previous[itemId],
+        [personId]: { expectedParts: previous[itemId]?.[personId]?.expectedParts ?? saved, selected, parts },
+      },
     }));
   }
 
@@ -314,7 +326,7 @@ export function ItemAssignment({
   // The different key types make a shared abstraction more complex than the duplication.
   function setItemPart(itemId: string, userId: string, parts: number) {
     if (isParticipant) {
-      if (userId === currentUserId) changeOwnPart(itemId, parts !== 0, parts);
+      changeOwnPart(itemId, userId, parts !== 0, parts);
       return;
     }
     if (!isManualCreator && userId !== currentUserId) return;
@@ -595,11 +607,14 @@ export function ItemAssignment({
     if (partsDraftDirty) return;
     if (isParticipant) {
       const changes = Object.entries(ownDraft)
-        .map(([itemId, draft]) => ({
-          itemId,
-          expectedParts: draft.expectedParts,
-          parts: draft.selected ? draft.parts : 0,
-        }))
+        .flatMap(([itemId, drafts]) =>
+          Object.entries(drafts).map(([personId, draft]) => ({
+            itemId,
+            personId,
+            expectedParts: draft.expectedParts,
+            parts: draft.selected ? draft.parts : 0,
+          })),
+        )
         .filter((change) => change.expectedParts !== change.parts);
       if (changes.length) saveOwnParts.mutate({ groupId, receiptId, changes });
       else onSaveForLater?.();
@@ -1089,7 +1104,7 @@ export function ItemAssignment({
                     };
                   })}
                   currentCount={(person) => (assigned.has(person.id) ? (partsByItem[item.id]?.[person.id] ?? 1) : 0)}
-                  canEdit={(person) => isManualCreator || person.id === currentUserId}
+                  canEdit={(person) => canEditPart(person.id)}
                   knownParts={savedTotalParts}
                   blocked={false}
                   saving={false}
@@ -1100,10 +1115,7 @@ export function ItemAssignment({
                     // Validate the entire edit before committing any local parts.
                     const allowed = changes.every(
                       ({ personId, parts }) =>
-                        (isManualCreator || personId === currentUserId) &&
-                        Number.isSafeInteger(parts) &&
-                        parts >= 0 &&
-                        parts <= 10000,
+                        canEditPart(personId) && Number.isSafeInteger(parts) && parts >= 0 && parts <= 10000,
                     );
                     if (!allowed) return;
                     const next = new Map([...assigned].map((id) => [id, partsByItem[item.id]?.[id] ?? 1]));

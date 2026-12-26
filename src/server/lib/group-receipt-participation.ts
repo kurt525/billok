@@ -5,12 +5,14 @@ import { lockActiveGroup } from './group-balances';
 import { parseExtractedData, type ExtractedData } from './json-schemas';
 import { manualKnownPartsBalance } from '@/lib/manual-known-parts';
 import { MAX_MONEY_CENTS } from '@/lib/money';
+import { canEditGroupReceiptPart } from '@/lib/group-receipt-payment-groups';
 
 export const receiptParticipantIdsSchema = z.array(z.string().min(1).max(64)).max(500);
 export const ownPartsChangesSchema = z
   .array(
     z.strictObject({
       itemId: z.string().min(1).max(64),
+      personId: z.string().min(1).max(64).optional(),
       expectedParts: z.number().int().min(0).max(10000),
       parts: z.number().int().min(0).max(10000),
     }),
@@ -69,23 +71,31 @@ export async function saveGroupReceiptOwnParts(
   if (await tx.expense.findUnique({ where: { receiptId: receipt.id } }))
     throw new AppError('BAD_REQUEST', 'receiptAlreadyHasExpense');
   const items = receipt.items;
-  const changes = new Map(input.changes.map((change) => [change.itemId, change]));
+  const active = receipt.group.members.map((member) => member.userId);
+  const changes = input.changes.map((change) => ({ ...change, userId: change.personId ?? actorId }));
   if (
-    changes.size !== input.changes.length ||
-    input.changes.some((change) => !items.some((item) => item.id === change.itemId))
+    changes.some((change) => !canEditGroupReceiptPart(active, data.paymentGroups ?? [], actorId, false, change.userId))
   )
-    throw new AppError('BAD_REQUEST', 'receiptNotReady');
+    throw new AppError('FORBIDDEN');
+  const changesByItem = new Map<string, Map<string, (typeof changes)[number]>>();
+  for (const change of changes) {
+    if (!items.some((item) => item.id === change.itemId)) throw new AppError('BAD_REQUEST', 'receiptNotReady');
+    const changed = changesByItem.get(change.itemId) ?? new Map();
+    if (changed.has(change.userId)) throw new AppError('BAD_REQUEST', 'receiptNotReady');
+    changed.set(change.userId, change);
+    changesByItem.set(change.itemId, changed);
+  }
   for (const item of items) {
-    const change = changes.get(item.id);
-    if (!change) continue;
-    const currentParts = item.assignments.find((a) => a.userId === actorId)?.shareOfItem ?? 0;
-    if (currentParts !== change.expectedParts && currentParts !== change.parts)
-      throw new AppError('CONFLICT', 'receiptFinalizationChanged');
+    for (const change of changesByItem.get(item.id)?.values() ?? []) {
+      const currentParts = item.assignments.find((a) => a.userId === change.userId)?.shareOfItem ?? 0;
+      if (currentParts !== change.expectedParts && currentParts !== change.parts)
+        throw new AppError('CONFLICT', 'receiptFinalizationChanged');
+    }
   }
   const assignments = items.map((item) => {
-    const change = changes.get(item.id);
-    const parts = item.assignments.filter((a) => !change || a.userId !== actorId).map((a) => a.shareOfItem);
-    if (change && change.parts > 0) parts.push(change.parts);
+    const changed = changesByItem.get(item.id);
+    const parts = item.assignments.filter((a) => !changed?.has(a.userId)).map((a) => a.shareOfItem);
+    for (const change of changed?.values() ?? []) if (change.parts > 0) parts.push(change.parts);
     return { receiptItemId: item.id, parts };
   });
   let known;
@@ -99,10 +109,17 @@ export async function saveGroupReceiptOwnParts(
     throw new AppError('BAD_REQUEST', 'receiptNotReady', undefined, { cause: error });
   }
   if (known.overclaimed) throw new AppError('PRECONDITION_FAILED', 'receiptKnownPartsOverclaimed');
-  await tx.receiptItemAssignment.deleteMany({ where: { userId: actorId, receiptItemId: { in: [...changes.keys()] } } });
-  const own = input.changes
+  for (const userId of new Set(changes.map((change) => change.userId))) {
+    await tx.receiptItemAssignment.deleteMany({
+      where: {
+        userId,
+        receiptItemId: { in: changes.filter((change) => change.userId === userId).map((change) => change.itemId) },
+      },
+    });
+  }
+  const own = changes
     .filter((c) => c.parts > 0)
-    .map((c) => ({ receiptItemId: c.itemId, userId: actorId, shareOfItem: c.parts }));
+    .map((c) => ({ receiptItemId: c.itemId, userId: c.userId, shareOfItem: c.parts }));
   if (own.length) await tx.receiptItemAssignment.createMany({ data: own });
   return { success: true };
 }

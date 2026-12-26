@@ -16,6 +16,8 @@ export function GroupReceiptPaymentGroupsEditor({
   members,
   groups,
   editable,
+  onChange,
+  disabled = false,
 }: {
   groupId: string;
   receiptId: string;
@@ -23,12 +25,15 @@ export function GroupReceiptPaymentGroupsEditor({
   members: { id: string; name: string | null }[];
   groups: GroupReceiptPaymentGroups;
   editable: boolean;
+  onChange?: (groups: GroupReceiptPaymentGroups) => void;
+  disabled?: boolean;
 }) {
   const t = useTranslations('split.claim');
   const e = useTranslations('expenses.receipt');
   const utils = trpc.useUtils();
   const [leader, setLeader] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
+  const [editing, setEditing] = useState<{ representativeId: string; memberIds: string[] } | null>(null);
   const occupied = new Set(groups.flatMap((g) => g.memberIds));
   const free = members.filter((m) => m.id !== payerId && !occupied.has(m.id));
   const activeLeader = free.some((m) => m.id === leader) ? leader : (free[0]?.id ?? '');
@@ -46,7 +51,15 @@ export function GroupReceiptPaymentGroupsEditor({
       toast.error(t('paymentGroupSaveFailed'));
     },
   });
-  const write = (next: GroupReceiptPaymentGroups) =>
+  const write = (next: GroupReceiptPaymentGroups) => {
+    if (disabled || save.isPending) return;
+    if (onChange) {
+      onChange(next);
+      setLeader('');
+      setSelected([]);
+      setEditing(null);
+      return;
+    }
     save.mutate({
       groupId,
       receiptId,
@@ -54,7 +67,9 @@ export function GroupReceiptPaymentGroupsEditor({
       groups: next,
       expectedGroupRevision: receiptGroupsRevision(groups),
     });
-  if (!groups.length && (!editable || free.length < 2)) return null;
+    setEditing(null);
+  };
+  if (!groups.length && (!editable || (!onChange && free.length < 2))) return null;
   return (
     <Card>
       <CardContent className="min-w-0 space-y-3 pt-4" data-testid="group-receipt-payment-groups">
@@ -73,7 +88,7 @@ export function GroupReceiptPaymentGroupsEditor({
                   aria-label={t('paymentGroupChooseResponsible')}
                   className="min-h-11 w-full min-w-0 rounded-md border bg-background p-2"
                   value={g.representativeId}
-                  disabled={save.isPending}
+                  disabled={disabled || save.isPending}
                   onChange={(event) =>
                     write(groups.map((other) => (other === g ? { ...g, representativeId: event.target.value } : other)))
                   }
@@ -88,7 +103,60 @@ export function GroupReceiptPaymentGroupsEditor({
                   type="button"
                   variant="outline"
                   className="min-h-11 max-w-full whitespace-normal"
-                  disabled={save.isPending}
+                  disabled={disabled || save.isPending}
+                  onClick={() => setEditing({ representativeId: g.representativeId, memberIds: [...g.memberIds] })}
+                >
+                  {e('editPaymentGroupMembers')}
+                </Button>
+                {editing?.representativeId === g.representativeId && (
+                  <div className="space-y-2 border-t pt-2">
+                    {members
+                      .filter(
+                        (member) =>
+                          member.id !== payerId && (g.memberIds.includes(member.id) || !occupied.has(member.id)),
+                      )
+                      .map((member) => (
+                        <label
+                          key={member.id}
+                          className="flex min-h-11 items-center gap-2 text-sm [overflow-wrap:anywhere]"
+                        >
+                          <input
+                            type="checkbox"
+                            className="size-5 shrink-0"
+                            checked={editing.memberIds.includes(member.id)}
+                            disabled={disabled || save.isPending || member.id === g.representativeId}
+                            onChange={(event) =>
+                              setEditing({
+                                ...editing,
+                                memberIds: event.target.checked
+                                  ? [...editing.memberIds, member.id]
+                                  : editing.memberIds.filter((id) => id !== member.id),
+                              })
+                            }
+                          />
+                          {name(member.id)}
+                        </label>
+                      ))}
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        className="min-h-11"
+                        disabled={disabled || save.isPending || editing.memberIds.length < 2}
+                        onClick={() => write(groups.map((other) => (other === g ? editing : other)))}
+                      >
+                        {e('save')}
+                      </Button>
+                      <Button type="button" variant="outline" className="min-h-11" onClick={() => setEditing(null)}>
+                        {e('cancel')}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="min-h-11 max-w-full whitespace-normal"
+                  disabled={disabled || save.isPending}
                   onClick={() => write(groups.filter((other) => other !== g))}
                 >
                   {t('paymentGroupDissolve')}
@@ -97,6 +165,9 @@ export function GroupReceiptPaymentGroupsEditor({
             )}
           </div>
         ))}
+        {editable && (!payerId || free.length < 2) && (
+          <p className="text-sm text-muted-foreground">{e('paymentGroupUnavailable')}</p>
+        )}
         {editable && payerId && free.length >= 2 && (
           <div className="space-y-2">
             <Label htmlFor="group-receipt-leader">{t('paymentGroupChooseResponsible')}</Label>
@@ -105,7 +176,7 @@ export function GroupReceiptPaymentGroupsEditor({
               className="min-h-11 w-full min-w-0 rounded-md border bg-background p-2"
               value={activeLeader}
               onChange={(event) => setLeader(event.target.value)}
-              disabled={save.isPending}
+              disabled={disabled || save.isPending}
             >
               {free.map((m) => (
                 <option key={m.id} value={m.id}>
@@ -122,7 +193,7 @@ export function GroupReceiptPaymentGroupsEditor({
                     type="checkbox"
                     className="size-5 shrink-0"
                     checked={others.includes(m.id)}
-                    disabled={save.isPending}
+                    disabled={disabled || save.isPending}
                     onChange={(event) =>
                       setSelected((ids) => (event.target.checked ? [...ids, m.id] : ids.filter((id) => id !== m.id)))
                     }
@@ -133,7 +204,7 @@ export function GroupReceiptPaymentGroupsEditor({
             <Button
               type="button"
               className="min-h-11 w-full whitespace-normal"
-              disabled={!others.length || save.isPending}
+              disabled={disabled || !others.length || save.isPending}
               onClick={() =>
                 write([...groups, { representativeId: activeLeader, memberIds: [activeLeader, ...others] }])
               }

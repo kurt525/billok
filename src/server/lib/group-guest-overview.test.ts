@@ -73,5 +73,44 @@ describe('group guest personal overview', () => {
     });
     expect(view.receipts[0]!.editableItems.map((i) => i.name)).toContain('Чужое блюдо');
     expect(JSON.stringify(view)).not.toContain('Чужой чек');
+    const grouped = receipt('own', 'guest', 'Мой чек');
+    Object.assign(grouped.extractedData, {
+      participantIds: ['guest', 'other'],
+      paymentGroups: [{ representativeId: 'guest', memberIds: ['guest', 'other'] }],
+    });
+    grouped.items = [
+      {
+        id: 'dish',
+        name: 'Пицца',
+        totalPrice: 40000,
+        assignments: [
+          { userId: 'guest', shareOfItem: 1 },
+          { userId: 'other', shareOfItem: 3 },
+        ],
+      },
+    ];
+    tx.receipt.findMany.mockResolvedValue([grouped]);
+    tx.groupMember.findMany.mockResolvedValue([
+      { userId: 'guest', removedAt: null, user: { name: 'Гость' } },
+      { userId: 'other', removedAt: null, user: { name: 'Другой' } },
+      { userId: 'owner', removedAt: null, user: { name: 'Автор' } },
+    ]);
+    tx.expense.findMany.mockResolvedValue([]);
+    tx.settlement.findMany.mockResolvedValue([]);
+    const represented = await groupGuestOverview(tx as unknown as Prisma.TransactionClient, 'g1', 'guest');
+    expect(represented.receipts[0]!.editableItems[0]!.people).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'guest', canEdit: true, amount: 10000 }),
+        expect.objectContaining({ id: 'other', canEdit: true, amount: 30000 }),
+        expect.objectContaining({ id: 'owner', canEdit: false, amount: null }),
+      ]),
+    );
+    const ordinary = await groupGuestOverview(tx as unknown as Prisma.TransactionClient, 'g1', 'other');
+    expect(ordinary.receipts[0]!.editableItems[0]!.people).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'guest', canEdit: false, amount: 10000 }),
+        expect.objectContaining({ id: 'other', canEdit: true, amount: 30000 }),
+      ]),
+    );
   });
 });

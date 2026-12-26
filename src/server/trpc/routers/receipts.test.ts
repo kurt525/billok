@@ -20,7 +20,7 @@ const mockDb = {
     deleteMany: vi.fn(),
   },
   receiptItem: { findUnique: vi.fn(), findFirst: vi.fn(), create: vi.fn(), update: vi.fn(), deleteMany: vi.fn() },
-  receiptItemAssignment: { deleteMany: vi.fn(), createMany: vi.fn(), findMany: vi.fn() },
+  receiptItemAssignment: { deleteMany: vi.fn(), createMany: vi.fn(), findMany: vi.fn(), upsert: vi.fn() },
   expense: { create: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
   expenseShare: { deleteMany: vi.fn(), createMany: vi.fn() },
   guestSplit: { findMany: vi.fn() },
@@ -1525,6 +1525,83 @@ describe('TASK-BILLOK-027: atomic correction of a finalized group receipt', () =
       data: expect.arrayContaining([{ expenseId: 'e1', userId: 'u2', amount: 161000 }]),
     });
   });
+  test('atomically changes existing parts and recalculates shares while keeping expense identity', async () => {
+    const req = await input();
+    await expect(
+      (await caller()).reviseFinalized({
+        ...req,
+        additions: [],
+        changes: [
+          {
+            ...req.changes[0]!,
+            people: [
+              { userId: 'u1', parts: 1 },
+              { userId: 'u2', parts: 1 },
+            ],
+          },
+        ],
+      }),
+    ).resolves.toEqual({ receiptId: 'r1', expenseId: 'e1', amount: 126000 });
+    expect(mockDb.receiptItemAssignment.upsert).toHaveBeenCalledWith({
+      where: { receiptItemId_userId: { receiptItemId: 'i1', userId: 'u2' } },
+      create: { receiptItemId: 'i1', userId: 'u2', shareOfItem: 1 },
+      update: { shareOfItem: 1 },
+    });
+    expect(mockDb.expenseShare.createMany).toHaveBeenCalledWith({
+      data: expect.arrayContaining([
+        { expenseId: 'e1', userId: 'u1', amount: 62500 },
+        { expenseId: 'e1', userId: 'u2', amount: 63500 },
+      ]),
+    });
+  });
+
+  test('consolidates new receipt-only payment group with changed parts and preserves the same expense', async () => {
+    mockDb.groupMember.findMany.mockResolvedValue([{ userId: 'u1' }, { userId: 'u2' }, { userId: 'u3' }]);
+    const req = await input();
+    await expect(
+      (await caller()).reviseFinalized({
+        ...req,
+        additions: [],
+        changes: [
+          {
+            ...req.changes[0]!,
+            people: [
+              { userId: 'u2', parts: 1 },
+              { userId: 'u3', parts: 1 },
+            ],
+          },
+        ],
+        paymentGroups: [{ representativeId: 'u3', memberIds: ['u2', 'u3'] }],
+      }),
+    ).resolves.toEqual({ receiptId: 'r1', expenseId: 'e1', amount: 126000 });
+    expect(mockDb.receipt.update).toHaveBeenCalledWith({
+      where: { id: 'r1' },
+      data: {
+        extractedData: expect.objectContaining({
+          paymentGroups: [{ representativeId: 'u3', memberIds: ['u2', 'u3'] }],
+          personalTips: { u2: 1000 },
+        }),
+      },
+    });
+    expect(mockDb.expenseShare.createMany).toHaveBeenCalledWith({
+      data: expect.arrayContaining([{ expenseId: 'e1', userId: 'u3', amount: 126000 }]),
+    });
+  });
+  test('refuses payer or foreign group member before any writes', async () => {
+    const req = await input();
+    for (const groups of [
+      [{ representativeId: 'u2', memberIds: ['u1', 'u2'] }],
+      [{ representativeId: 'u2', memberIds: ['u2', 'foreign'] }],
+    ]) {
+      await expect((await caller()).reviseFinalized({ ...req, paymentGroups: groups })).rejects.toMatchObject({
+        code: 'BAD_REQUEST',
+      });
+    }
+    expect(mockDb.receiptItem.update).not.toHaveBeenCalled();
+    expect(mockDb.receipt.update).not.toHaveBeenCalled();
+    expect(mockDb.expenseShare.deleteMany).not.toHaveBeenCalled();
+  });
+
   test.each([
     [null, 'NOT_FOUND'],
     [{ ...receipt, groupId: 'other' }, 'NOT_FOUND'],

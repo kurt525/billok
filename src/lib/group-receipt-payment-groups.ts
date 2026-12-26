@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { canEditReceiptPerson } from './guest-receipt-presentation';
 import { setReceiptPaymentGroups, type ReceiptPaymentPerson } from './receipt-payment-groups';
 
 export const groupReceiptPaymentGroupsSchema = z
@@ -42,4 +43,21 @@ export function consolidateGroupReceiptShares(
   } catch (error) {
     throw new RangeError('Invalid receipt payment groups', { cause: error });
   }
+}
+
+/** Shared authorization for group draft allocations. Only an active representative
+ * may allocate for other members of their own receipt payment group. */
+export function canEditGroupReceiptPart(
+  activeIds: readonly string[],
+  groups: GroupReceiptPaymentGroups,
+  actorId: string | null,
+  creator: boolean,
+  targetId: string,
+): boolean {
+  if (!actorId || !activeIds.includes(actorId) || !activeIds.includes(targetId)) return false;
+  const people = activeIds.map((id) => {
+    const group = groups.find((entry) => entry.memberIds.includes(id));
+    return { id, ...(group ? { paymentGroupRepresentativeId: group.representativeId } : {}) };
+  });
+  return canEditReceiptPerson(people, actorId, creator, targetId);
 }

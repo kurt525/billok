@@ -4006,17 +4006,21 @@ test('permanent group guest link supports private receipt participation and revo
     await page.goto('/split/group/' + linkId + '#' + secret);
     await expect(page.getByText('Общее блюдо', { exact: true })).toBeVisible();
     await expect(page.getByText('Постороннее блюдо', { exact: true })).toHaveCount(0);
-    const parts = page.getByLabel('Ваши части');
+    const dishCard = page.getByTestId('guest-group-dish-' + dish.id);
+    const pencil = dishCard.getByTestId('group-parts-open-' + dish.id);
+    await pencil.click();
+    const parts = dishCard.getByLabel('Количество частей для Гость группы');
     await expect(parts).toHaveValue('0');
     await expect.poll(() => new URL(page.url()).hash).toBe('');
     // Reopening a valid link in the same tab must revalidate it, even
     // though its pathname has not changed. The secret is stripped again.
     await page.goto('/split/group/' + linkId + '#' + secret);
     await expect.poll(() => new URL(page.url()).hash).toBe('');
+    await pencil.click();
     await expect(parts).toHaveValue('0');
     await expect(page.getByText('Постороннее блюдо', { exact: true })).toHaveCount(0);
     await parts.fill('1');
-    const save = page.getByRole('button', { name: 'Сохранить свои части' });
+    const save = dishCard.getByTestId('group-parts-save-' + dish.id);
     for (const width of [320, 360, 393, 412, 430, 480, 600, 720]) {
       await page.setViewportSize({ width, height: 300 });
       await page.addStyleTag({ content: 'html { font-size: 20px !important; }' });
@@ -4033,9 +4037,11 @@ test('permanent group guest link supports private receipt participation and revo
       .toEqual([
         expect.objectContaining({ id: dish.id, assignments: [expect.objectContaining({ userId, shareOfItem: 1 })] }),
       ]);
-    await expect(save).toBeDisabled();
+    await expect(pencil).toHaveAttribute('aria-expanded', 'false');
     await page.reload();
-    await expect(page.getByLabel('Ваши части')).toHaveValue('1');
+    await pencil.click();
+    await expect(parts).toHaveValue('1');
+    await dishCard.getByTestId('group-parts-cancel-' + dish.id).click();
     await mutate('receipts.setParticipants', {
       groupId,
       receiptId: hidden.receiptId,
